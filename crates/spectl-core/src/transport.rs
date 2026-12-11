@@ -1,4 +1,6 @@
+use crate::adapter::sse::{SseStreamParser, has_sse_media_type};
 use crate::error::DiagnosticCode;
+use crate::model::SseOptions;
 use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -68,6 +70,18 @@ impl HttpTransport {
         max_request_bytes: usize,
         max_response_bytes: usize,
     ) -> Result<RawHttpResponse, TransportError> {
+        self.send_bounded_with_sse(req, timeout, max_request_bytes, max_response_bytes, None)
+            .await
+    }
+
+    pub(crate) async fn send_bounded_with_sse(
+        &self,
+        req: RawHttpRequest,
+        timeout: Duration,
+        max_request_bytes: usize,
+        max_response_bytes: usize,
+        sse_options: Option<&SseOptions>,
+    ) -> Result<RawHttpResponse, TransportError> {
         if timeout.is_zero() {
             return Err(TransportError {
                 code: DiagnosticCode::Timeout,
@@ -109,6 +123,15 @@ impl HttpTransport {
                 headers.entry(lower).or_default().push(val_opt);
             }
 
+            let mut sse_watcher = if sse_options.is_some_and(SseOptions::has_stop_condition)
+                && has_sse_media_type(&headers)
+                && !has_non_identity_content_encoding(&headers)
+            {
+                Some(SseStreamParser::new(max_response_bytes, sse_options))
+            } else {
+                None
+            };
+
             // Stream response chunks enforcing max_response_bytes before buffering more (§12.1, A15)
             let mut body = Vec::new();
             while let Some(chunk) = resp.chunk().await.map_err(|e| TransportError {
@@ -131,6 +154,12 @@ impl HttpTransport {
                     });
                 }
                 body.extend_from_slice(&chunk);
+                if let Some(ref mut watcher) = sse_watcher {
+                    match watcher.push_bytes(&chunk) {
+                        Ok(true) | Err(_) => break,
+                        Ok(false) => {}
+                    }
+                }
             }
 
             let duration = started.elapsed().as_millis() as u64;
@@ -179,6 +208,19 @@ fn classify_reqwest_error(err: reqwest::Error) -> TransportError {
 /// Strip URLs/queries from `reqwest::Error` so query tokens or secrets never leak in diagnostics (§11.4).
 fn sanitize_reqwest_err(err: reqwest::Error) -> String {
     err.without_url().to_string()
+}
+
+fn has_non_identity_content_encoding(headers: &BTreeMap<String, Vec<Option<String>>>) -> bool {
+    let Some(raw_values) = headers.get("content-encoding") else {
+        return false;
+    };
+    raw_values.iter().any(|opt| match opt {
+        None => true,
+        Some(val) => val.split(',').any(|tok| {
+            let norm = tok.trim();
+            !norm.is_empty() && !norm.eq_ignore_ascii_case("identity")
+        }),
+    })
 }
 
 /// Transparently decompress an HTTP response body according to `Content-Encoding`

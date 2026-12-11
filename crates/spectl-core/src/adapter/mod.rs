@@ -1,5 +1,6 @@
 pub mod graphql;
 pub mod http;
+pub(crate) mod sse;
 
 use crate::assertion::Observation;
 use crate::error::DiagnosticCode;
