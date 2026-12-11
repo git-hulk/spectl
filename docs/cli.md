@@ -11,8 +11,8 @@ Global option: `--config <PATH>` (default `./spectl.config.yaml`).
 | `spectl lint [--format console\|json]` | Read-only static quality, cross-profile binding, unused `capture` / `services` / `auth`, lowercase header, and `metadata.tags` hygiene check. |
 | `spectl list [--tag TAG] [--format console\|json]` | List scenarios ordered by `complexity` ascending, then `id`. |
 | `spectl show <ID> [--format console\|json]` | Print compiled scenario metadata, `specDigest`, stages, and referenced services/auth presets. |
-| `spectl run --profile NAME (--id ID \| --tag TAG \| --all)` | Execute scenarios against `NAME`. Supports `--require-all-pass`, `--format console\|json\|junit`, `--output PATH`, `--show-values`, and `--redact-values`. |
-| `spectl diff --reference REF --candidate CAND (--id ID \| --tag TAG \| --all)` | Run two isolated profiles independently and diff declared `diff` projections. |
+| `spectl run --profile NAME (--id ID \| --tag TAG \| --all)` | Execute scenarios against `NAME`. Supports `--jobs N` (`-j N`, default `1`), `--require-all-pass`, `--format console\|json\|junit`, `--output PATH`, `--show-values`, and `--redact-values`. |
+| `spectl diff --reference REF --candidate CAND (--id ID \| --tag TAG \| --all)` | Run two isolated profiles independently and diff declared `diff` projections. Supports `--jobs N` (`-j N`, default `1`). |
 | `spectl next --report PATH [--limit N] [--format console\|json]` | Validate a `Report` JSON file and extract `FAIL` / `XFAIL` scenarios ordered by `complexity` ascending, then `specId`. |
 | `spectl version` | Output binary version and supported `spectl/v1alpha1` protocol version. |
 

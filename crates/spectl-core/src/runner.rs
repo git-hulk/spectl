@@ -17,7 +17,7 @@ use crate::model::{
     CompiledRequest, CompiledScenario, CompiledStep, KnownFailuresLedger, ProjectDefaults,
     ResponseMode, RetryPolicy, StepOperation, StepPhase,
 };
-use crate::profile::{ResolvedProfile, ResolvedResetHook};
+use crate::profile::{ResolvedEffectObserver, ResolvedProfile, ResolvedResetHook};
 use crate::script::{
     ScriptExecContext, execute_script_step, run_profile_setup, run_profile_teardown,
     start_managed_services, stop_managed_services,
@@ -38,6 +38,7 @@ pub struct RunOptions {
     pub force_redact_values: bool,
     pub require_all_pass: bool,
     pub capture_projections: bool,
+    pub jobs: usize,
     pub cancel_flag: Arc<AtomicBool>,
 }
 
@@ -48,9 +49,53 @@ impl Default for RunOptions {
             force_redact_values: false,
             require_all_pass: false,
             capture_projections: false,
+            jobs: 1,
             cancel_flag: Arc::new(AtomicBool::new(false)),
         }
     }
+}
+
+/// Validate `--jobs` concurrency against profile isolation invariants before execution.
+pub fn validate_parallel_options(
+    profile: &ResolvedProfile,
+    jobs: usize,
+) -> Result<(), Vec<Diagnostic>> {
+    let mut diags = Vec::new();
+    if jobs == 0 {
+        diags.push(Diagnostic::new(
+            DiagnosticCode::SchemaError,
+            "--jobs must be at least 1",
+        ));
+        return Err(diags);
+    }
+
+    if jobs > 1 {
+        let has_http_sink = profile
+            .effects
+            .values()
+            .any(|obs| matches!(obs, ResolvedEffectObserver::HttpSink { .. }));
+        if has_http_sink {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::InvalidProfile,
+                format!(
+                    "--jobs {jobs} cannot be combined with shared HTTP_SINK effect observers in profile '{}'; use --jobs 1",
+                    profile.name
+                ),
+            ));
+        }
+
+        if profile.reset.is_some() && !profile.trace_headers {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::InvalidProfile,
+                format!(
+                    "--jobs {jobs} cannot be combined with profile '{}' reset hook unless traceHeaders: true is enabled for per-scenario isolation; use --jobs 1",
+                    profile.name
+                ),
+            ));
+        }
+    }
+
+    if diags.is_empty() { Ok(()) } else { Err(diags) }
 }
 
 /// Raw execution output for a single scenario before known-failure gating.
@@ -149,7 +194,7 @@ pub async fn run_suite(
         for scen in scenarios {
             scenario_reports.push(not_run_scenario_report(scen));
         }
-    } else {
+    } else if options.jobs <= 1 || scenarios.len() <= 1 {
         for (idx, scen) in scenarios.iter().enumerate() {
             if options.cancel_flag.load(Ordering::SeqCst) {
                 interrupted = true;
@@ -170,25 +215,12 @@ pub async fn run_suite(
                 interrupted = true;
             }
 
-            let (gate_status, waiver) =
-                apply_known_failure_gate(scen, &profile.name, &raw_exec, ledger);
-
-            scenario_reports.push(ScenarioReport {
-                spec_id: scen.metadata.id.clone(),
-                spec_digest: scen.digest.clone(),
-                complexity: scen.metadata.complexity,
-                raw_status: Some(raw_exec.raw_status),
-                status: gate_status,
-                primary_status: Some(raw_exec.primary_status),
-                teardown_status: Some(raw_exec.teardown_status),
-                code: None,
-                duration: raw_exec.duration,
-                waiver,
-                steps: Some(raw_exec.steps),
-                reference: None,
-                candidate: None,
-                differences: None,
-            });
+            scenario_reports.push(build_run_scenario_report(
+                scen,
+                &profile.name,
+                raw_exec,
+                ledger,
+            ));
 
             if interrupted {
                 for rem in &scenarios[idx + 1..] {
@@ -196,6 +228,81 @@ pub async fn run_suite(
                 }
                 break;
             }
+        }
+    } else {
+        let effective_jobs = options.jobs.min(scenarios.len());
+        let sem = Arc::new(tokio::sync::Semaphore::new(effective_jobs));
+        let prof_arc = Arc::new(profile.clone());
+        let defs_arc = Arc::new(defaults.clone());
+        let ledger_arc = Arc::new(ledger.clone());
+        let run_id_arc = Arc::new(run_id.clone());
+        let opts_arc = Arc::new(options.clone());
+
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut results: Vec<Option<ScenarioReport>> = vec![None; scenarios.len()];
+
+        for (idx, scen) in scenarios.iter().enumerate() {
+            if options.cancel_flag.load(Ordering::SeqCst) {
+                interrupted = true;
+                break;
+            }
+
+            let permit = tokio::select! {
+                p = Arc::clone(&sem).acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
+                _ = wait_for_cancel(&options.cancel_flag) => {
+                    interrupted = true;
+                    break;
+                }
+            };
+
+            if options.cancel_flag.load(Ordering::SeqCst) {
+                drop(permit);
+                interrupted = true;
+                break;
+            }
+
+            let scen_owned = (*scen).clone();
+            let prof_task = Arc::clone(&prof_arc);
+            let defs_task = Arc::clone(&defs_arc);
+            let ledger_task = Arc::clone(&ledger_arc);
+            let eff_task = active_effects.clone();
+            let run_id_task = Arc::clone(&run_id_arc);
+            let opts_task = Arc::clone(&opts_arc);
+
+            join_set.spawn(async move {
+                let _permit = permit;
+                let raw_exec = execute_scenario_with_effects(
+                    &scen_owned,
+                    (&prof_task, &defs_task, &eff_task),
+                    &run_id_task,
+                    &opts_task,
+                )
+                .await;
+                let report =
+                    build_run_scenario_report(&scen_owned, &prof_task.name, raw_exec, &ledger_task);
+                (idx, report)
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((idx, rep)) = joined {
+                results[idx] = Some(rep);
+            }
+        }
+
+        if options.cancel_flag.load(Ordering::SeqCst) {
+            interrupted = true;
+        }
+
+        for (idx, scen) in scenarios.iter().enumerate() {
+            scenario_reports.push(
+                results[idx]
+                    .take()
+                    .unwrap_or_else(|| not_run_scenario_report(scen)),
+            );
         }
     }
 
@@ -1257,7 +1364,32 @@ async fn sleep_retry_backoff(
     }
 }
 
-async fn wait_for_cancel(cancel_flag: &AtomicBool) {
+fn build_run_scenario_report(
+    scen: &CompiledScenario,
+    profile_name: &str,
+    raw_exec: RawScenarioExecution,
+    ledger: &KnownFailuresLedger,
+) -> ScenarioReport {
+    let (gate_status, waiver) = apply_known_failure_gate(scen, profile_name, &raw_exec, ledger);
+    ScenarioReport {
+        spec_id: scen.metadata.id.clone(),
+        spec_digest: scen.digest.clone(),
+        complexity: scen.metadata.complexity,
+        raw_status: Some(raw_exec.raw_status),
+        status: gate_status,
+        primary_status: Some(raw_exec.primary_status),
+        teardown_status: Some(raw_exec.teardown_status),
+        code: None,
+        duration: raw_exec.duration,
+        waiver,
+        steps: Some(raw_exec.steps),
+        reference: None,
+        candidate: None,
+        differences: None,
+    }
+}
+
+pub(crate) async fn wait_for_cancel(cancel_flag: &AtomicBool) {
     while !cancel_flag.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
