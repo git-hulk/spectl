@@ -104,7 +104,7 @@ apiVersion: spectl/v1alpha1
 kind: Config
 name: lifecycle
 defaults:
-  stepTimeoutMs: 150
+  stepTimeout: 150
 profiles:
   local:
     services:

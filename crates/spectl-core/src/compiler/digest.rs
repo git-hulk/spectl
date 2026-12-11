@@ -129,9 +129,9 @@ fn step_to_normalized_spec_value(step: &CompiledStep) -> SpecValue {
             ),
         );
     }
-    if let Some(t) = step.timeout_ms {
+    if let Some(t) = step.timeout {
         m.insert(
-            "timeoutMs".to_string(),
+            "timeout".to_string(),
             SpecValue::Number(SpecNumber::from_u64(t)),
         );
     }

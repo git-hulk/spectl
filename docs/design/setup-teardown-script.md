@@ -25,7 +25,7 @@ Modeled after GitHub Actions Workflow `run` steps and the `$GITHUB_OUTPUT` file 
 | Input passing | Pass literals and prior `{$ref: var}` captures through `script.env`; provide no string interpolation inside `script.run` | Passing values via `execve` environment entries eliminates shell quoting and command-injection bugs when captured values contain quotes, newlines, or metacharacters. String `SpecValue` captures pass unquoted; numbers, booleans, arrays, and objects serialize as canonical JSON (values containing NUL `\0` fail with `INVALID_RESOLVED_INPUT`, and `null` fails unless explicitly stringified). |
 | Structured output vs logs | Create an empty temporary file per step and expose its path in `$SPECTL_OUTPUT`; parse `$SPECTL_OUTPUT` as strict JSON only when `capture` is declared, leaving `stdout`/`stderr` for diagnostic logs | Database CLIs and helper scripts routinely print progress lines to `stdout`, which would break direct `stdout` JSON parsing; unlike `key=value` text lines, a JSON output file preserves integers, 128-digit decimals, booleans, arrays, and nested objects for downstream `ValueTemplate` `$ref` bindings. |
 | Interpreter and failure semantics | Support `shell` enum `"bash"` (default: `bash --noprofile --norc -eo pipefail <file>`), `"sh"` (`sh -e <file>`), and `"python3"` (`python3 <file>`); omit `expect`, treat exit code `0` as `PASS`, and classify non-zero exit or timeout as `ERROR` (process exit `3`) | Setup seeding and teardown cleanup are fixture prerequisites rather than target API contract assertions; classifying failures as `ERROR` prevents broken test fixtures from being waived into `XFAIL` via `known-failures.yaml` (`kind: Baseline`). |
-| Deadlines and process cleanup | Enforce step `timeoutMs` / `defaults.stepTimeoutMs` (bounded by `scenarioTimeoutMs` in `setup` and `teardownTimeoutMs` in `teardown`); spawn each script in its own process group and send `SIGKILL` to the entire process group on timeout or cancellation | Shell scripts often spawn child pipelines or background helpers; killing only the top-level shell leaves orphaned grandchildren holding locks or connections. |
+| Deadlines and process cleanup | Enforce step `timeout` / `defaults.stepTimeout` (bounded by `scenarioTimeout` in `setup` and `teardownTimeout` in `teardown`); spawn each script in its own process group and send `SIGKILL` to the entire process group on timeout or cancellation | Shell scripts often spawn child pipelines or background helpers; killing only the top-level shell leaves orphaned grandchildren holding locks or connections. |
 
 The sequence below traces how a `setup` `script` step with `capture` executes after static compilation, transfers typed JSON outputs, and cleans up on success, non-zero exit, or timeout:
 
@@ -123,11 +123,11 @@ Original contract: `setupStep` and `teardownStep` both require `["id", "request"
 Changed contract (non-breaking `oneOf` union on `setupStep` and `teardownStep`; `businessStep` remains `required: ["id", "request", "expect"]`):
 
 - **`setupStep`**:
-  - Variant 1 (`request`, unchanged): `required: ["id", "request", "expect"]`, optional `capture`, `timeoutMs`.
-  - Variant 2 (`script`, added): `required: ["id", "script"]`, forbids `request` and `expect`, optional `capture` (body JSONPath string or `{body: <jsonpath>}` only; `{header: ...}` fails compilation with `SCHEMA_ERROR`) and `timeoutMs`.
+  - Variant 1 (`request`, unchanged): `required: ["id", "request", "expect"]`, optional `capture`, `timeout`.
+  - Variant 2 (`script`, added): `required: ["id", "script"]`, forbids `request` and `expect`, optional `capture` (body JSONPath string or `{body: <jsonpath>}` only; `{header: ...}` fails compilation with `SCHEMA_ERROR`) and `timeout`.
 - **`teardownStep`**:
-  - Variant 1 (`request`, unchanged): `required: ["id", "request", "expect"]`, optional `requires`, `timeoutMs`.
-  - Variant 2 (`script`, added): `required: ["id", "script"]`, forbids `request`, `expect`, and `capture`, optional `requires` and `timeoutMs`; every `{$ref: var}` used in `script.env` must be declared in `requires` (matching `request` teardown rules and marking the step `SKIPPED` if uncaptured).
+  - Variant 1 (`request`, unchanged): `required: ["id", "request", "expect"]`, optional `requires`, `timeout`.
+  - Variant 2 (`script`, added): `required: ["id", "script"]`, forbids `request`, `expect`, and `capture`, optional `requires` and `timeout`; every `{$ref: var}` used in `script.env` must be declared in `requires` (matching `request` teardown rules and marking the step `SKIPPED` if uncaptured).
 - **`script` object fields**:
 
 | Field | Required | Type and constraints | Semantics |
@@ -195,7 +195,7 @@ teardown:
 | Unlisted host secrets leak into scripts or error reports | integration | Setting `UNLISTED_HOST_SECRET=leak123` in the parent process yields an empty variable inside `script.run`; printing a sensitive `{env: VAR}` from `profiles.<profile>.env` to `stderr` and exiting `1` produces `[masked-secret]` in both JSON and console reports. |
 | Noisy `stdout` logs corrupt typed variable extraction | integration | A `setup` `script` writing plain log lines to `stdout` and `{"id":"ord-9","count":42,"flags":{"vip":true}}` to `$SPECTL_OUTPUT` passes integer `42` and object `{"vip":true}` (not strings) into a downstream HTTP step's JSON body via `{$ref}`. |
 | Broken setup/teardown scripts get waived as `XFAIL` | integration | A `setup` or `teardown` `script` exiting `1` classifies the scenario as `ERROR` (`SCRIPT_FAILED` / `TEARDOWN_FAILED`, process exit `3`) and cannot be waived by `known-failures.yaml`. |
-| Background child processes survive script timeout | integration | A `script` running `sleep 60 & wait` under `stepTimeoutMs: 150` terminates with `TIMEOUT` `ERROR` and the child `sleep` PID is killed by process-group `SIGKILL`. |
+| Background child processes survive script timeout | integration | A `script` running `sleep 60 & wait` under `stepTimeout: 150` terminates with `TIMEOUT` `ERROR` and the child `sleep` PID is killed by process-group `SIGKILL`. |
 | `workingDir` escapes project root via `..` or symlink | unit / integration | `workingDir: "../outside"` fails compilation with `SCHEMA_ERROR`; a symlinked subdirectory inside the workspace is rejected by `resolve_contained_path` before spawning. |
 | `spectl validate` or `spectl lint` triggers script side effects | integration | With a `setup` `script` that touches a marker file and with `profiles.local.env` host variables unset, `spectl validate --profile local` and `spectl lint` both exit `0` and no marker file is created. |
 

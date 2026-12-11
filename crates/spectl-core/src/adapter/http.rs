@@ -171,7 +171,7 @@ pub fn decode_http_response(
         if non_identity {
             return AdapterDecodeOutcome::ContractFailure {
                 http_status: raw.status,
-                duration_ms: raw.duration_ms,
+                duration: raw.duration,
                 code: DiagnosticCode::ResponseModeMismatch,
                 message: "non-identity Content-Encoding is not supported in Phase 1 (§6.2)"
                     .to_string(),
@@ -184,7 +184,7 @@ pub fn decode_http_response(
             if !raw.body.is_empty() {
                 return AdapterDecodeOutcome::ContractFailure {
                     http_status: raw.status,
-                    duration_ms: raw.duration_ms,
+                    duration: raw.duration,
                     code: DiagnosticCode::ResponseModeMismatch,
                     message: format!(
                         "expected empty response body, received {} bytes",
@@ -197,7 +197,7 @@ pub fn decode_http_response(
                 headers: raw.headers,
                 body_kind: ResponseMode::Empty,
                 body: SpecValue::Null,
-                duration_ms: raw.duration_ms,
+                duration: raw.duration,
             })
         }
         ResponseMode::Text => match String::from_utf8(raw.body) {
@@ -206,11 +206,11 @@ pub fn decode_http_response(
                 headers: raw.headers,
                 body_kind: ResponseMode::Text,
                 body: SpecValue::String(text),
-                duration_ms: raw.duration_ms,
+                duration: raw.duration,
             }),
             Err(_) => AdapterDecodeOutcome::ContractFailure {
                 http_status: raw.status,
-                duration_ms: raw.duration_ms,
+                duration: raw.duration,
                 code: DiagnosticCode::ResponseModeMismatch,
                 message: "response body in 'text' mode is not valid UTF-8".to_string(),
             },
@@ -219,7 +219,7 @@ pub fn decode_http_response(
             if raw.body.is_empty() {
                 return AdapterDecodeOutcome::ContractFailure {
                     http_status: raw.status,
-                    duration_ms: raw.duration_ms,
+                    duration: raw.duration,
                     code: DiagnosticCode::ResponseModeMismatch,
                     message: "expected non-empty JSON response body, received 0 bytes".to_string(),
                 };
@@ -227,7 +227,7 @@ pub fn decode_http_response(
             if !has_json_media_type(&raw.headers) {
                 return AdapterDecodeOutcome::ContractFailure {
                     http_status: raw.status,
-                    duration_ms: raw.duration_ms,
+                    duration: raw.duration,
                     code: DiagnosticCode::ResponseModeMismatch,
                     message:
                         "response Content-Type must be application/json or application/*+json (§6.2)"
@@ -240,11 +240,11 @@ pub fn decode_http_response(
                     headers: raw.headers,
                     body_kind: ResponseMode::Json,
                     body: val,
-                    duration_ms: raw.duration_ms,
+                    duration: raw.duration,
                 }),
                 Err(pe) => AdapterDecodeOutcome::ContractFailure {
                     http_status: raw.status,
-                    duration_ms: raw.duration_ms,
+                    duration: raw.duration,
                     code: DiagnosticCode::ResponseModeMismatch,
                     message: format!("invalid JSON in response body: {}", pe.message),
                 },

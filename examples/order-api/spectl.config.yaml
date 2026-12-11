@@ -5,9 +5,9 @@ specDir: specs
 knownFailuresFile: known-failures.yaml
 
 defaults:
-  stepTimeoutMs: 5000
-  scenarioTimeoutMs: 30000
-  teardownTimeoutMs: 10000
+  stepTimeout: 5000
+  scenarioTimeout: 30000
+  teardownTimeout: 10000
   maxRequestBytes: 1048576
   maxResponseBytes: 2097152
 

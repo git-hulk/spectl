@@ -80,7 +80,7 @@ pub fn decode_graphql_response(
         if non_identity {
             return AdapterDecodeOutcome::ContractFailure {
                 http_status: raw.status,
-                duration_ms: raw.duration_ms,
+                duration: raw.duration,
                 code: DiagnosticCode::ResponseModeMismatch,
                 message: "non-identity Content-Encoding is not supported in Phase 1 (§6.2)"
                     .to_string(),
@@ -91,7 +91,7 @@ pub fn decode_graphql_response(
     if raw.body.is_empty() || !has_graphql_media_type(&raw.headers) {
         return AdapterDecodeOutcome::ContractFailure {
             http_status: raw.status,
-            duration_ms: raw.duration_ms,
+            duration: raw.duration,
             code: DiagnosticCode::InvalidGraphqlEnvelope,
             message: "GraphQL response must have non-empty body and application/graphql-response+json or application/json Content-Type (§6.3)".to_string(),
         };
@@ -102,7 +102,7 @@ pub fn decode_graphql_response(
         Err(pe) => {
             return AdapterDecodeOutcome::ContractFailure {
                 http_status: raw.status,
-                duration_ms: raw.duration_ms,
+                duration: raw.duration,
                 code: DiagnosticCode::InvalidGraphqlEnvelope,
                 message: format!("GraphQL response is not valid JSON: {}", pe.message),
             };
@@ -112,7 +112,7 @@ pub fn decode_graphql_response(
     let Some(obj) = parsed.as_object() else {
         return AdapterDecodeOutcome::ContractFailure {
             http_status: raw.status,
-            duration_ms: raw.duration_ms,
+            duration: raw.duration,
             code: DiagnosticCode::InvalidGraphqlEnvelope,
             message: "GraphQL response root must be a JSON object (§6.3)".to_string(),
         };
@@ -124,7 +124,7 @@ pub fn decode_graphql_response(
     if data_field.is_none() && errors_field.is_none() {
         return AdapterDecodeOutcome::ContractFailure {
             http_status: raw.status,
-            duration_ms: raw.duration_ms,
+            duration: raw.duration,
             code: DiagnosticCode::InvalidGraphqlEnvelope,
             message: "GraphQL response must contain at least 'data' or 'errors' (§6.3)".to_string(),
         };
@@ -136,7 +136,7 @@ pub fn decode_graphql_response(
     {
         return AdapterDecodeOutcome::ContractFailure {
             http_status: raw.status,
-            duration_ms: raw.duration_ms,
+            duration: raw.duration,
             code: DiagnosticCode::InvalidGraphqlEnvelope,
             message: "GraphQL 'data' field must be an object or null (§6.3)".to_string(),
         };
@@ -147,7 +147,7 @@ pub fn decode_graphql_response(
         let Some(arr) = errs.as_array() else {
             return AdapterDecodeOutcome::ContractFailure {
                 http_status: raw.status,
-                duration_ms: raw.duration_ms,
+                duration: raw.duration,
                 code: DiagnosticCode::InvalidGraphqlEnvelope,
                 message: "GraphQL 'errors' field must be a non-empty array (§6.3)".to_string(),
             };
@@ -155,7 +155,7 @@ pub fn decode_graphql_response(
         if arr.is_empty() {
             return AdapterDecodeOutcome::ContractFailure {
                 http_status: raw.status,
-                duration_ms: raw.duration_ms,
+                duration: raw.duration,
                 code: DiagnosticCode::InvalidGraphqlEnvelope,
                 message: "GraphQL 'errors' array must not be empty (§6.3)".to_string(),
             };
@@ -169,7 +169,7 @@ pub fn decode_graphql_response(
             if !valid_err_item {
                 return AdapterDecodeOutcome::ContractFailure {
                     http_status: raw.status,
-                    duration_ms: raw.duration_ms,
+                    duration: raw.duration,
                     code: DiagnosticCode::InvalidGraphqlEnvelope,
                     message:
                         "each GraphQL error entry must be an object with a string 'message' (§6.3)"
@@ -185,7 +185,7 @@ pub fn decode_graphql_response(
     {
         return AdapterDecodeOutcome::ContractFailure {
             http_status: raw.status,
-            duration_ms: raw.duration_ms,
+            duration: raw.duration,
             code: DiagnosticCode::InvalidGraphqlEnvelope,
             message: "GraphQL 'extensions' field must be a JSON object (§6.3)".to_string(),
         };
@@ -197,7 +197,7 @@ pub fn decode_graphql_response(
             if errors_field.is_some() {
                 return AdapterDecodeOutcome::ContractFailure {
                     http_status: raw.status,
-                    duration_ms: raw.duration_ms,
+                    duration: raw.duration,
                     code: DiagnosticCode::GraphqlErrorsPolicy,
                     message: "GraphQL response contains 'errors' under 'errors: none' policy"
                         .to_string(),
@@ -206,7 +206,7 @@ pub fn decode_graphql_response(
             if !matches!(data_field, Some(SpecValue::Object(_))) {
                 return AdapterDecodeOutcome::ContractFailure {
                     http_status: raw.status,
-                    duration_ms: raw.duration_ms,
+                    duration: raw.duration,
                     code: DiagnosticCode::GraphqlErrorsPolicy,
                     message:
                         "GraphQL 'errors: none' policy requires 'data' to be a JSON object (§6.3)"
@@ -218,7 +218,7 @@ pub fn decode_graphql_response(
             if errors_field.is_none() {
                 return AdapterDecodeOutcome::ContractFailure {
                     http_status: raw.status,
-                    duration_ms: raw.duration_ms,
+                    duration: raw.duration,
                     code: DiagnosticCode::GraphqlErrorsPolicy,
                     message:
                         "GraphQL response has no 'errors' under 'errors: required' policy (§6.3)"
@@ -234,7 +234,7 @@ pub fn decode_graphql_response(
         headers: raw.headers,
         body_kind: ResponseMode::Json,
         body: parsed,
-        duration_ms: raw.duration_ms,
+        duration: raw.duration,
     })
 }
 

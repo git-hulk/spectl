@@ -17,7 +17,7 @@ pub struct RawHttpResponse {
     /// Lowercase header name -> ordered values (`None` if non-UTF-8 bytes)
     pub headers: BTreeMap<String, Vec<Option<String>>>,
     pub body: Vec<u8>,
-    pub duration_ms: u64,
+    pub duration: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -119,12 +119,12 @@ impl HttpTransport {
                 body.extend_from_slice(&chunk);
             }
 
-            let duration_ms = started.elapsed().as_millis() as u64;
+            let duration = started.elapsed().as_millis() as u64;
             Ok(RawHttpResponse {
                 status,
                 headers,
                 body,
-                duration_ms,
+                duration,
             })
         };
 

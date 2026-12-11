@@ -61,7 +61,7 @@ impl Drop for ManagedServiceGuard {
 
 struct ScriptFailure {
     exit_code: Option<i32>,
-    duration_ms: Option<u64>,
+    duration: Option<u64>,
     code: DiagnosticCode,
     raw_message: String,
 }
@@ -76,7 +76,7 @@ impl ScriptExecContext<'_> {
             status: StepExecutionStatus::Error,
             http_status: None,
             exit_code: failure.exit_code,
-            duration_ms: failure.duration_ms,
+            duration: failure.duration,
             code: Some(failure.code),
             message: Some(bounded),
             missing_variables: None,
@@ -103,7 +103,7 @@ pub(crate) async fn execute_script_step(
                 step,
                 ScriptFailure {
                     exit_code: None,
-                    duration_ms: Some(0),
+                    duration: Some(0),
                     code: DiagnosticCode::ScriptFailed,
                     raw_message,
                 },
@@ -122,7 +122,7 @@ pub(crate) async fn execute_script_step(
                         step,
                         ScriptFailure {
                             exit_code: None,
-                            duration_ms: Some(0),
+                            duration: Some(0),
                             code: DiagnosticCode::InvalidResolvedInput,
                             raw_message: format!("referenced variable '{var}' is not bound"),
                         },
@@ -134,7 +134,7 @@ pub(crate) async fn execute_script_step(
                             step,
                             ScriptFailure {
                                 exit_code: None,
-                                duration_ms: Some(0),
+                                duration: Some(0),
                                 code: DiagnosticCode::InvalidResolvedInput,
                                 raw_message: format!(
                                     "script.env '{k}' reference '{var}' resolved to null"
@@ -153,7 +153,7 @@ pub(crate) async fn execute_script_step(
                 step,
                 ScriptFailure {
                     exit_code: None,
-                    duration_ms: Some(0),
+                    duration: Some(0),
                     code: DiagnosticCode::InvalidResolvedInput,
                     raw_message: format!("resolved script.env '{k}' contains NUL bytes"),
                 },
@@ -169,7 +169,7 @@ pub(crate) async fn execute_script_step(
                 step,
                 ScriptFailure {
                     exit_code: None,
-                    duration_ms: Some(0),
+                    duration: Some(0),
                     code: DiagnosticCode::ScriptFailed,
                     raw_message: format!(
                         "failed to create temporary directory for script step: {e}"
@@ -185,7 +185,7 @@ pub(crate) async fn execute_script_step(
             step,
             ScriptFailure {
                 exit_code: None,
-                duration_ms: Some(0),
+                duration: Some(0),
                 code: DiagnosticCode::ScriptFailed,
                 raw_message: format!("failed to initialize '$SPECTL_OUTPUT' file: {e}"),
             },
@@ -199,7 +199,7 @@ pub(crate) async fn execute_script_step(
                 step,
                 ScriptFailure {
                     exit_code: None,
-                    duration_ms: Some(0),
+                    duration: Some(0),
                     code: DiagnosticCode::ScriptFailed,
                     raw_message,
                 },
@@ -222,7 +222,7 @@ pub(crate) async fn execute_script_step(
                 step,
                 ScriptFailure {
                     exit_code: None,
-                    duration_ms: Some(step_start.elapsed().as_millis() as u64),
+                    duration: Some(step_start.elapsed().as_millis() as u64),
                     code: DiagnosticCode::ScriptFailed,
                     raw_message: format!("failed to spawn '{}': {e}", plan.shell.as_str()),
                 },
@@ -250,7 +250,7 @@ pub(crate) async fn execute_script_step(
     // descendants cannot outlive the step or hold inherited stdout/stderr pipes open.
     kill_process_group(child_pid);
 
-    let duration_ms = step_start.elapsed().as_millis() as u64;
+    let duration = step_start.elapsed().as_millis() as u64;
 
     let status = match outcome {
         WaitOutcome::TimedOut => {
@@ -262,7 +262,7 @@ pub(crate) async fn execute_script_step(
                 step,
                 ScriptFailure {
                     exit_code: None,
-                    duration_ms: Some(duration_ms),
+                    duration: Some(duration),
                     code: DiagnosticCode::Timeout,
                     raw_message: "script timed out and process group was killed".to_string(),
                 },
@@ -277,7 +277,7 @@ pub(crate) async fn execute_script_step(
                 step,
                 ScriptFailure {
                     exit_code: None,
-                    duration_ms: Some(duration_ms),
+                    duration: Some(duration),
                     code: DiagnosticCode::Cancelled,
                     raw_message: "execution interrupted by user".to_string(),
                 },
@@ -290,7 +290,7 @@ pub(crate) async fn execute_script_step(
                 step,
                 ScriptFailure {
                     exit_code: None,
-                    duration_ms: Some(duration_ms),
+                    duration: Some(duration),
                     code: DiagnosticCode::ScriptFailed,
                     raw_message: format!("failed while waiting for script process: {e}"),
                 },
@@ -309,7 +309,7 @@ pub(crate) async fn execute_script_step(
             step,
             ScriptFailure {
                 exit_code,
-                duration_ms: Some(duration_ms),
+                duration: Some(duration),
                 code: DiagnosticCode::ScriptFailed,
                 raw_message: raw_msg,
             },
@@ -328,7 +328,7 @@ pub(crate) async fn execute_script_step(
                     step,
                     ScriptFailure {
                         exit_code,
-                        duration_ms: Some(duration_ms),
+                        duration: Some(duration),
                         code: DiagnosticCode::ScriptOutputInvalid,
                         raw_message: diag.message,
                     },
@@ -341,7 +341,7 @@ pub(crate) async fn execute_script_step(
                 step,
                 ScriptFailure {
                     exit_code,
-                    duration_ms: Some(duration_ms),
+                    duration: Some(duration),
                     code: DiagnosticCode::ScriptOutputInvalid,
                     raw_message: "script step declares 'capture', but '$SPECTL_OUTPUT' is empty"
                         .to_string(),
@@ -360,7 +360,7 @@ pub(crate) async fn execute_script_step(
                     step,
                     ScriptFailure {
                         exit_code,
-                        duration_ms: Some(duration_ms),
+                        duration: Some(duration),
                         code: DiagnosticCode::ScriptOutputInvalid,
                         raw_message: format!("invalid JSON in '$SPECTL_OUTPUT': {}", pe.message),
                     },
@@ -373,7 +373,7 @@ pub(crate) async fn execute_script_step(
             headers: BTreeMap::new(),
             body_kind: ResponseMode::Json,
             body: parsed_val,
-            duration_ms,
+            duration,
         };
 
         for (var_name, cap_src) in &step.capture {
@@ -386,7 +386,7 @@ pub(crate) async fn execute_script_step(
                         step,
                         ScriptFailure {
                             exit_code,
-                            duration_ms: Some(duration_ms),
+                            duration: Some(duration),
                             code: DiagnosticCode::CaptureMissing,
                             raw_message: format!(
                                 "capture variable '{var_name}' ({}) resolved to missing value in '$SPECTL_OUTPUT'",
@@ -400,7 +400,7 @@ pub(crate) async fn execute_script_step(
                         step,
                         ScriptFailure {
                             exit_code,
-                            duration_ms: Some(duration_ms),
+                            duration: Some(duration),
                             code: DiagnosticCode::CaptureMissing,
                             raw_message: msg,
                         },
@@ -416,7 +416,7 @@ pub(crate) async fn execute_script_step(
         status: StepExecutionStatus::Pass,
         http_status: None,
         exit_code,
-        duration_ms: Some(duration_ms),
+        duration: Some(duration),
         code: None,
         message: None,
         missing_variables: None,
@@ -522,7 +522,7 @@ pub(crate) async fn start_managed_services(
 
         let endpoint_display = format_endpoint(&svc.base_url);
         if svc.reuse_existing {
-            let pre_timeout = Duration::from_millis(2_000.min(svc.ready.timeout_ms));
+            let pre_timeout = Duration::from_millis(2_000.min(svc.ready.timeout));
             if probe_service_ready(svc, probe_transport.as_ref(), pre_timeout, defaults).await {
                 continue;
             }
@@ -649,7 +649,7 @@ async fn execute_profile_hook(
     let child_pid = child.id();
     let (stdout_task, stderr_task) =
         spawn_stream_drainers(&mut child, ctx.defaults.max_response_bytes);
-    let timeout = Duration::from_millis(hook.timeout_ms.unwrap_or(ctx.defaults.step_timeout_ms));
+    let timeout = Duration::from_millis(hook.timeout.unwrap_or(ctx.defaults.step_timeout));
 
     enum HookOutcome {
         Exited(std::io::Result<std::process::ExitStatus>),
@@ -835,7 +835,7 @@ async fn wait_service_ready(
     env: (&ProfileExecContext<'_>, Option<&HttpTransport>),
 ) -> Result<(), Diagnostic> {
     let (ctx, probe_transport) = env;
-    let deadline = Instant::now() + Duration::from_millis(svc.ready.timeout_ms);
+    let deadline = Instant::now() + Duration::from_millis(svc.ready.timeout);
 
     loop {
         if ctx.cancel_flag.load(Ordering::SeqCst) {
@@ -901,7 +901,7 @@ async fn wait_service_ready(
         if after_rem.is_zero() {
             break;
         }
-        let sleep_dur = Duration::from_millis(svc.ready.interval_ms).min(after_rem);
+        let sleep_dur = Duration::from_millis(svc.ready.interval).min(after_rem);
 
         tokio::select! {
             wait_res = guard.child.wait() => {
@@ -939,14 +939,14 @@ async fn wait_service_ready(
             "service '{svc_name}' in profile '{}' did not become ready at {} within {} ms",
             ctx.profile.name,
             format_endpoint(&svc.base_url),
-            svc.ready.timeout_ms
+            svc.ready.timeout
         )
     } else {
         format!(
             "service '{svc_name}' in profile '{}' did not become ready at {} within {} ms: {tail}",
             ctx.profile.name,
             format_endpoint(&svc.base_url),
-            svc.ready.timeout_ms
+            svc.ready.timeout
         )
     };
     Err(Diagnostic::new(

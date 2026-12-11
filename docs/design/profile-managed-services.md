@@ -46,7 +46,7 @@ sequenceDiagram
       Sup-->>CLI: "Return SERVICE_START_FAILED (port already in use)"
     else "Not ready"
       Sup->>Svc: "env_clear(), inject base env + profile.env + script.env, spawn process_group(0)"
-      loop "Every intervalMs until ready.timeoutMs"
+      loop "Every interval until ready.timeout"
         Sup->>Svc: "try_wait() check for premature exit"
         Sup->>Net: "Probe TCP connect or HTTP GET ready.path"
       end
@@ -106,7 +106,7 @@ profiles:
       - id: init_spanner_schema
         script:
           run: ./scripts/init_emulator_schema.sh
-        timeoutMs: 20000
+        timeout: 20000
     teardown:
       - id: clean_temp_artifacts
         script:
@@ -124,8 +124,8 @@ profiles:
         ready:
           path: [api, v1, healthz]
           expectedStatus: [200, 204]
-          timeoutMs: 30000
-          intervalMs: 100
+          timeout: 30000
+          interval: 100
 ```
 
 Field specifications and static/runtime constraints:
@@ -133,14 +133,14 @@ Field specifications and static/runtime constraints:
 - **`configScriptBlock`** (used by `profile.setup[*].script`, `profile.teardown[*].script`, and `services.<name>.script`):
   - `run` (required, non-empty string), `shell` (optional `"bash" | "sh" | "python3"`, default `"bash"`), `workingDir` (optional contained relative path without `..` or symlinks), and `env` (optional map of `^[A-Za-z_][A-Za-z0-9_]*$` to `stringOrEnv`, enforcing the same sensitive-key `{env: VAR}` rule as `profiles.<profile>.env`).
 - **`profileHookStep`** (`profiles.<profile>.setup[*]` and `profiles.<profile>.teardown[*]`):
-  - `required: ["id", "script"]`, optional `timeoutMs` (`1..=600000`, defaulting to `defaults.stepTimeoutMs`, not capped by `defaults.stepTimeoutMs` when explicitly set larger for slow builds/migrations). Hook `id` values must be unique across `setup` and `teardown` within the same profile (`DUPLICATE_ID`).
+  - `required: ["id", "script"]`, optional `timeout` (`1..=600000`, defaulting to `defaults.stepTimeout`, not capped by `defaults.stepTimeout` when explicitly set larger for slow builds/migrations). Hook `id` values must be unique across `setup` and `teardown` within the same profile (`DUPLICATE_ID`).
 - **`services.<name>.script`**, **`services.<name>.ready`**, and **`services.<name>.reuseExisting`**:
   - `reuseExisting` (optional boolean, default `false`): valid only when `script` is declared on the same service (`SCHEMA_ERROR` if `ready` or `reuseExisting` is set without `script`).
   - `ready` (optional object):
     - `path` (optional array of static path segments, validated with `validate_static_path_segment`): when omitted, readiness probes TCP connect to `baseUrl` `host:port`; when present, readiness sends `HTTP GET` (using `HttpTransport::new_isolated()`, no redirect follow, no proxy) to `baseUrl` extended with `path`.
     - `expectedStatus` (optional integer `100..=599` or non-empty array of integers, default `[200]`): allowed only when `ready.path` is set (`SCHEMA_ERROR` if `expectedStatus` is specified on a TCP-only probe).
-    - `timeoutMs` (optional integer `100..=600000`, default `30000`).
-    - `intervalMs` (optional integer `10..=10000`, default `100`).
+    - `timeout` (optional integer `100..=600000`, default `30000`).
+    - `interval` (optional integer `10..=10000`, default `100`).
   - **Same-origin sibling resolution & collision check**:
     - Two services in the same profile with resolved `(scheme, host, port)` equal must not both declare `script` (`INVALID_PROFILE` at compile time for literal URLs and at profile resolution time for `{env: VAR}` URLs).
     - When selected scenarios require service `B` (which has no `script`), and service `A` in the same profile has `script` with the same resolved `(scheme, host, port)`, `resolve_profile_for_scenarios` automatically includes `A` in `needed_services` so `A`'s daemon starts before `B` is called.
@@ -150,7 +150,7 @@ Field specifications and static/runtime constraints:
 
 - Add two `DiagnosticCode` variants:
   - `PROFILE_HOOK_FAILED`: a `profile.setup` or `profile.teardown` script failed to spawn, exited non-zero, or timed out (user `Ctrl-C` cancellation emits `CANCELLED`).
-  - `SERVICE_START_FAILED`: a managed `service.script` found its endpoint already occupied under `reuseExisting: false`, failed to spawn, exited before becoming ready, or exceeded `ready.timeoutMs` (including masked, 4 KiB-bounded `stderr`/`stdout` output).
+  - `SERVICE_START_FAILED`: a managed `service.script` found its endpoint already occupied under `reuseExisting: false`, failed to spawn, exited before becoming ready, or exceeded `ready.timeout` (including masked, 4 KiB-bounded `stderr`/`stdout` output).
 - Suite-level hook or service startup failures set `Report.exitCode = 3` (`130` if interrupted by `Ctrl-C`), append structured `Diagnostic` entries to `Report.diagnostics`, mark unexecuted selected scenarios as `NOT_RUN`, and still execute reverse-order service shutdown and `profile.teardown` (appending any `profile.teardown` failures to `Report.diagnostics` and upgrading an otherwise-`0`/`1` suite exit code to `3`).
 - `spectl validate` and `spectl lint` remain 100% offline and never spawn `profile.setup`, `service.script`, or `profile.teardown`. `spectl lint` treats a service `A` with `script` as used whenever a same-origin sibling service `B` is used by any scenario, avoiding false `UNUSED_SERVICE` warnings on single-binary REST+GraphQL configs.
 
@@ -168,7 +168,7 @@ Field specifications and static/runtime constraints:
 | --- | --- | --- |
 | Stale background server causes false pass in CI or `diff` | integration | With an external listener already bound to `:PORT` and `reuseExisting: false` (default), `spectl run` aborts before running scenarios with `SERVICE_START_FAILED` (exit `3`) and leaves the external listener alive. |
 | Local developer server gets killed when `reuseExisting: true` | integration | With an external HTTP server already serving `:PORT` and `reuseExisting: true`, `spectl run` skips `service.script`, passes the scenario against the external server, and the external server still responds after `spectl` exits `0`. |
-| Daemon crashes on startup and wastes full 30s timeout | integration | A `service.script` that prints a secret env value to `stderr` and exits `1` after `50ms` under `ready.timeoutMs: 30000` fails in `< 2s` with `SERVICE_START_FAILED` (exit `3`) and `[masked-secret]` in `Report.diagnostics`. |
+| Daemon crashes on startup and wastes full 30s timeout | integration | A `service.script` that prints a secret env value to `stderr` and exits `1` after `50ms` under `ready.timeout: 30000` fails in `< 2s` with `SERVICE_START_FAILED` (exit `3`) and `[masked-secret]` in `Report.diagnostics`. |
 | GraphQL-only scenario fails to boot shared HTTP+GraphQL binary | integration | When `order-api` (`http://127.0.0.1:PORT`) declares `script` and `order-graphql` (`http://127.0.0.1:PORT/graphql`) omits `script`, running `--id` on a GraphQL-only scenario automatically boots `order-api`'s daemon, passes `spectl lint` with `0` findings, and kills the daemon process group on exit. |
 | Failed service startup skips `profile.teardown` and leaks resources | integration | When `profile.setup` creates a marker file, `service.script` exits `1`, and `profile.teardown` removes the marker file, `spectl run` exits `3` with `SERVICE_START_FAILED` and the marker file has been removed by `profile.teardown`. |
 | `spectl diff` leaks or collides across two managed servers | integration | Configuring `reference` (`:PORT_A`) and `candidate` (`:PORT_B`) with distinct `service.script` daemons allows `spectl diff` to boot both without external pre-start, compare projections, and terminate both process groups before exiting. |
@@ -176,7 +176,7 @@ Field specifications and static/runtime constraints:
 
 ## Drawbacks
 
-- **Cold compilation latency shifts into `ready.timeoutMs`**: If `service.script.run` invokes `cargo run` or `go run` on an uncached tree, compilation exceeding `30000ms` fails readiness unless `ready.timeoutMs` is raised or compilation runs in a `profile.setup` step with a larger `timeoutMs`.
+- **Cold compilation latency shifts into `ready.timeout`**: If `service.script.run` invokes `cargo run` or `go run` on an uncached tree, compilation exceeding `30000ms` fails readiness unless `ready.timeout` is raised or compilation runs in a `profile.setup` step with a larger `timeout`.
 - **Single-host port coordination remains static per profile**: `baseUrl` still declares an explicit port (or `{env: VAR}`) rather than kernel-assigned `:0` port discovery, so concurrent `spectl` invocations on the same host must use distinct ports via `{env: ...}`.
 
 ## Alternatives

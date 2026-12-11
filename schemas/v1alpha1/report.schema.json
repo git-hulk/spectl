@@ -11,7 +11,7 @@
     "runId",
     "engineVersion",
     "startedAt",
-    "durationMs",
+    "duration",
     "interrupted",
     "requireAllPass",
     "summary",
@@ -33,7 +33,7 @@
     "implementationRef": { "type": "string" },
     "sourceRevision": { "type": "string" },
     "startedAt": { "type": "string", "minLength": 1 },
-    "durationMs": { "type": "integer", "minimum": 0 },
+    "duration": { "type": "integer", "minimum": 0 },
     "interrupted": { "type": "boolean" },
     "requireAllPass": { "type": "boolean" },
     "summary": {
@@ -98,7 +98,7 @@
         "status": { "enum": ["PASS", "FAIL", "ERROR", "SKIPPED", "NOT_RUN"] },
         "httpStatus": { "type": "integer", "minimum": 100, "maximum": 599 },
         "exitCode": { "type": "integer" },
-        "durationMs": { "type": "integer", "minimum": 0 },
+        "duration": { "type": "integer", "minimum": 0 },
         "code": { "type": "string" },
         "message": { "type": "string" },
         "missingVariables": {
@@ -130,7 +130,7 @@
         "status": { "enum": ["PASS", "FAIL", "ERROR", "NOT_RUN"] },
         "primaryStatus": { "enum": ["PASS", "FAIL", "ERROR", "NOT_RUN"] },
         "teardownStatus": { "enum": ["PASS", "FAIL", "ERROR", "NOT_RUN"] },
-        "durationMs": { "type": "integer", "minimum": 0 },
+        "duration": { "type": "integer", "minimum": 0 },
         "steps": {
           "type": "array",
           "items": { "$ref": "#/$defs/stepEvidence" }
@@ -153,7 +153,7 @@
     "scenarioReport": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["specId", "specDigest", "complexity", "status", "durationMs"],
+      "required": ["specId", "specDigest", "complexity", "status", "duration"],
       "properties": {
         "specId": { "type": "string", "minLength": 1 },
         "specDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
@@ -163,7 +163,7 @@
         "primaryStatus": { "enum": ["PASS", "FAIL", "ERROR", "NOT_RUN"] },
         "teardownStatus": { "enum": ["PASS", "FAIL", "ERROR", "NOT_RUN"] },
         "code": { "type": "string" },
-        "durationMs": { "type": "integer", "minimum": 0 },
+        "duration": { "type": "integer", "minimum": 0 },
         "waiver": { "$ref": "#/$defs/waiverInfo" },
         "steps": {
           "type": "array",

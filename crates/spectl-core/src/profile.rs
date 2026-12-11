@@ -24,7 +24,7 @@ pub struct ResolvedScript {
 pub struct ResolvedProfileHook {
     pub id: String,
     pub script: ResolvedScript,
-    pub timeout_ms: Option<u64>,
+    pub timeout: Option<u64>,
 }
 
 /// Runtime-resolved service ready for HTTP / GraphQL execution (and optional daemon lifecycle).
@@ -397,7 +397,7 @@ where
         resolved_setup.push(ResolvedProfileHook {
             id: hook.id.clone(),
             script: scr,
-            timeout_ms: hook.timeout_ms,
+            timeout: hook.timeout,
         });
     }
 
@@ -415,7 +415,7 @@ where
         resolved_teardown.push(ResolvedProfileHook {
             id: hook.id.clone(),
             script: scr,
-            timeout_ms: hook.timeout_ms,
+            timeout: hook.timeout,
         });
     }
 

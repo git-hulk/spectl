@@ -461,7 +461,7 @@ apiVersion: spectl/v1alpha1
 kind: Config
 name: transport-safety
 defaults:
-  stepTimeoutMs: 150
+  stepTimeout: 150
   maxResponseBytes: 4096
 profiles:
   local:

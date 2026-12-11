@@ -15,9 +15,9 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "stepTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 600000 },
-        "scenarioTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 3600000 },
-        "teardownTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 600000 },
+        "stepTimeout": { "type": "integer", "minimum": 1, "maximum": 600000 },
+        "scenarioTimeout": { "type": "integer", "minimum": 1, "maximum": 3600000 },
+        "teardownTimeout": { "type": "integer", "minimum": 1, "maximum": 600000 },
         "maxRequestBytes": { "type": "integer", "minimum": 1, "maximum": 67108864 },
         "maxResponseBytes": { "type": "integer", "minimum": 1, "maximum": 67108864 }
       }
@@ -65,7 +65,7 @@
       "properties": {
         "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
         "script": { "$ref": "#/$defs/configScriptBlock" },
-        "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 600000 }
+        "timeout": { "type": "integer", "minimum": 1, "maximum": 600000 }
       }
     },
     "serviceReady": {
@@ -86,8 +86,8 @@
             }
           ]
         },
-        "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 600000 },
-        "intervalMs": { "type": "integer", "minimum": 10, "maximum": 10000 }
+        "timeout": { "type": "integer", "minimum": 100, "maximum": 600000 },
+        "interval": { "type": "integer", "minimum": 10, "maximum": 10000 }
       }
     },
     "authPreset": {

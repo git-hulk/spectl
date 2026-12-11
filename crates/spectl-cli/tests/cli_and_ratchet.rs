@@ -352,17 +352,17 @@ entries:
         "engineVersion": "0.1.0",
         "profile": "local",
         "startedAt": "2026-12-10T06:00:00Z",
-        "durationMs": 20,
+        "duration": 20,
         "interrupted": false,
         "requireAllPass": false,
         "summary": {"selected": 6, "pass": 1, "fail": 2, "error": 1, "invalid": 0, "xfail": 1, "xpass": 1, "notRun": 0},
         "scenarios": [
-            {"specId": "z.pass", "specDigest": digest, "complexity": 1, "status": "PASS", "durationMs": 1},
-            {"specId": "a.error", "specDigest": digest, "complexity": 2, "status": "ERROR", "durationMs": 1},
-            {"specId": "b.xpass", "specDigest": digest, "complexity": 3, "status": "XPASS", "durationMs": 1},
-            {"specId": "orders.hard_fail", "specDigest": digest, "complexity": 50, "status": "FAIL", "durationMs": 1},
-            {"specId": "orders.easy_xfail", "specDigest": digest, "complexity": 10, "status": "XFAIL", "durationMs": 1},
-            {"specId": "orders.easy_fail", "specDigest": digest, "complexity": 10, "status": "FAIL", "durationMs": 1}
+            {"specId": "z.pass", "specDigest": digest, "complexity": 1, "status": "PASS", "duration": 1},
+            {"specId": "a.error", "specDigest": digest, "complexity": 2, "status": "ERROR", "duration": 1},
+            {"specId": "b.xpass", "specDigest": digest, "complexity": 3, "status": "XPASS", "duration": 1},
+            {"specId": "orders.hard_fail", "specDigest": digest, "complexity": 50, "status": "FAIL", "duration": 1},
+            {"specId": "orders.easy_xfail", "specDigest": digest, "complexity": 10, "status": "XFAIL", "duration": 1},
+            {"specId": "orders.easy_fail", "specDigest": digest, "complexity": 10, "status": "FAIL", "duration": 1}
         ],
         "diagnostics": [],
         "exitCode": 3

@@ -289,8 +289,8 @@ fn compile_step(
         );
     }
 
-    let timeout_ms = s_obj
-        .get("timeoutMs")
+    let timeout = s_obj
+        .get("timeout")
         .and_then(SpecValue::as_number)
         .and_then(SpecNumber::to_u64_exact);
 
@@ -966,7 +966,7 @@ fn compile_step(
         capture,
         diff,
         requires,
-        timeout_ms,
+        timeout,
     })
 }
 

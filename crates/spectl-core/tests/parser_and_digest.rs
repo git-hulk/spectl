@@ -196,7 +196,7 @@ fn a07_exact_value_jsonpath_and_header_assertion_semantics() {
         headers,
         body_kind: ResponseMode::Json,
         body,
-        duration_ms: 5,
+        duration: 5,
     };
 
     let check_body = |jp: &str, op: AssertionOp| -> bool {

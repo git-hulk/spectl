@@ -9,7 +9,7 @@ pub enum AdapterDecodeOutcome {
     Valid(Observation),
     ContractFailure {
         http_status: u16,
-        duration_ms: u64,
+        duration: u64,
         code: DiagnosticCode,
         message: String,
     },

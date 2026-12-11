@@ -67,7 +67,7 @@ pub fn render_junit_report(report: &Report) -> String {
                 || (!report.require_all_pass && s.status == GateScenarioStatus::Xfail)
         })
         .count();
-    let suite_secs = (report.duration_ms as f64) / 1000.0;
+    let suite_secs = (report.duration as f64) / 1000.0;
 
     let _ = writeln!(
         out,
@@ -88,7 +88,7 @@ pub fn render_junit_report(report: &Report) -> String {
 }
 
 fn write_junit_testcase(out: &mut String, sc: &ScenarioReport, require_all_pass: bool) {
-    let secs = (sc.duration_ms as f64) / 1000.0;
+    let secs = (sc.duration as f64) / 1000.0;
     let name = xml_escape(&sc.spec_id);
     match sc.status {
         GateScenarioStatus::Pass => {

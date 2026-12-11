@@ -248,7 +248,7 @@ pub struct StepEvidence {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
+    pub duration: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<DiagnosticCode>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -277,7 +277,7 @@ pub struct SideReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub teardown_status: Option<RawScenarioStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
+    pub duration: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<StepEvidence>>,
 }
@@ -308,7 +308,7 @@ pub struct ScenarioReport {
     pub teardown_status: Option<RawScenarioStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<DiagnosticCode>,
-    pub duration_ms: u64,
+    pub duration: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiver: Option<WaiverEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -353,7 +353,7 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub known_failures_digest: Option<String>,
     pub started_at: String,
-    pub duration_ms: u64,
+    pub duration: u64,
     pub interrupted: bool,
     pub require_all_pass: bool,
     pub summary: SuiteSummary,

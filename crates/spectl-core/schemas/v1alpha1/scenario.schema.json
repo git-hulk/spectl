@@ -274,7 +274,7 @@
             "request": { "$ref": "#/$defs/request" },
             "expect": { "$ref": "#/$defs/expectBlock" },
             "capture": { "$ref": "#/$defs/captureMap" },
-            "timeoutMs": { "type": "integer", "minimum": 1 }
+            "timeout": { "type": "integer", "minimum": 1 }
           }
         },
         {
@@ -285,7 +285,7 @@
             "id": { "$ref": "#/$defs/ident" },
             "script": { "$ref": "#/$defs/scriptBlock" },
             "capture": { "$ref": "#/$defs/captureMap" },
-            "timeoutMs": { "type": "integer", "minimum": 1 }
+            "timeout": { "type": "integer", "minimum": 1 }
           }
         }
       ]
@@ -300,7 +300,7 @@
         "expect": { "$ref": "#/$defs/expectBlock" },
         "capture": { "$ref": "#/$defs/captureMap" },
         "diff": { "$ref": "#/$defs/diffBlock" },
-        "timeoutMs": { "type": "integer", "minimum": 1 }
+        "timeout": { "type": "integer", "minimum": 1 }
       }
     },
     "teardownStep": {
@@ -318,7 +318,7 @@
             },
             "request": { "$ref": "#/$defs/request" },
             "expect": { "$ref": "#/$defs/expectBlock" },
-            "timeoutMs": { "type": "integer", "minimum": 1 }
+            "timeout": { "type": "integer", "minimum": 1 }
           }
         },
         {
@@ -333,7 +333,7 @@
               "items": { "$ref": "#/$defs/ident" }
             },
             "script": { "$ref": "#/$defs/scriptBlock" },
-            "timeoutMs": { "type": "integer", "minimum": 1 }
+            "timeout": { "type": "integer", "minimum": 1 }
           }
         }
       ]

@@ -205,9 +205,9 @@ specDir: specs
 knownFailuresFile: known-failures.yaml
 
 defaults:
-  stepTimeoutMs: 10000
-  scenarioTimeoutMs: 60000
-  cleanupTimeoutMs: 15000
+  stepTimeout: 10000
+  scenarioTimeout: 60000
+  teardownTimeout: 15000
   maxRequestBytes: 1048576
   maxResponseBytes: 2097152
 
@@ -353,7 +353,7 @@ Step 字段：
 | `expect` | yes | 非空 Assertion 数组；每步至少有一个明确 `/status` 的 `eq` 或 `one_of` 断言 |
 | `capture` | no | `variable_name: JSON Pointer`；默认空；cleanup 禁止定义 capture |
 | `compare` | no | 非空 JSON Pointer 数组；仅 `steps` 可声明；仅在 compare 命令中执行 |
-| `timeoutMs` | no | 正整数；有效超时为该值、项目默认值及阶段剩余预算的最小值 |
+| `timeout` | no | 正整数；有效超时为该值、项目默认值及阶段剩余预算的最小值 |
 | `requires` | cleanup only | 清理步骤所需的已捕获变量；缺失则跳过该步骤并记录原因 |
 
 断言 ID 与 Step ID 使用相同的语法，在 Step 内唯一。`setup` / `steps` / `cleanup` 内均使用同一 Action 和 Assertion 结构；没有独立 Fixture DSL。
@@ -527,13 +527,13 @@ HTTP and GraphQL adapters share the following internal JSON shape:
   "headers": {"content-type": ["application/json"]},
   "bodyKind": "json",
   "body": {"data": {"order": {"id": "123", "status": "PENDING"}}},
-  "durationMs": 12
+  "duration": 12
 }
 ```
 
 - `headers`: lowercase name → ordered array of values; values that cannot be represented as valid UTF-8 are represented as JSON null, not silently dropped. Header values are never automatically exported in reports.
 - `bodyKind`: `json`, `text`, `empty` according to declared mode. Invalid responses are represented by protocol failure evidence instead of a successful Observation.
-- `durationMs`: monotonic elapsed time from request start to full bounded response read, rounded down to integer milliseconds; diagnostic only. Capture, assertions and compare projections MUST NOT reference it. Phase 1 does not enforce latency SLAs.
+- `duration`: monotonic elapsed time from request start to full bounded response read, rounded down to integer milliseconds; diagnostic only. Capture, assertions and compare projections MUST NOT reference it. Phase 1 does not enforce latency SLAs.
 - Missing JSON field and JSON null are distinct. Empty HTTP response with `bodyKind: empty` differs from JSON response `null` with `bodyKind: json`.
 - Observation is an internal, ephemeral structure. Reporting follows §11 and never dumps it by default.
 
@@ -657,7 +657,7 @@ Phase 1 deliberately does not start services or databases. The caller supplies a
 
 ### 8.3 Timeout and cancellation
 
-All network requests are bounded by `min(stepTimeoutMs, defaults.stepTimeoutMs, remaining_phase_budget)`. Scenario deadline includes setup and business steps but excludes cleanup, which has its own deadline. Response body streaming reads and request send share the same deadline. DNS/connect/TLS/headers/body/timeout/cancellation errors classify ERROR with stage-specific codes.
+All network requests are bounded by `min(stepTimeout, defaults.stepTimeout, remaining_phase_budget)`. Scenario deadline includes setup and business steps but excludes cleanup, which has its own deadline. Response body streaming reads and request send share the same deadline. DNS/connect/TLS/headers/body/timeout/cancellation errors classify ERROR with stage-specific codes.
 
 No automatic retry, polling, redirect, or mutation replay. A timeout may occur after the server committed a mutation, so automatic retries would be unsafe. Eventual consistency should initially be tested with existing code tests or a deterministic service-provided test API; bounded eventual assertions may be designed later.
 
@@ -1070,7 +1070,7 @@ Versioned format: `spec-report/v1alpha1`. 以下报告展示一次单场景运�
   "engineVersion": "0.1.0",
   "profile": "local",
   "startedAt": "2026-12-10T06:00:00Z",
-  "durationMs": 44,
+  "duration": 44,
   "interrupted": false,
   "requireAllPass": false,
   "summary": {
@@ -1092,7 +1092,7 @@ Versioned format: `spec-report/v1alpha1`. 以下报告展示一次单场景运�
       "status": "FAIL",
       "primaryStatus": "FAIL",
       "cleanupStatus": "PASS",
-      "durationMs": 44,
+      "duration": 44,
       "steps": [
         {"id": "create_order", "phase": "setup", "status": "PASS", "httpStatus": 201,
           "assertions": [{"id": "status", "status": "PASS"}, {"id": "initial_state", "status": "PASS"}]},
@@ -1123,10 +1123,10 @@ Versioned format: `spec-report/v1alpha1`. 以下报告展示一次单场景运�
 
 Required evidence fields and rules:
 
-- Report: apiVersion, kind, mode, runId, engineVersion, startedAt, durationMs, interrupted, requireAllPass, summary, scenarios, diagnostics, exitCode. Normal run requires profile; compare requires referenceProfile and candidateProfile instead. `requireAllPass` is false in compare mode.
+- Report: apiVersion, kind, mode, runId, engineVersion, startedAt, duration, interrupted, requireAllPass, summary, scenarios, diagnostics, exitCode. Normal run requires profile; compare requires referenceProfile and candidateProfile instead. `requireAllPass` is false in compare mode.
 - Recommended optional fields: configDigest, knownFailuresDigest, implementationRef (trusted caller supplied), source revision. CI SHOULD record these when available; never hash secret values into public digests. The example omits them for brevity.
-- Each Scenario: specId, specDigest, complexity, rawStatus, status, primaryStatus, cleanupStatus, durationMs, steps. For compare, use `reference` / `candidate` nested raw scenario results or explicit `NOT_RUN`, and `differences` array (stepId, path, reference/candidate evidence, code); comparison outcome is top-level scenario status. Do not invent execution evidence for a side not run.
-- Each Step: id, phase, status, assertions; httpStatus only if response status was received. Optional durationMs, diagnostic code, missing variable names, or cleanup skip reason. On protocol/transport error, assertions are empty and diagnostic explains why. Unexecuted steps are recorded as NOT_RUN with empty assertions.
+- Each Scenario: specId, specDigest, complexity, rawStatus, status, primaryStatus, cleanupStatus, duration, steps. For compare, use `reference` / `candidate` nested raw scenario results or explicit `NOT_RUN`, and `differences` array (stepId, path, reference/candidate evidence, code); comparison outcome is top-level scenario status. Do not invent execution evidence for a side not run.
+- Each Step: id, phase, status, assertions; httpStatus only if response status was received. Optional duration, diagnostic code, missing variable names, or cleanup skip reason. On protocol/transport error, assertions are empty and diagnostic explains why. Unexecuted steps are recorded as NOT_RUN with empty assertions.
 - Failed assertions: id, status, code, path, operator, expected/actual typed evidence where applicable. Missing is `{ "kind": "missing" }`; JSON null is `{ "kind": "null" }`. `kind` otherwise `boolean`, `number`, `string`, `array`, `object`. When permitted, unredacted evidence can include `value` and `redacted: false`; redacted evidence omits `value`. An operator without expected value omits `expected` entirely.
 - XFAIL/XPASS entries include the relevant approved ledger identity and reason reference (sanitize user-provided text); do not erase raw status. Suite counters are derived from gate status, not raw status.
 - Preflight INVALID has no executed scenarios, non-empty diagnostics, and exit 2; selection-empty has no scenarios, `NO_MATCH`, and exit 4. Do not fabricate a scenario-level INVALID count for a project-wide error. `selected` means successfully resolved selection size; use 0 if no selection can be resolved.
@@ -1231,7 +1231,7 @@ The implementation is not complete until these tests are automated. Each accepta
 | A03 | Duplicate Spec ID, Step ID, assertion ID or capture name | INVALID. |
 | A04 | Forward reference, reference to cleanup capture or undefined variable | INVALID. |
 | A05 | Missing target or actor in selected profile; missing credential env | INVALID before any selected request. |
-| A06 | Invalid pointer escape, durationMs reference, unsupported operator, missing expected value | INVALID. |
+| A06 | Invalid pointer escape, duration reference, unsupported operator, missing expected value | INVALID. |
 | A07 | JSON null vs missing; type mismatch; large adjacent integers; decimal equality; object key order; array order | Exact results per §7. |
 | A08 | HTTP status 404/500 with declared expected body/status | PASS; not transport ERROR. |
 | A09 | HTTP invalid JSON, wrong content type, or unexpected body in empty mode | FAIL, not XFAIL. |

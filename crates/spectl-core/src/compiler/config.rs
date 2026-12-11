@@ -57,25 +57,25 @@ pub fn compile_project_config(
     let mut defaults = ProjectDefaults::default();
     if let Some(def_obj) = obj.get("defaults").and_then(SpecValue::as_object) {
         if let Some(v) = def_obj
-            .get("stepTimeoutMs")
+            .get("stepTimeout")
             .and_then(SpecValue::as_number)
             .and_then(SpecNumber::to_u64_exact)
         {
-            defaults.step_timeout_ms = v;
+            defaults.step_timeout = v;
         }
         if let Some(v) = def_obj
-            .get("scenarioTimeoutMs")
+            .get("scenarioTimeout")
             .and_then(SpecValue::as_number)
             .and_then(SpecNumber::to_u64_exact)
         {
-            defaults.scenario_timeout_ms = v;
+            defaults.scenario_timeout = v;
         }
         if let Some(v) = def_obj
-            .get("teardownTimeoutMs")
+            .get("teardownTimeout")
             .and_then(SpecValue::as_number)
             .and_then(SpecNumber::to_u64_exact)
         {
-            defaults.teardown_timeout_ms = v;
+            defaults.teardown_timeout = v;
         }
         if let Some(v) = def_obj
             .get("maxRequestBytes")
@@ -406,18 +406,18 @@ pub fn compile_project_config(
                 }
 
                 if let Some(t) = r_obj
-                    .get("timeoutMs")
+                    .get("timeout")
                     .and_then(SpecValue::as_number)
                     .and_then(SpecNumber::to_u64_exact)
                 {
-                    ready.timeout_ms = t;
+                    ready.timeout = t;
                 }
                 if let Some(iv) = r_obj
-                    .get("intervalMs")
+                    .get("interval")
                     .and_then(SpecValue::as_number)
                     .and_then(SpecNumber::to_u64_exact)
                 {
-                    ready.interval_ms = iv;
+                    ready.interval = iv;
                 }
             }
 
@@ -643,8 +643,8 @@ fn compile_profile_hook(
         );
     }
 
-    let timeout_ms = h_obj
-        .get("timeoutMs")
+    let timeout = h_obj
+        .get("timeout")
         .and_then(SpecValue::as_number)
         .and_then(SpecNumber::to_u64_exact);
 
@@ -661,7 +661,7 @@ fn compile_profile_hook(
     ProfileHookConfig {
         id,
         script,
-        timeout_ms,
+        timeout,
     }
 }
 

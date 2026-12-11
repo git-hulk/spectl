@@ -55,7 +55,7 @@ pub struct RawScenarioExecution {
     pub raw_status: RawScenarioStatus,
     pub primary_status: RawScenarioStatus,
     pub teardown_status: RawScenarioStatus,
-    pub duration_ms: u64,
+    pub duration: u64,
     pub steps: Vec<StepEvidence>,
     /// `(step_id, pointer_str) -> Option<SpecValue>` (`None` = Missing) captured before cleanup for `compare` mode (§9.2).
     pub projections: BTreeMap<(String, String), Option<SpecValue>>,
@@ -157,7 +157,7 @@ pub async fn run_suite(
                 primary_status: Some(raw_exec.primary_status),
                 teardown_status: Some(raw_exec.teardown_status),
                 code: None,
-                duration_ms: raw_exec.duration_ms,
+                duration: raw_exec.duration,
                 waiver,
                 steps: Some(raw_exec.steps),
                 reference: None,
@@ -200,7 +200,7 @@ pub async fn run_suite(
         config_digest,
         known_failures_digest: ledger.digest.clone(),
         started_at,
-        duration_ms: suite_start.elapsed().as_millis() as u64,
+        duration: suite_start.elapsed().as_millis() as u64,
         interrupted,
         require_all_pass: options.require_all_pass,
         summary,
@@ -269,7 +269,7 @@ pub fn preflight_invalid_report(
         config_digest: None,
         known_failures_digest: None,
         started_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        duration_ms: 0,
+        duration: 0,
         interrupted: false,
         require_all_pass,
         summary: SuiteSummary::default(),
@@ -298,7 +298,7 @@ pub fn not_run_scenario_report(scen: &CompiledScenario) -> ScenarioReport {
         primary_status: Some(RawScenarioStatus::NotRun),
         teardown_status: Some(RawScenarioStatus::NotRun),
         code: None,
-        duration_ms: 0,
+        duration: 0,
         waiver: None,
         steps: Some(steps),
         reference: None,
@@ -314,7 +314,7 @@ fn not_run_step_evidence(step: &CompiledStep) -> StepEvidence {
         status: StepExecutionStatus::NotRun,
         http_status: None,
         exit_code: None,
-        duration_ms: None,
+        duration: None,
         code: None,
         message: None,
         missing_variables: None,
@@ -365,7 +365,7 @@ pub async fn execute_scenario_raw(
                 raw_status: RawScenarioStatus::Error,
                 primary_status: RawScenarioStatus::Error,
                 teardown_status: RawScenarioStatus::NotRun,
-                duration_ms: scen_start.elapsed().as_millis() as u64,
+                duration: scen_start.elapsed().as_millis() as u64,
                 steps,
                 projections: BTreeMap::new(),
             };
@@ -397,7 +397,7 @@ pub async fn execute_scenario_raw(
             raw_status: RawScenarioStatus::Error,
             primary_status: RawScenarioStatus::Error,
             teardown_status: RawScenarioStatus::NotRun,
-            duration_ms: scen_start.elapsed().as_millis() as u64,
+            duration: scen_start.elapsed().as_millis() as u64,
             steps,
             projections: BTreeMap::new(),
         };
@@ -408,7 +408,7 @@ pub async fn execute_scenario_raw(
     let mut step_evidences: Vec<StepEvidence> =
         Vec::with_capacity(scen.setup.len() + scen.steps.len() + scen.teardown.len());
 
-    let main_deadline = scen_start + Duration::from_millis(defaults.scenario_timeout_ms);
+    let main_deadline = scen_start + Duration::from_millis(defaults.scenario_timeout);
     let mut primary_status = RawScenarioStatus::Pass;
 
     // 1. Setup phase (fail-fast)
@@ -475,7 +475,7 @@ pub async fn execute_scenario_raw(
     }
 
     // 3. Teardown phase (always runs with independent teardown deadline, attempting every eligible step §8.2)
-    let teardown_deadline = Instant::now() + Duration::from_millis(defaults.teardown_timeout_ms);
+    let teardown_deadline = Instant::now() + Duration::from_millis(defaults.teardown_timeout);
     let mut teardown_status = RawScenarioStatus::Pass;
     let mut skipped_required_teardown = false;
 
@@ -494,7 +494,7 @@ pub async fn execute_scenario_raw(
                 status: StepExecutionStatus::Skipped,
                 http_status: None,
                 exit_code: None,
-                duration_ms: Some(0),
+                duration: Some(0),
                 code: None,
                 message: None,
                 missing_variables: Some(missing.clone()),
@@ -547,7 +547,7 @@ pub async fn execute_scenario_raw(
         raw_status,
         primary_status,
         teardown_status,
-        duration_ms: scen_start.elapsed().as_millis() as u64,
+        duration: scen_start.elapsed().as_millis() as u64,
         steps: step_evidences,
         projections,
     }
@@ -591,7 +591,7 @@ async fn execute_reset_hook(
     let resp = transport
         .send_bounded(
             req,
-            Duration::from_millis(defaults.step_timeout_ms),
+            Duration::from_millis(defaults.step_timeout),
             defaults.max_request_bytes,
             defaults.max_response_bytes,
         )
@@ -626,7 +626,7 @@ async fn execute_single_step(
             status: StepExecutionStatus::Error,
             http_status: None,
             exit_code: None,
-            duration_ms: Some(0),
+            duration: Some(0),
             code: Some(DiagnosticCode::Cancelled),
             message: Some("execution cancelled by signal".to_string()),
             missing_variables: None,
@@ -643,7 +643,7 @@ async fn execute_single_step(
             status: StepExecutionStatus::Error,
             http_status: None,
             exit_code: None,
-            duration_ms: Some(0),
+            duration: Some(0),
             code: Some(DiagnosticCode::Timeout),
             message: Some("phase deadline expired before step execution".to_string()),
             missing_variables: None,
@@ -652,11 +652,11 @@ async fn execute_single_step(
         };
     };
 
-    let configured_step_ms = step
-        .timeout_ms
-        .map(|t| t.min(defaults.step_timeout_ms))
-        .unwrap_or(defaults.step_timeout_ms);
-    let effective_timeout = Duration::from_millis(configured_step_ms).min(remaining_phase);
+    let configured_step_timeout = step
+        .timeout
+        .map(|t| t.min(defaults.step_timeout))
+        .unwrap_or(defaults.step_timeout);
+    let effective_timeout = Duration::from_millis(configured_step_timeout).min(remaining_phase);
 
     let request_op = match &step.operation {
         StepOperation::Request(req) => req,
@@ -696,7 +696,7 @@ async fn execute_single_step(
                 status: StepExecutionStatus::Error,
                 http_status: None,
                 exit_code: None,
-                duration_ms: Some(0),
+                duration: Some(0),
                 code: Some(te.code),
                 message: Some(mask_secrets_and_controls(
                     &te.message,
@@ -734,7 +734,7 @@ async fn execute_single_step(
                 status: StepExecutionStatus::Error,
                 http_status: None,
                 exit_code: None,
-                duration_ms: None,
+                duration: None,
                 code: Some(te.code),
                 message: Some(mask_secrets_and_controls(
                     &te.message,
@@ -760,7 +760,7 @@ async fn execute_single_step(
         AdapterDecodeOutcome::Valid(o) => o,
         AdapterDecodeOutcome::ContractFailure {
             http_status,
-            duration_ms,
+            duration,
             code,
             message,
         } => {
@@ -775,7 +775,7 @@ async fn execute_single_step(
                 status: st,
                 http_status: Some(http_status),
                 exit_code: None,
-                duration_ms: Some(duration_ms),
+                duration: Some(duration),
                 code: Some(code),
                 message: Some(mask_secrets_and_controls(&message, &profile.secret_values)),
                 missing_variables: None,
@@ -845,7 +845,7 @@ async fn execute_single_step(
             status: st,
             http_status: Some(obs.status),
             exit_code: None,
-            duration_ms: Some(obs.duration_ms),
+            duration: Some(obs.duration),
             code: step_code,
             message: None,
             missing_variables: None,
@@ -867,7 +867,7 @@ async fn execute_single_step(
                     status: StepExecutionStatus::Error,
                     http_status: Some(obs.status),
                     exit_code: None,
-                    duration_ms: Some(obs.duration_ms),
+                    duration: Some(obs.duration),
                     code: Some(DiagnosticCode::CaptureMissing),
                     message: Some(format!(
                         "capture variable '{var_name}' ({}) resolved to missing value",
@@ -885,7 +885,7 @@ async fn execute_single_step(
                     status: StepExecutionStatus::Error,
                     http_status: Some(obs.status),
                     exit_code: None,
-                    duration_ms: Some(obs.duration_ms),
+                    duration: Some(obs.duration),
                     code: Some(DiagnosticCode::CaptureMissing),
                     message: Some(msg),
                     missing_variables: None,
@@ -919,7 +919,7 @@ async fn execute_single_step(
         status: StepExecutionStatus::Pass,
         http_status: Some(obs.status),
         exit_code: None,
-        duration_ms: Some(obs.duration_ms),
+        duration: Some(obs.duration),
         code: None,
         message: None,
         missing_variables: None,

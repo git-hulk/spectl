@@ -16,7 +16,7 @@ pub struct Observation {
     pub headers: BTreeMap<String, Vec<Option<String>>>,
     pub body_kind: ResponseMode,
     pub body: SpecValue,
-    pub duration_ms: u64,
+    pub duration: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

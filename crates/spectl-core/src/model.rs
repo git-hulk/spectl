@@ -27,9 +27,9 @@ impl ServiceType {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectDefaults {
-    pub step_timeout_ms: u64,
-    pub scenario_timeout_ms: u64,
-    pub teardown_timeout_ms: u64,
+    pub step_timeout: u64,
+    pub scenario_timeout: u64,
+    pub teardown_timeout: u64,
     pub max_request_bytes: usize,
     pub max_response_bytes: usize,
 }
@@ -37,9 +37,9 @@ pub struct ProjectDefaults {
 impl Default for ProjectDefaults {
     fn default() -> Self {
         Self {
-            step_timeout_ms: 10_000,
-            scenario_timeout_ms: 60_000,
-            teardown_timeout_ms: 15_000,
+            step_timeout: 10_000,
+            scenario_timeout: 60_000,
+            teardown_timeout: 15_000,
             max_request_bytes: 1_048_576,
             max_response_bytes: 2_097_152,
         }
@@ -64,15 +64,15 @@ pub struct ConfigScriptConfig {
 pub struct ProfileHookConfig {
     pub id: String,
     pub script: ConfigScriptConfig,
-    pub timeout_ms: Option<u64>,
+    pub timeout: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceReadyConfig {
     pub path: Option<Vec<String>>,
     pub expected_status: Vec<u16>,
-    pub timeout_ms: u64,
-    pub interval_ms: u64,
+    pub timeout: u64,
+    pub interval: u64,
 }
 
 impl Default for ServiceReadyConfig {
@@ -80,8 +80,8 @@ impl Default for ServiceReadyConfig {
         Self {
             path: None,
             expected_status: vec![200],
-            timeout_ms: 30_000,
-            interval_ms: 100,
+            timeout: 30_000,
+            interval: 100,
         }
     }
 }
@@ -542,7 +542,7 @@ pub struct CompiledStep {
     pub capture: BTreeMap<String, CaptureSource>,
     pub diff: Vec<ObservationSelector>,
     pub requires: Vec<String>,
-    pub timeout_ms: Option<u64>,
+    pub timeout: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
