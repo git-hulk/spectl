@@ -4,7 +4,8 @@ use crate::compiler::{load_and_compile_project, validate_base_url};
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::loader::{load_document_file, resolve_contained_path};
 use crate::model::{
-    CompiledRequest, CompiledScenario, StepOperation, StringOrEnv, StringOrRef, ValueTemplate,
+    CompiledRequest, CompiledScenario, EffectObserverConfig, StepOperation, StringOrEnv,
+    StringOrRef, ValueTemplate,
 };
 use crate::profile::{resolve_request_service_name, validate_logical_profile_bindings};
 use crate::value::SpecValue;
@@ -55,6 +56,7 @@ pub fn lint_project(config_path: &Path) -> Result<LintReport, Vec<Diagnostic>> {
         }
 
         let mut used_services: BTreeSet<&str> = BTreeSet::new();
+        let mut used_effects: BTreeSet<&str> = BTreeSet::new();
         let mut used_auth: BTreeSet<&str> = BTreeSet::new();
 
         if let Some(ref rst) = prof_cfg.reset {
@@ -79,6 +81,17 @@ pub fn lint_project(config_path: &Path) -> Result<LintReport, Vec<Diagnostic>> {
                     }
                     if let Some(auth_name) = req.auth() {
                         used_auth.insert(auth_name);
+                    }
+                }
+                for eff_chk in &step.effects {
+                    used_effects.insert(eff_chk.effect.as_str());
+                    if let Some(EffectObserverConfig::Http { service, auth, .. }) =
+                        prof_cfg.effects.get(&eff_chk.effect)
+                    {
+                        used_services.insert(service.as_str());
+                        if let Some(a) = auth {
+                            used_auth.insert(a.as_str());
+                        }
                     }
                 }
             }
@@ -147,6 +160,21 @@ pub fn lint_project(config_path: &Path) -> Result<LintReport, Vec<Diagnostic>> {
                 );
             }
         }
+
+        for eff_name in prof_cfg.effects.keys() {
+            if !used_effects.contains(eff_name.as_str()) {
+                findings.push(
+                    Diagnostic::new(
+                        DiagnosticCode::UnusedEffect,
+                        format!(
+                            "effect observer '{eff_name}' in profile '{prof_name}' is not used by any scenario"
+                        ),
+                    )
+                    .with_file(&config_rel)
+                    .with_path(format!("/profiles/{prof_name}/effects/{eff_name}")),
+                );
+            }
+        }
     }
 
     // 4a. Non-lowercase HTTP header names in Config `auth.<name>.headers`
@@ -183,6 +211,45 @@ pub fn lint_project(config_path: &Path) -> Result<LintReport, Vec<Diagnostic>> {
                                         "/profiles/{prof_name}/auth/{auth_name}/headers/{raw_h}"
                                     )),
                                 );
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(eff_map) = prof_val
+                .as_object()
+                .and_then(|o| o.get("effects"))
+                .and_then(SpecValue::as_object)
+            {
+                for (eff_name, eff_val) in eff_map {
+                    if let Some(routes_arr) = eff_val
+                        .as_object()
+                        .and_then(|o| o.get("routes"))
+                        .and_then(SpecValue::as_array)
+                    {
+                        for (r_idx, r_val) in routes_arr.iter().enumerate() {
+                            if let Some(hdrs_obj) = r_val
+                                .as_object()
+                                .and_then(|o| o.get("headers"))
+                                .and_then(SpecValue::as_object)
+                            {
+                                for raw_h in hdrs_obj.keys() {
+                                    if raw_h.bytes().any(|b| b.is_ascii_uppercase()) {
+                                        findings.push(
+                                            Diagnostic::new(
+                                                DiagnosticCode::NonLowercaseHeader,
+                                                format!(
+                                                    "HTTP header '{raw_h}' should be lowercase ('{}')",
+                                                    raw_h.to_ascii_lowercase()
+                                                ),
+                                            )
+                                            .with_file(&config_rel)
+                                            .with_path(format!(
+                                                "/profiles/{prof_name}/effects/{eff_name}/routes/{r_idx}/headers/{raw_h}"
+                                            )),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -250,6 +317,14 @@ pub fn lint_project(config_path: &Path) -> Result<LintReport, Vec<Diagnostic>> {
                     }
                 }
             }
+
+            for eff_chk in &step.effects {
+                if let Some(ref params) = eff_chk.params {
+                    for tpl in params.values() {
+                        collect_template_refs(tpl, &mut referenced_vars);
+                    }
+                }
+            }
         }
 
         for step in scen.setup.iter().chain(scen.steps.iter()) {
@@ -268,6 +343,25 @@ pub fn lint_project(config_path: &Path) -> Result<LintReport, Vec<Diagnostic>> {
                         .with_step(&step.id)
                         .with_path(format!("capture.{var_name}")),
                     );
+                }
+            }
+            for (e_idx, eff_chk) in step.effects.iter().enumerate() {
+                for var_name in eff_chk.capture.keys() {
+                    if !referenced_vars.contains(var_name.as_str()) {
+                        findings.push(
+                            Diagnostic::new(
+                                DiagnosticCode::UnusedCapture,
+                                format!(
+                                    "captured variable '{var_name}' in step '{}' effect '{}' is never referenced",
+                                    step.id, eff_chk.effect
+                                ),
+                            )
+                            .with_file(&scen.file)
+                            .with_spec(&scen.metadata.id)
+                            .with_step(&step.id)
+                            .with_path(format!("effects[{e_idx}].capture.{var_name}")),
+                        );
+                    }
                 }
             }
         }

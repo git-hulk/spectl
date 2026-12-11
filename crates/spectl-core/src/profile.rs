@@ -3,11 +3,15 @@
 //! Separated physically from `crate::compiler` so the static compiler never reads runtime
 //! environment credentials (§2.1).
 
-use crate::compiler::{is_json_content_type, is_sensitive_env_name, validate_base_url};
+use crate::compiler::{
+    is_json_content_type, is_sensitive_env_name, urls_share_host_port, validate_base_url,
+    validate_http_sink_listen_url,
+};
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::model::{
-    CompiledRequest, CompiledScenario, ConfigScriptConfig, HttpMethod, ProjectConfig, ScriptShell,
-    ServiceConfig, ServiceReadyConfig, ServiceType, StepOperation, StringOrEnv,
+    CompiledRequest, CompiledScenario, ConfigScriptConfig, EffectObserverConfig, HttpMethod,
+    HttpSinkRouteConfig, ProjectConfig, ScriptShell, ServiceConfig, ServiceReadyConfig,
+    ServiceType, StepOperation, StringOrEnv,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -38,6 +42,25 @@ pub struct ResolvedService {
 }
 
 #[derive(Debug, Clone)]
+pub enum ResolvedEffectObserver {
+    HttpSink {
+        listen: url::Url,
+        routes: Vec<HttpSinkRouteConfig>,
+    },
+    Script {
+        script: ResolvedScript,
+        timeout: Option<u64>,
+    },
+    Http {
+        service: String,
+        auth: Option<String>,
+        method: HttpMethod,
+        path: Vec<String>,
+        expected_status: Vec<u16>,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct ResolvedResetHook {
     pub service: String,
     pub auth: Option<String>,
@@ -52,6 +75,7 @@ pub struct ResolvedProfile {
     pub name: String,
     pub root_dir: Option<PathBuf>,
     pub services: BTreeMap<String, ResolvedService>,
+    pub effects: BTreeMap<String, ResolvedEffectObserver>,
     /// auth_name -> lowercase header_name -> resolved header value
     pub auth: BTreeMap<String, BTreeMap<String, String>>,
     /// profile.env key -> resolved environment value for script steps
@@ -221,6 +245,40 @@ pub fn validate_logical_profile_bindings(
                     }
                 }
             }
+
+            for eff_chk in &step.effects {
+                match prof.effects.get(&eff_chk.effect) {
+                    None => {
+                        diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::UnknownEffect,
+                                format!(
+                                    "effect '{}' is not configured in profile '{profile_name}'",
+                                    eff_chk.effect
+                                ),
+                            )
+                            .with_file(&scen.file)
+                            .with_spec(&scen.metadata.id)
+                            .with_step(&step.id),
+                        );
+                    }
+                    Some(EffectObserverConfig::HttpSink { .. }) if eff_chk.params.is_some() => {
+                        diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::SchemaError,
+                                format!(
+                                    "effect '{}' in profile '{profile_name}' has type 'HTTP_SINK' and does not accept 'params'",
+                                    eff_chk.effect
+                                ),
+                            )
+                            .with_file(&scen.file)
+                            .with_spec(&scen.metadata.id)
+                            .with_step(&step.id),
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
         }
     }
 
@@ -242,6 +300,7 @@ where
     let prof = &config.profiles[profile_name];
 
     let mut needed_services: BTreeSet<String> = BTreeSet::new();
+    let mut needed_effects: BTreeSet<String> = BTreeSet::new();
     let mut needed_auth: BTreeSet<String> = BTreeSet::new();
     let mut uses_script = false;
     for scen in scenarios {
@@ -265,6 +324,29 @@ where
                     uses_script = true;
                 }
             }
+            for eff_chk in &step.effects {
+                needed_effects.insert(eff_chk.effect.clone());
+            }
+        }
+    }
+    for eff_name in &needed_effects {
+        if let Some(eff_cfg) = prof.effects.get(eff_name) {
+            match eff_cfg {
+                EffectObserverConfig::Http {
+                    service,
+                    auth: eff_auth,
+                    ..
+                } => {
+                    needed_services.insert(service.clone());
+                    if let Some(a) = eff_auth {
+                        needed_auth.insert(a.clone());
+                    }
+                }
+                EffectObserverConfig::Script { .. } => {
+                    uses_script = true;
+                }
+                EffectObserverConfig::HttpSink { .. } => {}
+            }
         }
     }
     if let Some(ref rst) = prof.reset {
@@ -276,6 +358,7 @@ where
 
     let mut diags = Vec::new();
     let mut resolved_services = BTreeMap::new();
+    let mut resolved_effects = BTreeMap::new();
     let mut resolved_auth = BTreeMap::new();
     let mut resolved_env = BTreeMap::new();
     let mut resolved_setup = Vec::with_capacity(prof.setup.len());
@@ -381,6 +464,109 @@ where
                 reuse_existing: svc_cfg.reuse_existing,
             },
         );
+    }
+
+    let mut resolved_sink_urls: Vec<(String, url::Url)> = Vec::new();
+    for eff_name in &needed_effects {
+        let eff_cfg = &prof.effects[eff_name];
+        match eff_cfg {
+            EffectObserverConfig::HttpSink { listen, routes } => {
+                let raw_opt = match listen {
+                    StringOrEnv::Literal(s) => Some(s.clone()),
+                    StringOrEnv::Env(var) => match env_lookup(var) {
+                        Some(v) if !v.is_empty() => Some(v),
+                        _ => {
+                            diags.push(Diagnostic::new(
+                                DiagnosticCode::MissingEnv,
+                                format!(
+                                    "missing or empty environment variable '{var}' for HTTP_SINK effect '{eff_name}' listen URL in profile '{profile_name}'"
+                                ),
+                            ));
+                            None
+                        }
+                    },
+                };
+                if let Some(raw) = raw_opt {
+                    match validate_http_sink_listen_url(&raw) {
+                        Ok(parsed) => {
+                            for (svc_name, svc_res) in &resolved_services {
+                                if urls_share_host_port(&parsed, &svc_res.base_url) {
+                                    diags.push(Diagnostic::new(
+                                        DiagnosticCode::InvalidProfile,
+                                        format!(
+                                            "HTTP_SINK effect '{eff_name}' listen URL collides with service '{svc_name}' baseUrl in profile '{profile_name}'"
+                                        ),
+                                    ));
+                                }
+                            }
+                            for (prev_eff, prev_url) in &resolved_sink_urls {
+                                if urls_share_host_port(&parsed, prev_url) {
+                                    diags.push(Diagnostic::new(
+                                        DiagnosticCode::InvalidProfile,
+                                        format!(
+                                            "HTTP_SINK effects '{prev_eff}' and '{eff_name}' listen on the same host:port in profile '{profile_name}'"
+                                        ),
+                                    ));
+                                }
+                            }
+                            resolved_sink_urls.push((eff_name.clone(), parsed.clone()));
+                            resolved_effects.insert(
+                                eff_name.clone(),
+                                ResolvedEffectObserver::HttpSink {
+                                    listen: parsed,
+                                    routes: routes.clone(),
+                                },
+                            );
+                        }
+                        Err(msg) => {
+                            diags.push(Diagnostic::new(
+                                DiagnosticCode::InvalidProfile,
+                                format!(
+                                    "invalid resolved listen URL for HTTP_SINK effect '{eff_name}' in profile '{profile_name}': {msg}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            EffectObserverConfig::Script { script, timeout } => {
+                let mut sink = EnvResolveSink {
+                    secret_values: &mut secret_values,
+                    diags: &mut diags,
+                };
+                let resolved_scr = resolve_config_script(
+                    script,
+                    &format!("effect '{eff_name}' script in profile '{profile_name}'"),
+                    &mut env_lookup,
+                    &mut sink,
+                );
+                resolved_effects.insert(
+                    eff_name.clone(),
+                    ResolvedEffectObserver::Script {
+                        script: resolved_scr,
+                        timeout: *timeout,
+                    },
+                );
+            }
+            EffectObserverConfig::Http {
+                service,
+                auth: eff_auth,
+                method,
+                path,
+                expected_status,
+            } => {
+                resolved_effects.insert(
+                    eff_name.clone(),
+                    ResolvedEffectObserver::Http {
+                        service: service.clone(),
+                        auth: eff_auth.clone(),
+                        method: *method,
+                        path: path.clone(),
+                        expected_status: expected_status.clone(),
+                    },
+                );
+            }
+        }
     }
 
     for hook in &prof.setup {
@@ -522,6 +708,7 @@ where
         name: profile_name.to_string(),
         root_dir: config.root_dir.clone(),
         services: resolved_services,
+        effects: resolved_effects,
         auth: resolved_auth,
         env: resolved_env,
         setup: resolved_setup,

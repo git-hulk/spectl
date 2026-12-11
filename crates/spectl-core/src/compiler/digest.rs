@@ -1,6 +1,7 @@
 use crate::model::{
-    CaptureSource, CompiledAssertion, CompiledRequest, CompiledScenario, CompiledStep,
-    HeaderSelection, ObservationSelector, ScriptPlan, StepOperation, StepPhase, StringOrRef,
+    CaptureSource, CompiledAssertion, CompiledEffectAssertion, CompiledEffectCheck,
+    CompiledRequest, CompiledScenario, CompiledStep, HeaderSelection, ObservationSelector,
+    ScriptPlan, StepOperation, StepPhase, StringOrRef,
 };
 use crate::value::{SpecNumber, SpecValue};
 use std::collections::BTreeMap;
@@ -118,6 +119,17 @@ fn step_to_normalized_spec_value(step: &CompiledStep) -> SpecValue {
             ),
         );
     }
+    if !step.effects.is_empty() {
+        m.insert(
+            "effects".to_string(),
+            SpecValue::Array(
+                step.effects
+                    .iter()
+                    .map(|e| effect_check_to_normalized_spec_value(e, step.phase))
+                    .collect(),
+            ),
+        );
+    }
     if step.phase == StepPhase::Teardown {
         m.insert(
             "requires".to_string(),
@@ -134,6 +146,74 @@ fn step_to_normalized_spec_value(step: &CompiledStep) -> SpecValue {
             "timeout".to_string(),
             SpecValue::Number(SpecNumber::from_u64(t)),
         );
+    }
+    SpecValue::Object(m)
+}
+
+fn effect_check_to_normalized_spec_value(eff: &CompiledEffectCheck, phase: StepPhase) -> SpecValue {
+    let mut m = BTreeMap::new();
+    m.insert("effect".to_string(), SpecValue::String(eff.effect.clone()));
+    if let Some(ref params) = eff.params {
+        let mut pm = BTreeMap::new();
+        for (k, v) in params {
+            pm.insert(k.clone(), v.to_canonical_spec_value());
+        }
+        m.insert("params".to_string(), SpecValue::Object(pm));
+    }
+    if let Some(ev) = eff.eventually {
+        let mut evm = BTreeMap::new();
+        evm.insert(
+            "timeout".to_string(),
+            SpecValue::Number(SpecNumber::from_u64(ev.timeout)),
+        );
+        evm.insert(
+            "interval".to_string(),
+            SpecValue::Number(SpecNumber::from_u64(ev.interval)),
+        );
+        m.insert("eventually".to_string(), SpecValue::Object(evm));
+    }
+    if !eff.expect.is_empty() {
+        m.insert(
+            "expect".to_string(),
+            SpecValue::Array(
+                eff.expect
+                    .iter()
+                    .map(effect_assertion_to_normalized_spec_value)
+                    .collect(),
+            ),
+        );
+    }
+    if !eff.capture.is_empty() {
+        let mut cap = BTreeMap::new();
+        for (k, jp) in &eff.capture {
+            cap.insert(k.clone(), SpecValue::String(jp.canonical_str().to_string()));
+        }
+        m.insert("capture".to_string(), SpecValue::Object(cap));
+    }
+    if phase == StepPhase::Steps && !eff.diff.is_empty() {
+        m.insert(
+            "diff".to_string(),
+            SpecValue::Array(
+                eff.diff
+                    .iter()
+                    .map(|jp| SpecValue::String(jp.canonical_str().to_string()))
+                    .collect(),
+            ),
+        );
+    }
+    SpecValue::Object(m)
+}
+
+fn effect_assertion_to_normalized_spec_value(a: &CompiledEffectAssertion) -> SpecValue {
+    let mut m = BTreeMap::new();
+    m.insert("id".to_string(), SpecValue::String(a.id.clone()));
+    m.insert(
+        "path".to_string(),
+        SpecValue::String(a.path.canonical_str().to_string()),
+    );
+    m.insert("op".to_string(), SpecValue::String(a.op.name().to_string()));
+    if let Some(v) = a.op.expected_value() {
+        m.insert("value".to_string(), v);
     }
     SpecValue::Object(m)
 }

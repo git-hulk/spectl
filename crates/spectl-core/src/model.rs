@@ -156,8 +156,45 @@ pub struct ResetHookConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpSinkStubBody {
+    Empty,
+    Json(SpecValue),
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpSinkRouteConfig {
+    pub method: Option<HttpMethod>,
+    pub path: Option<Vec<String>>,
+    pub status: u16,
+    /// Lowercase header name -> value
+    pub headers: BTreeMap<String, String>,
+    pub body: HttpSinkStubBody,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectObserverConfig {
+    HttpSink {
+        listen: StringOrEnv,
+        routes: Vec<HttpSinkRouteConfig>,
+    },
+    Script {
+        script: ConfigScriptConfig,
+        timeout: Option<u64>,
+    },
+    Http {
+        service: String,
+        auth: Option<String>,
+        method: HttpMethod,
+        path: Vec<String>,
+        expected_status: Vec<u16>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileConfig {
     pub services: BTreeMap<String, ServiceConfig>,
+    pub effects: BTreeMap<String, EffectObserverConfig>,
     pub auth: BTreeMap<String, AuthPresetConfig>,
     pub env: BTreeMap<String, StringOrEnv>,
     pub setup: Vec<ProfileHookConfig>,
@@ -533,6 +570,29 @@ impl StepPhase {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventuallyPolicy {
+    pub timeout: u64,
+    pub interval: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledEffectAssertion {
+    pub id: String,
+    pub path: JsonPath,
+    pub op: AssertionOp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledEffectCheck {
+    pub effect: String,
+    pub params: Option<BTreeMap<String, ValueTemplate>>,
+    pub eventually: Option<EventuallyPolicy>,
+    pub expect: Vec<CompiledEffectAssertion>,
+    pub capture: BTreeMap<String, JsonPath>,
+    pub diff: Vec<JsonPath>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledStep {
     pub id: String,
@@ -541,8 +601,19 @@ pub struct CompiledStep {
     pub expect: Vec<CompiledAssertion>,
     pub capture: BTreeMap<String, CaptureSource>,
     pub diff: Vec<ObservationSelector>,
+    pub effects: Vec<CompiledEffectCheck>,
     pub requires: Vec<String>,
     pub timeout: Option<u64>,
+}
+
+impl CompiledStep {
+    pub fn has_assertion_id(&self, assertion_id: &str) -> bool {
+        self.expect.iter().any(|a| a.id == assertion_id)
+            || self
+                .effects
+                .iter()
+                .any(|e| e.expect.iter().any(|a| a.id == assertion_id))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

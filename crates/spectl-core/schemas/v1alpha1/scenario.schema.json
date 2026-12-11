@@ -263,6 +263,55 @@
         }
       }
     },
+    "eventuallyPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["timeout"],
+      "properties": {
+        "timeout": { "type": "integer", "minimum": 1, "maximum": 600000 },
+        "interval": { "type": "integer", "minimum": 10, "maximum": 10000 }
+      }
+    },
+    "setupEffectCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["effect"],
+      "properties": {
+        "effect": { "type": "string", "minLength": 1 },
+        "params": { "type": "object" },
+        "eventually": { "$ref": "#/$defs/eventuallyPolicy" },
+        "expect": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": { "$ref": "#/$defs/bodyAssertion" }
+        },
+        "capture": { "$ref": "#/$defs/captureMap" }
+      }
+    },
+    "businessEffectCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["effect"],
+      "properties": {
+        "effect": { "type": "string", "minLength": 1 },
+        "params": { "type": "object" },
+        "eventually": { "$ref": "#/$defs/eventuallyPolicy" },
+        "expect": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": { "$ref": "#/$defs/bodyAssertion" }
+        },
+        "capture": { "$ref": "#/$defs/captureMap" },
+        "diff": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
     "setupStep": {
       "oneOf": [
         {
@@ -274,6 +323,12 @@
             "request": { "$ref": "#/$defs/request" },
             "expect": { "$ref": "#/$defs/expectBlock" },
             "capture": { "$ref": "#/$defs/captureMap" },
+            "effects": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 20,
+              "items": { "$ref": "#/$defs/setupEffectCheck" }
+            },
             "timeout": { "type": "integer", "minimum": 1 }
           }
         },
@@ -300,6 +355,12 @@
         "expect": { "$ref": "#/$defs/expectBlock" },
         "capture": { "$ref": "#/$defs/captureMap" },
         "diff": { "$ref": "#/$defs/diffBlock" },
+        "effects": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": { "$ref": "#/$defs/businessEffectCheck" }
+        },
         "timeout": { "type": "integer", "minimum": 1 }
       }
     },

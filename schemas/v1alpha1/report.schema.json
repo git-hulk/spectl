@@ -81,7 +81,7 @@
         "id": { "type": "string", "minLength": 1 },
         "status": { "enum": ["PASS", "FAIL"] },
         "code": { "type": "string" },
-        "region": { "enum": ["status", "headers", "body"] },
+        "region": { "enum": ["status", "headers", "body", "effects"] },
         "path": { "type": "string" },
         "operator": { "type": "string" },
         "expected": { "$ref": "#/$defs/typedValueEvidence" },
@@ -143,7 +143,7 @@
       "required": ["stepId", "region", "path", "code", "reference", "candidate"],
       "properties": {
         "stepId": { "type": "string", "minLength": 1 },
-        "region": { "enum": ["status", "headers", "body"] },
+        "region": { "enum": ["status", "headers", "body", "effects"] },
         "path": { "type": "string", "minLength": 1 },
         "code": { "type": "string", "minLength": 1 },
         "reference": { "$ref": "#/$defs/typedValueEvidence" },

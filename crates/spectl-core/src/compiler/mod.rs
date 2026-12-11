@@ -120,6 +120,62 @@ pub fn validate_base_url(raw: &str) -> Result<url::Url, String> {
     Ok(parsed)
 }
 
+pub fn validate_http_sink_listen_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw).map_err(|e| format!("invalid HTTP_SINK listen URL: {e}"))?;
+    if parsed.scheme() != "http" {
+        return Err(format!(
+            "unsupported HTTP_SINK listen scheme '{}'; only 'http' is allowed",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("HTTP_SINK listen URL must not contain userinfo credentials".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("HTTP_SINK listen URL must not contain query or fragment".to_string());
+    }
+    if parsed.path() != "/" {
+        return Err("HTTP_SINK listen URL must not declare a non-root path".to_string());
+    }
+    if parsed.port().is_none() {
+        return Err("HTTP_SINK listen URL must specify an explicit port".to_string());
+    }
+    let is_loopback = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if !is_loopback {
+        return Err(
+            "HTTP_SINK listen host must be a loopback address ('127.0.0.1', '[::1]', or 'localhost')"
+                .to_string(),
+        );
+    }
+    Ok(parsed)
+}
+
+pub fn urls_share_host_port(a: &url::Url, b: &url::Url) -> bool {
+    let (Some(pa), Some(pb)) = (a.port_or_known_default(), b.port_or_known_default()) else {
+        return false;
+    };
+    if pa != pb {
+        return false;
+    }
+    let ha = a.host_str().unwrap_or("").to_ascii_lowercase();
+    let hb = b.host_str().unwrap_or("").to_ascii_lowercase();
+    if ha == hb {
+        return true;
+    }
+    let a_loop = matches!(ha.as_str(), "localhost" | "127.0.0.1" | "[::1]");
+    let b_loop = matches!(hb.as_str(), "localhost" | "127.0.0.1" | "[::1]");
+    a_loop && b_loop && (ha == "localhost" || hb == "localhost")
+}
+
+pub(crate) fn is_reserved_script_env_name(name: &str) -> bool {
+    matches!(name, "SPECTL_OUTPUT" | "SPECTL_EFFECT_PARAMS")
+}
+
 pub(crate) fn is_forbidden_transport_header(lower_name: &str) -> bool {
     matches!(
         lower_name,

@@ -13,6 +13,7 @@ pub enum DiagnosticCode {
     InvalidReference,
     UnknownService,
     UnknownAuth,
+    UnknownEffect,
     InvalidProfile,
     MissingEnv,
     InvalidLedger,
@@ -38,6 +39,7 @@ pub enum DiagnosticCode {
     ScriptOutputInvalid,
     ProfileHookFailed,
     ServiceStartFailed,
+    EffectFailed,
     Cancelled,
     ReportError,
 
@@ -56,6 +58,7 @@ pub enum DiagnosticCode {
     UnusedCapture,
     UnusedService,
     UnusedAuth,
+    UnusedEffect,
     NonLowercaseHeader,
     MissingTags,
 }
@@ -70,6 +73,7 @@ impl DiagnosticCode {
             Self::InvalidReference => "INVALID_REFERENCE",
             Self::UnknownService => "UNKNOWN_SERVICE",
             Self::UnknownAuth => "UNKNOWN_AUTH",
+            Self::UnknownEffect => "UNKNOWN_EFFECT",
             Self::InvalidProfile => "INVALID_PROFILE",
             Self::MissingEnv => "MISSING_ENV",
             Self::InvalidLedger => "INVALID_LEDGER",
@@ -91,6 +95,7 @@ impl DiagnosticCode {
             Self::ScriptOutputInvalid => "SCRIPT_OUTPUT_INVALID",
             Self::ProfileHookFailed => "PROFILE_HOOK_FAILED",
             Self::ServiceStartFailed => "SERVICE_START_FAILED",
+            Self::EffectFailed => "EFFECT_FAILED",
             Self::Cancelled => "CANCELLED",
             Self::ReportError => "REPORT_ERROR",
             Self::ReferenceContractFailed => "REFERENCE_CONTRACT_FAILED",
@@ -103,6 +108,7 @@ impl DiagnosticCode {
             Self::UnusedCapture => "UNUSED_CAPTURE",
             Self::UnusedService => "UNUSED_SERVICE",
             Self::UnusedAuth => "UNUSED_AUTH",
+            Self::UnusedEffect => "UNUSED_EFFECT",
             Self::NonLowercaseHeader => "NON_LOWERCASE_HEADER",
             Self::MissingTags => "MISSING_TAGS",
         }

@@ -172,7 +172,7 @@ pub fn compile_known_failures(
                 entry_valid = false;
                 break;
             };
-            if !bstep.expect.iter().any(|a| a.id == as_id) {
+            if !bstep.has_assertion_id(&as_id) {
                 diags.push(
                     Diagnostic::new(
                         DiagnosticCode::InvalidLedger,

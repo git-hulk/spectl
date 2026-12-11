@@ -1,10 +1,11 @@
+use crate::compiler::urls_share_host_port;
 use crate::error::{Diagnostic, DiagnosticCode, ExitCode};
 use crate::evidence::{
     DifferenceEvidence, GateScenarioStatus, RawScenarioStatus, Report, ScenarioReport, SideReport,
     TypedValueEvidence, mask_secrets_and_controls,
 };
 use crate::model::{CompiledScenario, ProjectDefaults};
-use crate::profile::ResolvedProfile;
+use crate::profile::{ResolvedEffectObserver, ResolvedProfile};
 use crate::runner::{
     RunOptions, compute_run_exit_code, compute_summary, effective_redact_actual,
     execute_scenario_raw, next_run_id,
@@ -65,9 +66,69 @@ pub fn validate_diff_preflight(
         }
     }
 
+    // Check HTTP_SINK listen non-overlap across reference and candidate profiles and services
+    for (ref_eff, ref_obs) in &ref_profile.effects {
+        let ResolvedEffectObserver::HttpSink {
+            listen: ref_listen, ..
+        } = ref_obs
+        else {
+            continue;
+        };
+        for (cand_svc, csvc) in &cand_profile.services {
+            if urls_share_host_port(ref_listen, &csvc.base_url) {
+                diags.push(Diagnostic::new(
+                    DiagnosticCode::InvalidProfile,
+                    format!(
+                        "reference HTTP_SINK effect '{ref_eff}' listen URL '{}' collides with candidate service '{cand_svc}' baseUrl '{}'",
+                        ref_listen, csvc.base_url
+                    ),
+                ));
+            }
+        }
+        for (cand_eff, cand_obs) in &cand_profile.effects {
+            if let ResolvedEffectObserver::HttpSink {
+                listen: cand_listen,
+                ..
+            } = cand_obs
+                && urls_share_host_port(ref_listen, cand_listen)
+            {
+                diags.push(Diagnostic::new(
+                    DiagnosticCode::InvalidProfile,
+                    format!(
+                        "candidate HTTP_SINK effect '{cand_eff}' listen URL '{}' overlaps with reference HTTP_SINK effect '{ref_eff}'",
+                        cand_listen
+                    ),
+                ));
+            }
+        }
+    }
+    for (cand_eff, cand_obs) in &cand_profile.effects {
+        let ResolvedEffectObserver::HttpSink {
+            listen: cand_listen,
+            ..
+        } = cand_obs
+        else {
+            continue;
+        };
+        for (ref_svc, rsvc) in &ref_profile.services {
+            if urls_share_host_port(cand_listen, &rsvc.base_url) {
+                diags.push(Diagnostic::new(
+                    DiagnosticCode::InvalidProfile,
+                    format!(
+                        "candidate HTTP_SINK effect '{cand_eff}' listen URL '{}' collides with reference service '{ref_svc}' baseUrl '{}'",
+                        cand_listen, rsvc.base_url
+                    ),
+                ));
+            }
+        }
+    }
+
     // Every selected Scenario must declare at least one `diff` projection (§9.2, A36)
     for scen in scenarios {
-        let has_projection = scen.steps.iter().any(|st| !st.diff.is_empty());
+        let has_projection = scen
+            .steps
+            .iter()
+            .any(|st| !st.diff.is_empty() || st.effects.iter().any(|eff| !eff.diff.is_empty()));
         if !has_projection {
             diags.push(
                 Diagnostic::new(

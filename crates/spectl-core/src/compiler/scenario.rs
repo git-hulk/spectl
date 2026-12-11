@@ -6,10 +6,11 @@ use crate::compiler::{
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::jsonpath::{JsonPath, is_sensitive_header_name};
 use crate::model::{
-    AssertionOp, CaptureSource, CompiledAssertion, CompiledRequest, CompiledScenario, CompiledStep,
-    GraphqlErrorsPolicy, GraphqlRequestPlan, HeaderSelection, HttpMethod, HttpRequestPlan,
-    ObservationSelector, QueryParamPlan, ResponseMode, ScenarioMetadata, ScriptPlan, ScriptShell,
-    StepOperation, StepPhase, StringOrRef, ValueTemplate,
+    AssertionOp, CaptureSource, CompiledAssertion, CompiledEffectAssertion, CompiledEffectCheck,
+    CompiledRequest, CompiledScenario, CompiledStep, EventuallyPolicy, GraphqlErrorsPolicy,
+    GraphqlRequestPlan, HeaderSelection, HttpMethod, HttpRequestPlan, ObservationSelector,
+    QueryParamPlan, ResponseMode, ScenarioMetadata, ScriptPlan, ScriptShell, StepOperation,
+    StepPhase, StringOrRef, ValueTemplate,
 };
 use crate::schema::{SchemaKind, validate_against_schema};
 use crate::value::{SpecNumber, SpecValue};
@@ -207,6 +208,19 @@ fn check_raw_scenario_specific_codes(
                     check_malformed_ref_in_value(ev, display_file, spec_id, step_id, diags);
                 }
             }
+            if let Some(eff_arr) = step_obj.get("effects").and_then(SpecValue::as_array) {
+                for eff_v in eff_arr {
+                    if let Some(params_v) = eff_v.as_object().and_then(|o| o.get("params")) {
+                        check_malformed_ref_in_value(
+                            params_v,
+                            display_file,
+                            spec_id,
+                            step_id,
+                            diags,
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -372,9 +386,10 @@ fn compile_step(
     }
 
     let mut expect = Vec::new();
+    let mut seen_assert_ids = BTreeSet::new();
+    let mut effect_explicit_ids: Vec<Vec<Option<String>>> = Vec::new();
     if let StepOperation::Request(ref request) = operation {
         let expect_obj = s_obj["expect"].as_object().expect("validated expect block");
-        let mut seen_assert_ids = BTreeSet::new();
         let mut has_valid_status_gate = false;
 
         // Pre-register explicit assertion IDs first to detect duplicates deterministically
@@ -425,6 +440,21 @@ fn compile_step(
             .iter()
             .map(|v| register_explicit_id(v.as_object().expect("validated body assertion")))
             .collect();
+
+        if let Some(raw_effects_arr) = s_obj.get("effects").and_then(SpecValue::as_array) {
+            for eff_v in raw_effects_arr {
+                let eff_obj = eff_v.as_object().expect("validated effect check");
+                let raw_eff_exp = eff_obj
+                    .get("expect")
+                    .and_then(SpecValue::as_array)
+                    .unwrap_or(&[]);
+                let ids = raw_eff_exp
+                    .iter()
+                    .map(|v| register_explicit_id(v.as_object().expect("validated body assertion")))
+                    .collect();
+                effect_explicit_ids.push(ids);
+            }
+        }
 
         // 1. Compile `expect.status`
         match raw_status_val {
@@ -958,6 +988,21 @@ fn compile_step(
         }
     }
 
+    // 6. Compile `effects` (evaluated after primary request, expect, and capture)
+    let effects = compile_step_effects(
+        s_obj.get("effects"),
+        &mut StepEffectsCompileCtx {
+            phase,
+            display_file,
+            spec_id,
+            step_id: &step_id,
+            seen_assert_ids: &mut seen_assert_ids,
+            explicit_ids: &effect_explicit_ids,
+            declared_captures,
+        },
+        diags,
+    );
+
     Some(CompiledStep {
         id: step_id,
         phase,
@@ -965,6 +1010,7 @@ fn compile_step(
         expect,
         capture,
         diff,
+        effects,
         requires,
         timeout,
     })
@@ -1518,4 +1564,294 @@ fn compile_value_template(v: &SpecValue, referenced_vars: &mut Vec<String>) -> V
         }
         scalar => ValueTemplate::Literal(scalar.clone()),
     }
+}
+
+struct StepEffectsCompileCtx<'a> {
+    phase: StepPhase,
+    display_file: &'a str,
+    spec_id: &'a str,
+    step_id: &'a str,
+    seen_assert_ids: &'a mut BTreeSet<String>,
+    explicit_ids: &'a [Vec<Option<String>>],
+    declared_captures: &'a mut BTreeSet<String>,
+}
+
+fn compile_step_effects(
+    effects_opt: Option<&SpecValue>,
+    ctx: &mut StepEffectsCompileCtx<'_>,
+    diags: &mut Vec<Diagnostic>,
+) -> Vec<CompiledEffectCheck> {
+    let Some(eff_arr) = effects_opt.and_then(SpecValue::as_array) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(eff_arr.len());
+    for (e_idx, eff_val) in eff_arr.iter().enumerate() {
+        let eff_obj = eff_val.as_object().expect("validated effect check");
+        let effect = eff_obj["effect"]
+            .as_str()
+            .expect("validated effect name")
+            .to_string();
+
+        let has_expect = eff_obj.contains_key("expect");
+        let has_capture = eff_obj
+            .get("capture")
+            .and_then(SpecValue::as_object)
+            .is_some_and(|m| !m.is_empty());
+        let has_diff = eff_obj.contains_key("diff");
+
+        if !has_expect && !has_capture && !has_diff {
+            diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::SchemaError,
+                    format!(
+                        "effect check '{effect}' in step '{}' must declare at least one of 'expect', 'capture', or 'diff'",
+                        ctx.step_id
+                    ),
+                )
+                .with_file(ctx.display_file)
+                .with_spec(ctx.spec_id)
+                .with_step(ctx.step_id),
+            );
+        }
+
+        let mut eff_refs = Vec::new();
+        let params = eff_obj
+            .get("params")
+            .and_then(SpecValue::as_object)
+            .map(|p_obj| {
+                let mut map = BTreeMap::new();
+                for (k, v) in p_obj {
+                    map.insert(k.clone(), compile_value_template(v, &mut eff_refs));
+                }
+                map
+            });
+
+        for var in &eff_refs {
+            if !ctx.declared_captures.contains(var) {
+                diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::InvalidReference,
+                        format!(
+                            "effect '{effect}' in step '{}' references variable '{var}' before it is captured",
+                            ctx.step_id
+                        ),
+                    )
+                    .with_file(ctx.display_file)
+                    .with_spec(ctx.spec_id)
+                    .with_step(ctx.step_id),
+                );
+            }
+        }
+
+        let mut eventually = None;
+        if let Some(ev_obj) = eff_obj.get("eventually").and_then(SpecValue::as_object) {
+            if !has_expect {
+                diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::SchemaError,
+                        format!(
+                            "effect check '{effect}' in step '{}' declares 'eventually' without 'expect' assertions",
+                            ctx.step_id
+                        ),
+                    )
+                    .with_file(ctx.display_file)
+                    .with_spec(ctx.spec_id)
+                    .with_step(ctx.step_id),
+                );
+            }
+            let timeout = ev_obj["timeout"]
+                .as_number()
+                .and_then(SpecNumber::to_u64_exact)
+                .expect("validated eventually timeout");
+            let interval = ev_obj
+                .get("interval")
+                .and_then(SpecValue::as_number)
+                .and_then(SpecNumber::to_u64_exact)
+                .unwrap_or(50);
+            if interval > timeout {
+                diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::SchemaError,
+                        format!(
+                            "effect '{effect}' in step '{}' has eventually.interval ({interval}) greater than eventually.timeout ({timeout})",
+                            ctx.step_id
+                        ),
+                    )
+                    .with_file(ctx.display_file)
+                    .with_spec(ctx.spec_id)
+                    .with_step(ctx.step_id),
+                );
+            }
+            eventually = Some(EventuallyPolicy { timeout, interval });
+        }
+
+        let sanitized_eff: String = effect
+            .chars()
+            .map(|c| {
+                if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                    c
+                } else if c.is_ascii_uppercase() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+
+        let mut expect = Vec::new();
+        let exp_ids = ctx
+            .explicit_ids
+            .get(e_idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if let Some(raw_exp_arr) = eff_obj.get("expect").and_then(SpecValue::as_array) {
+            for (a_idx, b_val) in raw_exp_arr.iter().enumerate() {
+                let b_obj = b_val.as_object().expect("validated effect assertion");
+                let a_id = exp_ids
+                    .get(a_idx)
+                    .and_then(Clone::clone)
+                    .unwrap_or_else(|| {
+                        allocate_auto_assertion_id(
+                            format!("effect_{sanitized_eff}_{a_idx}"),
+                            ctx.seen_assert_ids,
+                        )
+                    });
+                let raw_path = b_obj.get("path").and_then(SpecValue::as_str).unwrap_or("$");
+                let jp = match JsonPath::compile(raw_path) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        diags.push(
+                            Diagnostic::new(DiagnosticCode::InvalidPath, e.to_string())
+                                .with_file(ctx.display_file)
+                                .with_spec(ctx.spec_id)
+                                .with_step(ctx.step_id)
+                                .with_path(raw_path),
+                        );
+                        continue;
+                    }
+                };
+                let op_str = b_obj["op"].as_str().expect("validated op");
+                match compile_assertion_op(op_str, b_obj.get("value")) {
+                    Ok(compiled_op) => {
+                        expect.push(CompiledEffectAssertion {
+                            id: a_id,
+                            path: jp,
+                            op: compiled_op,
+                        });
+                    }
+                    Err(msg) => {
+                        diags.push(
+                            Diagnostic::new(DiagnosticCode::SchemaError, msg)
+                                .with_file(ctx.display_file)
+                                .with_spec(ctx.spec_id)
+                                .with_step(ctx.step_id)
+                                .with_path(raw_path),
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut capture = BTreeMap::new();
+        if let Some(cap_obj) = eff_obj.get("capture").and_then(SpecValue::as_object) {
+            for (var_name, cap_val) in cap_obj {
+                if !ctx.declared_captures.insert(var_name.clone()) {
+                    diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::DuplicateId,
+                            format!(
+                                "capture variable '{var_name}' cannot be redefined in scenario '{}'",
+                                ctx.spec_id
+                            ),
+                        )
+                        .with_file(ctx.display_file)
+                        .with_spec(ctx.spec_id)
+                        .with_step(ctx.step_id),
+                    );
+                }
+                match cap_val {
+                    SpecValue::String(raw_jp) => match JsonPath::compile(raw_jp) {
+                        Ok(jp) => {
+                            capture.insert(var_name.clone(), jp);
+                        }
+                        Err(e) => {
+                            diags.push(
+                                Diagnostic::new(DiagnosticCode::InvalidPath, e.to_string())
+                                    .with_file(ctx.display_file)
+                                    .with_spec(ctx.spec_id)
+                                    .with_step(ctx.step_id)
+                                    .with_path(raw_jp),
+                            );
+                        }
+                    },
+                    SpecValue::Object(c_map) => {
+                        if let Some(raw_jp) = c_map.get("body").and_then(SpecValue::as_str) {
+                            match JsonPath::compile(raw_jp) {
+                                Ok(jp) => {
+                                    capture.insert(var_name.clone(), jp);
+                                }
+                                Err(e) => {
+                                    diags.push(
+                                        Diagnostic::new(DiagnosticCode::InvalidPath, e.to_string())
+                                            .with_file(ctx.display_file)
+                                            .with_spec(ctx.spec_id)
+                                            .with_step(ctx.step_id)
+                                            .with_path(raw_jp),
+                                    );
+                                }
+                            }
+                        } else if let Some(raw_hdr) =
+                            c_map.get("header").and_then(SpecValue::as_str)
+                        {
+                            diags.push(
+                                Diagnostic::new(
+                                    DiagnosticCode::SchemaError,
+                                    format!(
+                                        "effect '{effect}' capture '{var_name}' cannot extract HTTP header '{raw_hdr}'; query the effect JSON snapshot via JSONPath"
+                                    ),
+                                )
+                                .with_file(ctx.display_file)
+                                .with_spec(ctx.spec_id)
+                                .with_step(ctx.step_id),
+                            );
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        let mut diff = Vec::new();
+        if ctx.phase == StepPhase::Steps
+            && let Some(diff_arr) = eff_obj.get("diff").and_then(SpecValue::as_array)
+        {
+            for jp_val in diff_arr {
+                let raw_jp = jp_val.as_str().expect("validated jsonpath string");
+                match JsonPath::compile(raw_jp) {
+                    Ok(jp) => diff.push(jp),
+                    Err(e) => {
+                        diags.push(
+                            Diagnostic::new(DiagnosticCode::InvalidPath, e.to_string())
+                                .with_file(ctx.display_file)
+                                .with_spec(ctx.spec_id)
+                                .with_step(ctx.step_id)
+                                .with_path(raw_jp),
+                        );
+                    }
+                }
+            }
+        }
+
+        out.push(CompiledEffectCheck {
+            effect,
+            params,
+            eventually,
+            expect,
+            capture,
+            diff,
+        });
+    }
+
+    out
 }

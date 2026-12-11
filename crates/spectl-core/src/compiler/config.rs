@@ -1,13 +1,14 @@
 use crate::compiler::{
-    is_forbidden_transport_header, is_sensitive_env_name, sha256_prefixed, validate_base_url,
+    is_forbidden_transport_header, is_reserved_script_env_name, is_sensitive_env_name,
+    sha256_prefixed, urls_share_host_port, validate_base_url, validate_http_sink_listen_url,
     validate_static_path_segment,
 };
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::jsonpath::is_sensitive_header_name;
 use crate::model::{
-    AuthPresetConfig, ConfigScriptConfig, HttpMethod, ProfileConfig, ProfileHookConfig,
-    ProjectConfig, ProjectDefaults, ResetHookConfig, ScriptShell, ServiceConfig,
-    ServiceReadyConfig, ServiceType, StringOrEnv,
+    AuthPresetConfig, ConfigScriptConfig, EffectObserverConfig, HttpMethod, HttpSinkRouteConfig,
+    HttpSinkStubBody, ProfileConfig, ProfileHookConfig, ProjectConfig, ProjectDefaults,
+    ResetHookConfig, ScriptShell, ServiceConfig, ServiceReadyConfig, ServiceType, StringOrEnv,
 };
 use crate::schema::{SchemaKind, validate_against_schema};
 use crate::value::{SpecNumber, SpecValue};
@@ -185,11 +186,11 @@ pub fn compile_project_config(
         if let Some(env_map) = prof_obj.get("env").and_then(SpecValue::as_object) {
             for (env_key, env_val) in env_map {
                 let env_path = format!("/profiles/{prof_name}/env/{env_key}");
-                if env_key == "SPECTL_OUTPUT" {
+                if is_reserved_script_env_name(env_key) {
                     diags.push(
                         Diagnostic::new(
                             DiagnosticCode::SchemaError,
-                            "profile env cannot override reserved variable 'SPECTL_OUTPUT'",
+                            format!("profile env cannot override reserved variable '{env_key}'"),
                         )
                         .with_file(display_file)
                         .with_path(env_path),
@@ -266,6 +267,7 @@ pub fn compile_project_config(
 
         // 2. Compile profile `services`
         let mut services = BTreeMap::new();
+        let mut literal_service_urls: Vec<(String, url::Url)> = Vec::new();
         let mut managed_literal_origins: BTreeMap<(String, String, Option<u16>), String> =
             BTreeMap::new();
         let services_obj = prof_obj["services"]
@@ -289,6 +291,7 @@ pub fn compile_project_config(
                             parsed.host_str().unwrap_or("").to_ascii_lowercase(),
                             parsed.port_or_known_default(),
                         ));
+                        literal_service_urls.push((svc_name.clone(), parsed));
                     }
                     Err(msg) => {
                         diags.push(
@@ -432,6 +435,19 @@ pub fn compile_project_config(
                 },
             );
         }
+
+        // 2b. Compile optional profile `effects`
+        let effects = compile_profile_effects(
+            prof_obj.get("effects"),
+            &EffectCompileCtx {
+                display_file,
+                prof_name,
+                services: &services,
+                auth: &auth,
+                literal_service_urls: &literal_service_urls,
+            },
+            &mut diags,
+        );
 
         // 3. Compile optional `reset` hook
         let mut reset = None;
@@ -582,6 +598,7 @@ pub fn compile_project_config(
             prof_name.clone(),
             ProfileConfig {
                 services,
+                effects,
                 auth,
                 env,
                 setup,
@@ -708,11 +725,11 @@ fn compile_config_script(
     if let Some(env_map) = scr_obj.get("env").and_then(SpecValue::as_object) {
         for (env_key, env_val) in env_map {
             let env_path = format!("{}/env/{env_key}", ctx.path_prefix);
-            if env_key == "SPECTL_OUTPUT" {
+            if is_reserved_script_env_name(env_key) {
                 diags.push(
                     Diagnostic::new(
                         DiagnosticCode::SchemaError,
-                        "script.env cannot override reserved variable 'SPECTL_OUTPUT'",
+                        format!("script.env cannot override reserved variable '{env_key}'"),
                     )
                     .with_file(ctx.display_file)
                     .with_path(env_path),
@@ -764,4 +781,336 @@ fn compile_config_script(
         env,
         run,
     }
+}
+
+struct EffectCompileCtx<'a> {
+    display_file: &'a str,
+    prof_name: &'a str,
+    services: &'a BTreeMap<String, ServiceConfig>,
+    auth: &'a BTreeMap<String, AuthPresetConfig>,
+    literal_service_urls: &'a [(String, url::Url)],
+}
+
+fn compile_profile_effects(
+    effects_opt: Option<&SpecValue>,
+    ctx: &EffectCompileCtx<'_>,
+    diags: &mut Vec<Diagnostic>,
+) -> BTreeMap<String, EffectObserverConfig> {
+    let mut effects = BTreeMap::new();
+    let Some(effects_map) = effects_opt.and_then(SpecValue::as_object) else {
+        return effects;
+    };
+
+    let mut literal_sink_urls: Vec<(String, url::Url)> = Vec::new();
+
+    for (eff_name, eff_val) in effects_map {
+        let eff_obj = eff_val.as_object().expect("validated effect observer");
+        let eff_path = format!("/profiles/{}/effects/{eff_name}", ctx.prof_name);
+        let eff_type = eff_obj["type"].as_str().expect("validated effect type");
+
+        match eff_type {
+            "HTTP_SINK" => {
+                let listen = parse_string_or_env(&eff_obj["listen"]);
+                if let StringOrEnv::Literal(ref raw_listen) = listen {
+                    match validate_http_sink_listen_url(raw_listen) {
+                        Ok(parsed) => {
+                            for (svc_name, svc_url) in ctx.literal_service_urls {
+                                if urls_share_host_port(&parsed, svc_url) {
+                                    diags.push(
+                                        Diagnostic::new(
+                                            DiagnosticCode::InvalidProfile,
+                                            format!(
+                                                "HTTP_SINK effect '{eff_name}' listen URL collides with service '{svc_name}' baseUrl in profile '{}'",
+                                                ctx.prof_name
+                                            ),
+                                        )
+                                        .with_file(ctx.display_file)
+                                        .with_path(format!("{eff_path}/listen")),
+                                    );
+                                }
+                            }
+                            for (prev_eff, prev_url) in &literal_sink_urls {
+                                if urls_share_host_port(&parsed, prev_url) {
+                                    diags.push(
+                                        Diagnostic::new(
+                                            DiagnosticCode::InvalidProfile,
+                                            format!(
+                                                "HTTP_SINK effects '{prev_eff}' and '{eff_name}' listen on the same host:port in profile '{}'",
+                                                ctx.prof_name
+                                            ),
+                                        )
+                                        .with_file(ctx.display_file)
+                                        .with_path(format!("{eff_path}/listen")),
+                                    );
+                                }
+                            }
+                            literal_sink_urls.push((eff_name.clone(), parsed));
+                        }
+                        Err(msg) => {
+                            diags.push(
+                                Diagnostic::new(DiagnosticCode::InvalidProfile, msg)
+                                    .with_file(ctx.display_file)
+                                    .with_path(format!("{eff_path}/listen")),
+                            );
+                        }
+                    }
+                }
+
+                let mut routes = Vec::new();
+                if let Some(routes_arr) = eff_obj.get("routes").and_then(SpecValue::as_array) {
+                    for (r_idx, r_val) in routes_arr.iter().enumerate() {
+                        let r_path = format!("{eff_path}/routes/{r_idx}");
+                        if let Some(route) = compile_sink_route(
+                            r_val,
+                            &HookCompileCtx {
+                                display_file: ctx.display_file,
+                                path_prefix: &r_path,
+                            },
+                            diags,
+                        ) {
+                            routes.push(route);
+                        }
+                    }
+                }
+
+                effects.insert(
+                    eff_name.clone(),
+                    EffectObserverConfig::HttpSink { listen, routes },
+                );
+            }
+            "SCRIPT" => {
+                let scr_path = format!("{eff_path}/script");
+                let script = compile_config_script(
+                    &eff_obj["script"],
+                    &HookCompileCtx {
+                        display_file: ctx.display_file,
+                        path_prefix: &scr_path,
+                    },
+                    diags,
+                );
+                let timeout = eff_obj
+                    .get("timeout")
+                    .and_then(SpecValue::as_number)
+                    .and_then(SpecNumber::to_u64_exact);
+                effects.insert(
+                    eff_name.clone(),
+                    EffectObserverConfig::Script { script, timeout },
+                );
+            }
+            "HTTP" => {
+                let svc_name = eff_obj["service"]
+                    .as_str()
+                    .expect("validated service")
+                    .to_string();
+                match ctx.services.get(&svc_name) {
+                    Some(scfg) if scfg.service_type == ServiceType::Http => {}
+                    Some(_) => {
+                        diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::SchemaError,
+                                format!(
+                                    "HTTP effect '{eff_name}' service '{svc_name}' in profile '{}' must have type 'HTTP'",
+                                    ctx.prof_name
+                                ),
+                            )
+                            .with_file(ctx.display_file)
+                            .with_path(format!("{eff_path}/service")),
+                        );
+                    }
+                    None => {
+                        diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::UnknownService,
+                                format!(
+                                    "HTTP effect '{eff_name}' references unknown service '{svc_name}' in profile '{}'",
+                                    ctx.prof_name
+                                ),
+                            )
+                            .with_file(ctx.display_file)
+                            .with_path(format!("{eff_path}/service")),
+                        );
+                    }
+                }
+
+                let auth = eff_obj
+                    .get("auth")
+                    .and_then(SpecValue::as_str)
+                    .map(str::to_string);
+                if let Some(ref auth_name) = auth
+                    && !ctx.auth.contains_key(auth_name)
+                {
+                    diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::UnknownAuth,
+                            format!(
+                                "HTTP effect '{eff_name}' references unknown auth '{auth_name}' in profile '{}'",
+                                ctx.prof_name
+                            ),
+                        )
+                        .with_file(ctx.display_file)
+                        .with_path(format!("{eff_path}/auth")),
+                    );
+                }
+
+                let method_str = eff_obj
+                    .get("method")
+                    .and_then(SpecValue::as_str)
+                    .unwrap_or("GET");
+                let method = HttpMethod::parse(method_str).unwrap_or(HttpMethod::Get);
+
+                let mut path = Vec::new();
+                for seg_v in eff_obj["path"].as_array().expect("validated path") {
+                    let s = seg_v.as_str().expect("validated segment");
+                    if let Err(msg) = validate_static_path_segment(s) {
+                        diags.push(
+                            Diagnostic::new(DiagnosticCode::SchemaError, msg)
+                                .with_file(ctx.display_file)
+                                .with_path(format!("{eff_path}/path")),
+                        );
+                    } else {
+                        path.push(s.to_string());
+                    }
+                }
+
+                let expected_status = match eff_obj.get("expectedStatus") {
+                    None => vec![200],
+                    Some(SpecValue::Number(n)) => {
+                        vec![n.to_u16_exact().expect("validated status integer")]
+                    }
+                    Some(SpecValue::Array(arr)) => arr
+                        .iter()
+                        .map(|v| {
+                            v.as_number()
+                                .and_then(SpecNumber::to_u16_exact)
+                                .expect("validated status integer")
+                        })
+                        .collect(),
+                    _ => unreachable!(),
+                };
+
+                effects.insert(
+                    eff_name.clone(),
+                    EffectObserverConfig::Http {
+                        service: svc_name,
+                        auth,
+                        method,
+                        path,
+                        expected_status,
+                    },
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    effects
+}
+
+fn compile_sink_route(
+    r_val: &SpecValue,
+    ctx: &HookCompileCtx<'_>,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<HttpSinkRouteConfig> {
+    let r_obj = r_val.as_object().expect("validated sink route");
+    let method = r_obj
+        .get("method")
+        .and_then(SpecValue::as_str)
+        .and_then(HttpMethod::parse);
+
+    let mut path = None;
+    if let Some(p_arr) = r_obj.get("path").and_then(SpecValue::as_array) {
+        let mut segs = Vec::with_capacity(p_arr.len());
+        for seg_v in p_arr {
+            let s = seg_v.as_str().expect("validated segment");
+            if let Err(msg) = validate_static_path_segment(s) {
+                diags.push(
+                    Diagnostic::new(DiagnosticCode::SchemaError, msg)
+                        .with_file(ctx.display_file)
+                        .with_path(format!("{}/path", ctx.path_prefix)),
+                );
+            } else {
+                segs.push(s.to_string());
+            }
+        }
+        path = Some(segs);
+    }
+
+    let status = r_obj
+        .get("status")
+        .and_then(SpecValue::as_number)
+        .and_then(SpecNumber::to_u16_exact)
+        .unwrap_or(200);
+
+    let mut headers = BTreeMap::new();
+    if let Some(hdrs_obj) = r_obj.get("headers").and_then(SpecValue::as_object) {
+        for (raw_h, val_v) in hdrs_obj {
+            let hdr_path = format!("{}/headers/{raw_h}", ctx.path_prefix);
+            let lower_h = raw_h.to_ascii_lowercase();
+            if http::header::HeaderName::from_bytes(lower_h.as_bytes()).is_err()
+                || is_forbidden_transport_header(&lower_h)
+            {
+                diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::SchemaError,
+                        format!("invalid or forbidden HTTP header '{raw_h}' in HTTP_SINK route"),
+                    )
+                    .with_file(ctx.display_file)
+                    .with_path(hdr_path),
+                );
+                continue;
+            }
+            let val_s = val_v.as_str().expect("validated header string");
+            if http::header::HeaderValue::from_str(val_s).is_err() {
+                diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::SchemaError,
+                        format!("invalid HTTP header value for '{raw_h}' in HTTP_SINK route"),
+                    )
+                    .with_file(ctx.display_file)
+                    .with_path(hdr_path),
+                );
+                continue;
+            }
+            if headers.insert(lower_h.clone(), val_s.to_string()).is_some() {
+                diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::SchemaError,
+                        format!("duplicate case-insensitive header '{lower_h}' in HTTP_SINK route"),
+                    )
+                    .with_file(ctx.display_file)
+                    .with_path(hdr_path),
+                );
+            }
+        }
+    }
+
+    let has_json = r_obj.contains_key("json");
+    let has_text = r_obj.contains_key("text");
+    if has_json && has_text {
+        diags.push(
+            Diagnostic::new(
+                DiagnosticCode::SchemaError,
+                "HTTP_SINK route cannot specify both 'json' and 'text'",
+            )
+            .with_file(ctx.display_file)
+            .with_path(ctx.path_prefix.to_string()),
+        );
+        return None;
+    }
+
+    let body = if let Some(jv) = r_obj.get("json") {
+        HttpSinkStubBody::Json(jv.clone())
+    } else if let Some(tv) = r_obj.get("text") {
+        HttpSinkStubBody::Text(tv.as_str().expect("validated text").to_string())
+    } else {
+        HttpSinkStubBody::Empty
+    };
+
+    Some(HttpSinkRouteConfig {
+        method,
+        path,
+        status,
+        headers,
+        body,
+    })
 }
