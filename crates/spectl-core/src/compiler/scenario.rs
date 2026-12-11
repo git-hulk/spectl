@@ -9,8 +9,8 @@ use crate::model::{
     AssertionOp, CaptureSource, CompiledAssertion, CompiledEffectAssertion, CompiledEffectCheck,
     CompiledRequest, CompiledScenario, CompiledStep, EventuallyPolicy, GraphqlErrorsPolicy,
     GraphqlRequestPlan, HeaderSelection, HttpMethod, HttpRequestPlan, ObservationSelector,
-    QueryParamPlan, ResponseMode, ScenarioMetadata, ScriptPlan, ScriptShell, StepOperation,
-    StepPhase, StringOrRef, ValueTemplate,
+    QueryParamPlan, ResponseMode, ScenarioMetadata, ScriptPlan, ScriptShell, SseOptions,
+    StepOperation, StepPhase, StringOrRef, ValueTemplate,
 };
 use crate::schema::{SchemaKind, validate_against_schema};
 use crate::value::{SpecNumber, SpecValue};
@@ -1492,8 +1492,62 @@ fn compile_request(
                 None | Some("json") => ResponseMode::Json,
                 Some("text") => ResponseMode::Text,
                 Some("empty") => ResponseMode::Empty,
+                Some("sse") => ResponseMode::Sse,
                 _ => unreachable!(),
             };
+
+            let mut sse = None;
+            if let Some(sse_obj) = req_obj.get("sse").and_then(SpecValue::as_object) {
+                if response != ResponseMode::Sse {
+                    diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::SchemaError,
+                            format!(
+                                "step '{step_id}' declares 'request.sse' without 'response: sse'"
+                            ),
+                        )
+                        .with_file(display_file)
+                        .with_spec(spec_id)
+                        .with_step(step_id)
+                        .with_path("request.sse"),
+                    );
+                } else {
+                    let max_events = sse_obj
+                        .get("maxEvents")
+                        .and_then(SpecValue::as_number)
+                        .and_then(SpecNumber::to_u64_exact)
+                        .and_then(|v| usize::try_from(v).ok());
+                    let until_event = sse_obj
+                        .get("untilEvent")
+                        .and_then(SpecValue::as_str)
+                        .map(str::to_string);
+                    let until_data = sse_obj
+                        .get("untilData")
+                        .and_then(SpecValue::as_str)
+                        .map(str::to_string);
+                    let opts = SseOptions {
+                        max_events,
+                        until_event,
+                        until_data,
+                    };
+                    if !opts.has_stop_condition() {
+                        diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::SchemaError,
+                                format!(
+                                    "step '{step_id}' 'request.sse' must set at least one of 'maxEvents', 'untilEvent', or 'untilData'"
+                                ),
+                            )
+                            .with_file(display_file)
+                            .with_spec(spec_id)
+                            .with_step(step_id)
+                            .with_path("request.sse"),
+                        );
+                    } else {
+                        sse = Some(opts);
+                    }
+                }
+            }
 
             Some(CompiledRequest::Http(HttpRequestPlan {
                 service,
@@ -1504,6 +1558,7 @@ fn compile_request(
                 headers,
                 json,
                 response,
+                sse,
             }))
         }
         "GRAPHQL" => {

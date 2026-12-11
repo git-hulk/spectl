@@ -1,6 +1,6 @@
 use crate::adapter::AdapterDecodeOutcome;
 use crate::adapter::graphql::{decode_graphql_response, prepare_graphql_request};
-use crate::adapter::http::{decode_http_response, prepare_http_request};
+use crate::adapter::http::{decode_http_response_with_sse, prepare_http_request};
 use crate::assertion::{Observation, evaluate_assertion, extract_capture_value, resolve_selector};
 use crate::effect::{
     ActiveEffects, EffectEvalEnv, EffectEvalMutable, StepEffectsOutcome, evaluate_step_effects,
@@ -756,6 +756,13 @@ async fn execute_single_step(
         }
     };
 
+    let sse_options = match request_op {
+        CompiledRequest::Http(http_plan) if http_plan.response == ResponseMode::Sse => {
+            http_plan.sse.as_ref()
+        }
+        _ => None,
+    };
+
     let retry_policy = resolve_step_retry_policy(step, request_op, profile);
     let max_attempts = retry_policy.map(|p| p.max_attempts).unwrap_or(1).max(1);
 
@@ -784,11 +791,12 @@ async fn execute_single_step(
 
         // Race request send against cancellation signal so Ctrl-C aborts promptly (§8.3)
         let send_res = tokio::select! {
-            res = transport.send_bounded(
+            res = transport.send_bounded_with_sse(
                 raw_req.clone(),
                 attempt_timeout,
                 defaults.max_request_bytes,
                 defaults.max_response_bytes,
+                sse_options,
             ) => res,
             _ = wait_for_cancel(&options.cancel_flag) => {
                 Err(crate::transport::TransportError {
@@ -902,9 +910,12 @@ async fn execute_single_step(
     };
 
     let decode_outcome = match request_op {
-        CompiledRequest::Http(http_plan) => {
-            decode_http_response(raw_resp, http_plan.response, defaults.max_response_bytes)
-        }
+        CompiledRequest::Http(http_plan) => decode_http_response_with_sse(
+            raw_resp,
+            http_plan.response,
+            defaults.max_response_bytes,
+            http_plan.sse.as_ref(),
+        ),
         CompiledRequest::Graphql(gql_plan) => {
             decode_graphql_response(raw_resp, gql_plan.errors, defaults.max_response_bytes)
         }
