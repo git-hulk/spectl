@@ -1,14 +1,15 @@
 use crate::compiler::{
-    is_forbidden_transport_header, is_reserved_script_env_name, is_sensitive_env_name,
-    sha256_prefixed, urls_share_host_port, validate_base_url, validate_http_sink_listen_url,
-    validate_static_path_segment,
+    compile_retry_policy, is_forbidden_transport_header, is_reserved_script_env_name,
+    is_sensitive_env_name, sha256_prefixed, urls_share_host_port, validate_base_url,
+    validate_http_sink_listen_url, validate_static_path_segment,
 };
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::jsonpath::is_sensitive_header_name;
 use crate::model::{
     AuthPresetConfig, ConfigScriptConfig, EffectObserverConfig, HttpMethod, HttpSinkRouteConfig,
-    HttpSinkStubBody, ProfileConfig, ProfileHookConfig, ProjectConfig, ProjectDefaults,
-    ResetHookConfig, ScriptShell, ServiceConfig, ServiceReadyConfig, ServiceType, StringOrEnv,
+    HttpSinkStubBody, ProfileConfig, ProfileHookConfig, ProfileRetryConfig, ProjectConfig,
+    ProjectDefaults, ResetHookConfig, ScriptShell, ServiceConfig, ServiceReadyConfig, ServiceType,
+    StringOrEnv,
 };
 use crate::schema::{SchemaKind, validate_against_schema};
 use crate::value::{SpecNumber, SpecValue};
@@ -585,6 +586,37 @@ pub fn compile_project_config(
             }
         }
 
+        let mut retry = None;
+        if let Some(retry_obj) = prof_obj.get("retry").and_then(SpecValue::as_object) {
+            match compile_retry_policy(retry_obj) {
+                Ok(policy) => {
+                    let methods = match retry_obj.get("methods").and_then(SpecValue::as_array) {
+                        Some(arr) => arr
+                            .iter()
+                            .map(|v| {
+                                HttpMethod::parse(v.as_str().expect("validated method")).unwrap()
+                            })
+                            .collect(),
+                        None => vec![
+                            HttpMethod::Get,
+                            HttpMethod::Head,
+                            HttpMethod::Put,
+                            HttpMethod::Delete,
+                            HttpMethod::Options,
+                        ],
+                    };
+                    retry = Some(ProfileRetryConfig { policy, methods });
+                }
+                Err(msg) => {
+                    diags.push(
+                        Diagnostic::new(DiagnosticCode::SchemaError, msg)
+                            .with_file(display_file)
+                            .with_path(format!("/profiles/{prof_name}/retry")),
+                    );
+                }
+            }
+        }
+
         let redact_values = prof_obj
             .get("redactValues")
             .and_then(SpecValue::as_bool)
@@ -604,6 +636,7 @@ pub fn compile_project_config(
                 setup,
                 teardown,
                 reset,
+                retry,
                 redact_values,
                 trace_headers,
             },

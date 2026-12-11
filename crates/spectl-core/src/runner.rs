@@ -1,7 +1,7 @@
 use crate::adapter::AdapterDecodeOutcome;
 use crate::adapter::graphql::{decode_graphql_response, prepare_graphql_request};
 use crate::adapter::http::{decode_http_response, prepare_http_request};
-use crate::assertion::{evaluate_assertion, extract_capture_value, resolve_selector};
+use crate::assertion::{Observation, evaluate_assertion, extract_capture_value, resolve_selector};
 use crate::effect::{
     ActiveEffects, EffectEvalEnv, EffectEvalMutable, StepEffectsOutcome, evaluate_step_effects,
     start_effect_sinks, stop_effect_sinks,
@@ -15,7 +15,7 @@ use crate::jsonpath::Resolved;
 use crate::known_failures::apply_known_failure_gate;
 use crate::model::{
     CompiledRequest, CompiledScenario, CompiledStep, KnownFailuresLedger, ProjectDefaults,
-    StepOperation, StepPhase,
+    ResponseMode, RetryPolicy, StepOperation, StepPhase,
 };
 use crate::profile::{ResolvedProfile, ResolvedResetHook};
 use crate::script::{
@@ -756,25 +756,16 @@ async fn execute_single_step(
         }
     };
 
-    // Race request send against cancellation signal so Ctrl-C aborts promptly (§8.3)
-    let send_res = tokio::select! {
-        res = transport.send_bounded(
-            raw_req,
-            effective_timeout,
-            defaults.max_request_bytes,
-            defaults.max_response_bytes,
-        ) => res,
-        _ = wait_for_cancel(&options.cancel_flag) => {
-            Err(crate::transport::TransportError {
-                code: DiagnosticCode::Cancelled,
-                message: "execution interrupted by user".to_string(),
-            })
-        }
-    };
+    let retry_policy = resolve_step_retry_policy(step, request_op, profile);
+    let max_attempts = retry_policy.map(|p| p.max_attempts).unwrap_or(1).max(1);
 
-    let raw_resp = match send_res {
-        Ok(r) => r,
-        Err(te) => {
+    let mut attempt: u8 = 1;
+    let raw_resp = loop {
+        if attempt > 1 && step.phase != StepPhase::Teardown {
+            active_effects.clear_all();
+        }
+
+        let Some(rem_phase) = phase_deadline.checked_duration_since(Instant::now()) else {
             return StepEvidence {
                 id: step.id.clone(),
                 phase: step.phase.as_str().to_string(),
@@ -782,15 +773,131 @@ async fn execute_single_step(
                 http_status: None,
                 exit_code: None,
                 duration: None,
-                code: Some(te.code),
-                message: Some(mask_secrets_and_controls(
-                    &te.message,
-                    &profile.secret_values,
-                )),
+                code: Some(DiagnosticCode::Timeout),
+                message: Some("phase deadline expired before retry attempt".to_string()),
                 missing_variables: None,
                 skip_reason: None,
                 assertions: Vec::new(),
             };
+        };
+        let attempt_timeout = Duration::from_millis(configured_step_timeout).min(rem_phase);
+
+        // Race request send against cancellation signal so Ctrl-C aborts promptly (§8.3)
+        let send_res = tokio::select! {
+            res = transport.send_bounded(
+                raw_req.clone(),
+                attempt_timeout,
+                defaults.max_request_bytes,
+                defaults.max_response_bytes,
+            ) => res,
+            _ = wait_for_cancel(&options.cancel_flag) => {
+                Err(crate::transport::TransportError {
+                    code: DiagnosticCode::Cancelled,
+                    message: "execution interrupted by user".to_string(),
+                })
+            }
+        };
+
+        match send_res {
+            Ok(resp) => {
+                let should_retry = attempt < max_attempts
+                    && !options.cancel_flag.load(Ordering::SeqCst)
+                    && retry_policy.is_some_and(|p| p.retry_on_status.contains(&resp.status))
+                    && !status_expectations_satisfied(step, resp.status);
+                if !should_retry {
+                    break resp;
+                }
+
+                let policy = retry_policy.expect("checked retry policy");
+                let retry_after_ms = parse_retry_after_ms(&resp.headers);
+                if !sleep_retry_backoff(
+                    policy,
+                    attempt,
+                    retry_after_ms,
+                    phase_deadline,
+                    &options.cancel_flag,
+                )
+                .await
+                {
+                    if options.cancel_flag.load(Ordering::SeqCst) {
+                        return StepEvidence {
+                            id: step.id.clone(),
+                            phase: step.phase.as_str().to_string(),
+                            status: StepExecutionStatus::Error,
+                            http_status: None,
+                            exit_code: None,
+                            duration: None,
+                            code: Some(DiagnosticCode::Cancelled),
+                            message: Some("execution interrupted by user".to_string()),
+                            missing_variables: None,
+                            skip_reason: None,
+                            assertions: Vec::new(),
+                        };
+                    }
+                    break resp;
+                }
+                attempt += 1;
+            }
+            Err(te) => {
+                let retryable_code = matches!(
+                    te.code,
+                    DiagnosticCode::ConnectError
+                        | DiagnosticCode::Timeout
+                        | DiagnosticCode::BodyReadError
+                );
+                let should_retry = attempt < max_attempts
+                    && retryable_code
+                    && !options.cancel_flag.load(Ordering::SeqCst)
+                    && retry_policy.is_some_and(|p| p.retry_on_transport_error);
+
+                if should_retry {
+                    let policy = retry_policy.expect("checked retry policy");
+                    if sleep_retry_backoff(
+                        policy,
+                        attempt,
+                        None,
+                        phase_deadline,
+                        &options.cancel_flag,
+                    )
+                    .await
+                    {
+                        attempt += 1;
+                        continue;
+                    }
+                    if options.cancel_flag.load(Ordering::SeqCst) {
+                        return StepEvidence {
+                            id: step.id.clone(),
+                            phase: step.phase.as_str().to_string(),
+                            status: StepExecutionStatus::Error,
+                            http_status: None,
+                            exit_code: None,
+                            duration: None,
+                            code: Some(DiagnosticCode::Cancelled),
+                            message: Some("execution interrupted by user".to_string()),
+                            missing_variables: None,
+                            skip_reason: None,
+                            assertions: Vec::new(),
+                        };
+                    }
+                }
+
+                return StepEvidence {
+                    id: step.id.clone(),
+                    phase: step.phase.as_str().to_string(),
+                    status: StepExecutionStatus::Error,
+                    http_status: None,
+                    exit_code: None,
+                    duration: None,
+                    code: Some(te.code),
+                    message: Some(mask_secrets_and_controls(
+                        &te.message,
+                        &profile.secret_values,
+                    )),
+                    missing_variables: None,
+                    skip_reason: None,
+                    assertions: Vec::new(),
+                };
+            }
         }
     };
 
@@ -1058,6 +1165,84 @@ async fn execute_single_step(
         missing_variables: None,
         skip_reason: None,
         assertions: assertion_evidences,
+    }
+}
+
+fn resolve_step_retry_policy<'a>(
+    step: &'a CompiledStep,
+    request_op: &CompiledRequest,
+    profile: &'a ResolvedProfile,
+) -> Option<&'a RetryPolicy> {
+    if let Some(ref policy) = step.retry {
+        return Some(policy);
+    }
+    if let Some(ref prof_retry) = profile.retry
+        && let CompiledRequest::Http(http_plan) = request_op
+        && prof_retry.methods.contains(&http_plan.method)
+    {
+        return Some(&prof_retry.policy);
+    }
+    None
+}
+
+fn status_expectations_satisfied(step: &CompiledStep, status: u16) -> bool {
+    let dummy_obs = Observation {
+        status,
+        headers: BTreeMap::new(),
+        body_kind: ResponseMode::Empty,
+        body: SpecValue::Null,
+        duration: 0,
+    };
+    let mut saw_status = false;
+    for assertion in &step.expect {
+        if assertion.selector.is_status() {
+            saw_status = true;
+            if !evaluate_assertion(&dummy_obs, assertion).passed {
+                return false;
+            }
+        }
+    }
+    saw_status
+}
+
+fn parse_retry_after_ms(headers: &BTreeMap<String, Vec<Option<String>>>) -> Option<u64> {
+    let raw = headers.get("retry-after")?.first()?.as_deref()?.trim();
+    let secs: u64 = raw.parse().ok()?;
+    Some(secs.saturating_mul(1000))
+}
+
+async fn sleep_retry_backoff(
+    policy: &RetryPolicy,
+    attempt: u8,
+    retry_after_ms: Option<u64>,
+    phase_deadline: Instant,
+    cancel_flag: &AtomicBool,
+) -> bool {
+    let shift = u32::from(attempt.saturating_sub(1)).min(16);
+    let exp_ms = policy
+        .backoff
+        .saturating_mul(1u64 << shift)
+        .min(policy.max_backoff);
+    let delay_ms = match retry_after_ms {
+        Some(ra) => ra.min(policy.max_backoff),
+        None => exp_ms,
+    };
+
+    let Some(remaining) = phase_deadline.checked_duration_since(Instant::now()) else {
+        return false;
+    };
+    if remaining.is_zero() {
+        return false;
+    }
+
+    let sleep_dur = Duration::from_millis(delay_ms);
+    if sleep_dur >= remaining {
+        return false;
+    }
+
+    tokio::select! {
+        _ = tokio::time::sleep(sleep_dur) => !cancel_flag.load(Ordering::SeqCst),
+        _ = wait_for_cancel(cancel_flag) => false,
     }
 }
 

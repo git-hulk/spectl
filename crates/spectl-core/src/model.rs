@@ -192,6 +192,21 @@ pub enum EffectObserverConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub max_attempts: u8,
+    pub backoff: u64,
+    pub max_backoff: u64,
+    pub retry_on_status: Vec<u16>,
+    pub retry_on_transport_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileRetryConfig {
+    pub policy: RetryPolicy,
+    pub methods: Vec<HttpMethod>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileConfig {
     pub services: BTreeMap<String, ServiceConfig>,
     pub effects: BTreeMap<String, EffectObserverConfig>,
@@ -200,6 +215,7 @@ pub struct ProfileConfig {
     pub setup: Vec<ProfileHookConfig>,
     pub teardown: Vec<ProfileHookConfig>,
     pub reset: Option<ResetHookConfig>,
+    pub retry: Option<ProfileRetryConfig>,
     pub redact_values: bool,
     pub trace_headers: bool,
 }
@@ -603,6 +619,7 @@ pub struct CompiledStep {
     pub diff: Vec<ObservationSelector>,
     pub effects: Vec<CompiledEffectCheck>,
     pub requires: Vec<String>,
+    pub retry: Option<RetryPolicy>,
     pub timeout: Option<u64>,
 }
 

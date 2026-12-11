@@ -10,7 +10,8 @@ pub use scenario::compile_scenario;
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::known_failures::compile_known_failures;
 use crate::loader::{discover_spec_files, load_document_file, resolve_contained_path};
-use crate::model::{CompiledScenario, KnownFailuresLedger, ProjectConfig};
+use crate::model::{CompiledScenario, KnownFailuresLedger, ProjectConfig, RetryPolicy};
+use crate::value::{SpecNumber, SpecValue};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -170,6 +171,59 @@ pub fn urls_share_host_port(a: &url::Url, b: &url::Url) -> bool {
     let a_loop = matches!(ha.as_str(), "localhost" | "127.0.0.1" | "[::1]");
     let b_loop = matches!(hb.as_str(), "localhost" | "127.0.0.1" | "[::1]");
     a_loop && b_loop && (ha == "localhost" || hb == "localhost")
+}
+
+pub(crate) fn compile_retry_policy(
+    retry_obj: &BTreeMap<String, SpecValue>,
+) -> Result<RetryPolicy, String> {
+    let max_attempts = retry_obj["maxAttempts"]
+        .as_number()
+        .and_then(SpecNumber::to_u64_exact)
+        .and_then(|v| u8::try_from(v).ok())
+        .expect("validated maxAttempts");
+
+    let backoff = retry_obj
+        .get("backoff")
+        .and_then(SpecValue::as_number)
+        .and_then(SpecNumber::to_u64_exact)
+        .unwrap_or(100);
+
+    let max_backoff = retry_obj
+        .get("maxBackoff")
+        .and_then(SpecValue::as_number)
+        .and_then(SpecNumber::to_u64_exact)
+        .unwrap_or_else(|| backoff.max(5_000));
+
+    if max_backoff < backoff {
+        return Err(format!(
+            "retry.maxBackoff ({max_backoff}) must be greater than or equal to retry.backoff ({backoff})"
+        ));
+    }
+
+    let retry_on_status = match retry_obj.get("retryOnStatus").and_then(SpecValue::as_array) {
+        Some(arr) => arr
+            .iter()
+            .map(|v| {
+                v.as_number()
+                    .and_then(SpecNumber::to_u16_exact)
+                    .expect("validated HTTP status")
+            })
+            .collect(),
+        None => vec![429, 502, 503, 504],
+    };
+
+    let retry_on_transport_error = retry_obj
+        .get("retryOnTransportError")
+        .and_then(SpecValue::as_bool)
+        .unwrap_or(true);
+
+    Ok(RetryPolicy {
+        max_attempts,
+        backoff,
+        max_backoff,
+        retry_on_status,
+        retry_on_transport_error,
+    })
 }
 
 pub(crate) fn is_reserved_script_env_name(name: &str) -> bool {
