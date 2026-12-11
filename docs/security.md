@@ -2,8 +2,8 @@
 
 ## Trust Model
 
-- **Specs as untrusted data**: Specs cannot declare target URLs, read environment variables, execute shell commands, access local files, or set sensitive headers (`authorization`, `cookie`, `*token*`, `*secret*`, `*api-key*`).
-- **Trusted configuration & environment**: Target origins and actor credentials come exclusively from `spectl.config.yaml` and `{env: VAR}` references. Sensitive actor headers are rejected at compile time if configured as plain string literals.
+- **Business steps vs setup/teardown scripts**: Business verification `steps` cannot declare target URLs, read host environment variables, execute shell commands, access local files, or set sensitive headers (`authorization`, `cookie`, `*token*`, `*secret*`, `*api-key*`). When `setup` or `teardown` uses `script`, `specs/` carries the same code-review boundary as CI workflows (`.github/workflows/`), while child processes run with `env_clear()` and receive only baseline system paths (`PATH`, `TMPDIR`/`TEMP`, `HOME`, `LANG`), `profiles.<profile>.env` whitelisted entries, step `script.env`, and `$SPECTL_OUTPUT`.
+- **Trusted configuration & environment**: Service base URLs, `auth` credentials, and script `profiles.<profile>.env` bindings come from `spectl.config.yaml` and `{env: VAR}` references. Sensitive `auth` headers and sensitive `profiles.<profile>.env` keys (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*API_KEY*`, `*CREDENTIAL*`, `*AUTH*`, `*PRIVATE_KEY*`) are rejected at compile time if configured as plain string literals.
 - **Hardened HTTP transport**:
   - Automatic HTTP redirects are disabled (`redirect::Policy::none()`).
   - System proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) are ignored (`.no_proxy()`).

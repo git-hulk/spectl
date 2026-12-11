@@ -58,5 +58,5 @@ cargo run -p spectl-cli -- --config examples/order-api/spectl.config.yaml run --
 
 ## Phase 1 Limitations
 
-- Supports `HTTP` and `GRAPHQL` (query/mutation over HTTP POST) requests only; no SQL fixtures, gRPC, WebSockets/SSE, multipart uploads, automatic retries, or transparent HTTP response decompression.
+- Business `steps` support `HTTP` and `GRAPHQL` (query/mutation over HTTP POST) requests only; `setup` and `teardown` additionally support isolated `script` steps (`bash`, `sh`, `python3`) with per-profile `env` whitelisting and `$SPECTL_OUTPUT` JSON `capture` (see [setup-teardown-script.md](docs/design/setup-teardown-script.md)). No gRPC, WebSockets/SSE, multipart uploads, automatic retries, or transparent HTTP response decompression in Phase 1.
 - Scenarios execute sequentially (`--jobs` parallelism is deferred); server-side state isolation is owned by the target environment or coordinated through the optional per-profile `reset` HTTP hook.

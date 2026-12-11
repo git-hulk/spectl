@@ -14,6 +14,7 @@ use crate::model::{
     StepOperation, StepPhase,
 };
 use crate::profile::{ResolvedProfile, ResolvedResetHook};
+use crate::script::{ScriptExecContext, execute_script_step};
 use crate::transport::{HttpTransport, RawHttpRequest};
 use crate::value::SpecValue;
 use chrono::Utc;
@@ -604,20 +605,22 @@ async fn execute_single_step(
         .unwrap_or(defaults.step_timeout_ms);
     let effective_timeout = Duration::from_millis(configured_step_ms).min(remaining_phase);
 
-    let StepOperation::Request(ref request_op) = step.operation else {
-        return StepEvidence {
-            id: step.id.clone(),
-            phase: step.phase.as_str().to_string(),
-            status: StepExecutionStatus::Error,
-            http_status: None,
-            exit_code: None,
-            duration_ms: Some(0),
-            code: Some(DiagnosticCode::ScriptFailed),
-            message: Some("script execution not yet wired".to_string()),
-            missing_variables: None,
-            skip_reason: None,
-            assertions: Vec::new(),
-        };
+    let request_op = match &step.operation {
+        StepOperation::Request(req) => req,
+        StepOperation::Script(script_plan) => {
+            return execute_script_step(
+                step,
+                script_plan,
+                ScriptExecContext {
+                    profile,
+                    defaults,
+                    effective_timeout,
+                    cancel_flag: &options.cancel_flag,
+                },
+                variables,
+            )
+            .await;
+        }
     };
 
     let service = profile.service_for_request(request_op);

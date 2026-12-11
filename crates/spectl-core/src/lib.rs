@@ -16,5 +16,6 @@ pub mod parser;
 pub mod profile;
 pub mod runner;
 pub mod schema;
+mod script;
 pub mod transport;
 pub mod value;
