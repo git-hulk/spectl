@@ -23,6 +23,6 @@ Global option: `--config <PATH>` (default `./spectl.config.yaml`).
 | `0` | All selected scenarios `PASS` (or approved `XFAIL` without `--require-all-pass`); `validate` valid; `lint` clean; `next` backlog extracted. |
 | `1` | Any `FAIL`, `XPASS`, `XFAIL` when `--require-all-pass` is set, or `lint` findings detected. |
 | `2` | Invalid CLI flag, config, Spec, profile binding, missing credential env var, or stale/invalid `known-failures.yaml` (preflight aborted before requests). |
-| `3` | Runtime `ERROR` (network/TLS/timeout/oversized body/capture missing/profile hook or managed service startup failed/reset failed/teardown failed/reference failed in `diff`/report output failure). |
+| `3` | Runtime `ERROR` (network/TLS/timeout/oversized body/capture missing/profile hook, managed service, or effect probe failed/reset failed/teardown failed/reference failed in `diff`/report output failure). |
 | `4` | Selection (`--id`, `--tag`, `--all`, `list`, `show`) matched zero Specs. |
 | `130` | Interrupted by signal (`Ctrl-C`); best-effort bounded teardown attempted. |

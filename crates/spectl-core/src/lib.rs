@@ -5,6 +5,7 @@ pub mod adapter;
 pub mod assertion;
 pub mod compiler;
 pub mod diff;
+mod effect;
 pub mod error;
 pub mod evidence;
 pub mod jsonpath;

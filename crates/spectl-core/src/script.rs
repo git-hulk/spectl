@@ -564,6 +564,201 @@ pub(crate) async fn stop_managed_services(mut guards: Vec<ManagedServiceGuard>) 
     }
 }
 
+/// Execute a `SCRIPT` side-effect probe with `SPECTL_EFFECT_PARAMS` and parse its `$SPECTL_OUTPUT` JSON.
+pub(crate) async fn execute_effect_script_probe(
+    effect_name: &str,
+    scr: &ResolvedScript,
+    params_json: &str,
+    env: (&ResolvedProfile, &ProjectDefaults, Duration, &AtomicBool),
+) -> Result<SpecValue, (DiagnosticCode, String)> {
+    let (profile, defaults, effective_timeout, cancel_flag) = env;
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err((
+            DiagnosticCode::Cancelled,
+            "execution cancelled by signal".to_string(),
+        ));
+    }
+    if effective_timeout.is_zero() {
+        return Err((
+            DiagnosticCode::Timeout,
+            format!("phase deadline expired before effect '{effect_name}' script execution"),
+        ));
+    }
+
+    let field_label = format!(
+        "profiles.{}.effects.{effect_name}.script.workingDir",
+        profile.name
+    );
+    let working_dir = resolve_script_working_dir(
+        profile.root_dir.as_ref(),
+        scr.working_dir.as_deref(),
+        &field_label,
+    )
+    .map_err(|raw| {
+        (
+            DiagnosticCode::EffectFailed,
+            mask_and_bound_message(
+                &format!("effect '{effect_name}': {raw}"),
+                &profile.secret_values,
+            ),
+        )
+    })?;
+
+    let mut child_env = build_base_child_env(profile);
+    for (k, v) in &scr.env {
+        child_env.insert(k.clone(), v.clone());
+    }
+
+    let tmp_dir = tempfile::tempdir().map_err(|e| {
+        (
+            DiagnosticCode::EffectFailed,
+            mask_and_bound_message(
+                &format!("effect '{effect_name}': failed to create temporary directory: {e}"),
+                &profile.secret_values,
+            ),
+        )
+    })?;
+
+    let output_path = tmp_dir.path().join("output.json");
+    File::create(&output_path).map_err(|e| {
+        (
+            DiagnosticCode::EffectFailed,
+            mask_and_bound_message(
+                &format!("effect '{effect_name}': failed to initialize '$SPECTL_OUTPUT': {e}"),
+                &profile.secret_values,
+            ),
+        )
+    })?;
+
+    let script_path = write_temp_script(tmp_dir.path(), scr.shell, &scr.run).map_err(|raw| {
+        (
+            DiagnosticCode::EffectFailed,
+            mask_and_bound_message(
+                &format!("effect '{effect_name}': {raw}"),
+                &profile.secret_values,
+            ),
+        )
+    })?;
+
+    child_env.insert("SPECTL_EFFECT_PARAMS".to_string(), params_json.to_string());
+    child_env.insert(
+        "SPECTL_OUTPUT".to_string(),
+        output_path.to_string_lossy().to_string(),
+    );
+
+    let mut cmd = build_shell_command(scr.shell, &script_path, &working_dir, &child_env);
+    let mut child = cmd.spawn().map_err(|e| {
+        (
+            DiagnosticCode::EffectFailed,
+            mask_and_bound_message(
+                &format!(
+                    "effect '{effect_name}': failed to spawn '{}': {e}",
+                    scr.shell.as_str()
+                ),
+                &profile.secret_values,
+            ),
+        )
+    })?;
+
+    let child_pid = child.id();
+    let (stdout_task, stderr_task) = spawn_stream_drainers(&mut child, defaults.max_response_bytes);
+
+    enum ProbeWait {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Cancelled,
+    }
+
+    let outcome = tokio::select! {
+        res = child.wait() => ProbeWait::Exited(res),
+        _ = tokio::time::sleep(effective_timeout) => ProbeWait::TimedOut,
+        _ = wait_for_cancel(cancel_flag) => ProbeWait::Cancelled,
+    };
+
+    kill_process_group(child_pid);
+
+    let status = match outcome {
+        ProbeWait::TimedOut => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err((
+                DiagnosticCode::EffectFailed,
+                format!(
+                    "effect '{effect_name}' script timed out after {} ms",
+                    effective_timeout.as_millis()
+                ),
+            ));
+        }
+        ProbeWait::Cancelled => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err((
+                DiagnosticCode::Cancelled,
+                "execution interrupted by user".to_string(),
+            ));
+        }
+        ProbeWait::Exited(Err(e)) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err((
+                DiagnosticCode::EffectFailed,
+                mask_and_bound_message(
+                    &format!("effect '{effect_name}' failed while waiting for script: {e}"),
+                    &profile.secret_values,
+                ),
+            ));
+        }
+        ProbeWait::Exited(Ok(st)) => st,
+    };
+
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        let label = format!("effect '{effect_name}' script");
+        let (_, raw_msg) = format_exit_detail(&label, status, &stdout_bytes, &stderr_bytes);
+        return Err((
+            DiagnosticCode::EffectFailed,
+            mask_and_bound_message(&raw_msg, &profile.secret_values),
+        ));
+    }
+
+    let raw_output = read_bounded_file(&output_path, "$SPECTL_OUTPUT", defaults.max_response_bytes)
+        .map_err(|d| {
+            (
+                DiagnosticCode::EffectFailed,
+                mask_and_bound_message(
+                    &format!("effect '{effect_name}': {}", d.message),
+                    &profile.secret_values,
+                ),
+            )
+        })?;
+
+    if raw_output.iter().all(u8::is_ascii_whitespace) {
+        return Err((
+            DiagnosticCode::EffectFailed,
+            format!("effect '{effect_name}' script produced empty '$SPECTL_OUTPUT'"),
+        ));
+    }
+
+    parse_json_strict(&raw_output, defaults.max_response_bytes, MAX_NESTING_DEPTH).map_err(|pe| {
+        (
+            DiagnosticCode::EffectFailed,
+            mask_and_bound_message(
+                &format!(
+                    "effect '{effect_name}' invalid JSON in '$SPECTL_OUTPUT': {}",
+                    pe.message
+                ),
+                &profile.secret_values,
+            ),
+        )
+    })
+}
+
 async fn execute_profile_hook(
     hook: &ResolvedProfileHook,
     phase_label: &str,

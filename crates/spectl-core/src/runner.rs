@@ -2,6 +2,10 @@ use crate::adapter::AdapterDecodeOutcome;
 use crate::adapter::graphql::{decode_graphql_response, prepare_graphql_request};
 use crate::adapter::http::{decode_http_response, prepare_http_request};
 use crate::assertion::{evaluate_assertion, extract_capture_value, resolve_selector};
+use crate::effect::{
+    ActiveEffects, EffectEvalEnv, EffectEvalMutable, StepEffectsOutcome, evaluate_step_effects,
+    start_effect_sinks, stop_effect_sinks,
+};
 use crate::error::{Diagnostic, DiagnosticCode, ExitCode};
 use crate::evidence::{
     AssertionEvidence, GateScenarioStatus, RawScenarioStatus, Report, ScenarioReport, StepEvidence,
@@ -95,6 +99,8 @@ pub async fn run_suite(
     let mut interrupted = false;
 
     let mut setup_entered = false;
+    let mut active_effects = ActiveEffects::default();
+    let mut sink_guard = None;
     let mut service_guards = Vec::new();
     let mut startup_failed = false;
 
@@ -109,6 +115,19 @@ pub async fn run_suite(
                     || diag.code == DiagnosticCode::Cancelled;
                 diagnostics.push(diag);
                 startup_failed = true;
+            }
+        }
+
+        if !startup_failed {
+            match start_effect_sinks(profile, defaults).await {
+                Ok((ae, sg)) => {
+                    active_effects = ae;
+                    sink_guard = Some(sg);
+                }
+                Err(diag) => {
+                    diagnostics.push(diag);
+                    startup_failed = true;
+                }
             }
         }
 
@@ -140,7 +159,13 @@ pub async fn run_suite(
                 break;
             }
 
-            let raw_exec = execute_scenario_raw(scen, profile, defaults, &run_id, options).await;
+            let raw_exec = execute_scenario_with_effects(
+                scen,
+                (profile, defaults, &active_effects),
+                &run_id,
+                options,
+            )
+            .await;
             if options.cancel_flag.load(Ordering::SeqCst) {
                 interrupted = true;
             }
@@ -175,6 +200,9 @@ pub async fn run_suite(
     }
 
     stop_managed_services(service_guards).await;
+    if let Some(sg) = sink_guard {
+        stop_effect_sinks(sg).await;
+    }
     if setup_entered {
         diagnostics.extend(run_profile_teardown(profile, defaults).await);
     }
@@ -332,6 +360,17 @@ pub async fn execute_scenario_raw(
     run_id: &str,
     options: &RunOptions,
 ) -> RawScenarioExecution {
+    let empty_effects = ActiveEffects::default();
+    execute_scenario_with_effects(scen, (profile, defaults, &empty_effects), run_id, options).await
+}
+
+pub(crate) async fn execute_scenario_with_effects(
+    scen: &CompiledScenario,
+    env: (&ResolvedProfile, &ProjectDefaults, &ActiveEffects),
+    run_id: &str,
+    options: &RunOptions,
+) -> RawScenarioExecution {
+    let (profile, defaults, active_effects) = env;
     let scen_start = Instant::now();
     let redact_actual = effective_redact_actual(profile, options);
     let mut extra_headers = BTreeMap::new();
@@ -418,6 +457,7 @@ pub async fn execute_scenario_raw(
             profile,
             defaults,
             &transport,
+            active_effects,
             &mut variables,
             &mut projections,
             &extra_headers,
@@ -451,6 +491,7 @@ pub async fn execute_scenario_raw(
                 profile,
                 defaults,
                 &transport,
+                active_effects,
                 &mut variables,
                 &mut projections,
                 &extra_headers,
@@ -517,6 +558,7 @@ pub async fn execute_scenario_raw(
             profile,
             defaults,
             &transport,
+            active_effects,
             &mut variables,
             &mut projections,
             &extra_headers,
@@ -612,6 +654,7 @@ async fn execute_single_step(
     profile: &ResolvedProfile,
     defaults: &ProjectDefaults,
     transport: &HttpTransport,
+    active_effects: &ActiveEffects,
     variables: &mut BTreeMap<String, SpecValue>,
     projections: &mut BTreeMap<(String, String), Option<SpecValue>>,
     extra_headers: &BTreeMap<String, String>,
@@ -635,8 +678,8 @@ async fn execute_single_step(
         };
     }
 
-    let now = Instant::now();
-    let Some(remaining_phase) = phase_deadline.checked_duration_since(now) else {
+    let step_wall_start = Instant::now();
+    let Some(remaining_phase) = phase_deadline.checked_duration_since(step_wall_start) else {
         return StepEvidence {
             id: step.id.clone(),
             phase: step.phase.as_str().to_string(),
@@ -651,6 +694,10 @@ async fn execute_single_step(
             assertions: Vec::new(),
         };
     };
+
+    if step.phase != StepPhase::Teardown {
+        active_effects.clear_all();
+    }
 
     let configured_step_timeout = step
         .timeout
@@ -911,6 +958,72 @@ async fn execute_single_step(
                 }
             }
         }
+    }
+
+    if !step.effects.is_empty() {
+        let eff_outcome = evaluate_step_effects(
+            step,
+            &EffectEvalEnv {
+                profile,
+                defaults,
+                transport,
+                active_effects,
+                extra_headers,
+                phase_deadline,
+                redact_actual,
+                capture_projections: options.capture_projections,
+                cancel_flag: &options.cancel_flag,
+            },
+            &mut EffectEvalMutable {
+                variables,
+                projections,
+                assertion_evidences: &mut assertion_evidences,
+            },
+        )
+        .await;
+
+        let total_duration = step_wall_start.elapsed().as_millis() as u64;
+        return match eff_outcome {
+            StepEffectsOutcome::Pass => StepEvidence {
+                id: step.id.clone(),
+                phase: step.phase.as_str().to_string(),
+                status: StepExecutionStatus::Pass,
+                http_status: Some(obs.status),
+                exit_code: None,
+                duration: Some(total_duration),
+                code: None,
+                message: None,
+                missing_variables: None,
+                skip_reason: None,
+                assertions: assertion_evidences,
+            },
+            StepEffectsOutcome::AssertionFailed => StepEvidence {
+                id: step.id.clone(),
+                phase: step.phase.as_str().to_string(),
+                status: StepExecutionStatus::Fail,
+                http_status: Some(obs.status),
+                exit_code: None,
+                duration: Some(total_duration),
+                code: Some(DiagnosticCode::AssertionMismatch),
+                message: None,
+                missing_variables: None,
+                skip_reason: None,
+                assertions: assertion_evidences,
+            },
+            StepEffectsOutcome::Error(code, msg) => StepEvidence {
+                id: step.id.clone(),
+                phase: step.phase.as_str().to_string(),
+                status: StepExecutionStatus::Error,
+                http_status: Some(obs.status),
+                exit_code: None,
+                duration: Some(total_duration),
+                code: Some(code),
+                message: Some(mask_secrets_and_controls(&msg, &profile.secret_values)),
+                missing_variables: None,
+                skip_reason: None,
+                assertions: assertion_evidences,
+            },
+        };
     }
 
     StepEvidence {

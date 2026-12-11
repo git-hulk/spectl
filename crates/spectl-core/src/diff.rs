@@ -1,4 +1,5 @@
 use crate::compiler::urls_share_host_port;
+use crate::effect::{ActiveEffects, effect_projection_key, start_effect_sinks, stop_effect_sinks};
 use crate::error::{Diagnostic, DiagnosticCode, ExitCode};
 use crate::evidence::{
     DifferenceEvidence, GateScenarioStatus, RawScenarioStatus, Report, ScenarioReport, SideReport,
@@ -8,7 +9,7 @@ use crate::model::{CompiledScenario, ProjectDefaults};
 use crate::profile::{ResolvedEffectObserver, ResolvedProfile};
 use crate::runner::{
     RunOptions, compute_run_exit_code, compute_summary, effective_redact_actual,
-    execute_scenario_raw, next_run_id,
+    execute_scenario_with_effects, next_run_id,
 };
 use crate::script::{
     run_profile_setup, run_profile_teardown, start_managed_services, stop_managed_services,
@@ -182,6 +183,10 @@ pub async fn diff_suite(
 
     let mut ref_setup_entered = false;
     let mut cand_setup_entered = false;
+    let mut ref_effects = ActiveEffects::default();
+    let mut cand_effects = ActiveEffects::default();
+    let mut ref_sink_guard = None;
+    let mut cand_sink_guard = None;
     let mut ref_guards = Vec::new();
     let mut cand_guards = Vec::new();
     let mut startup_failed = false;
@@ -211,6 +216,32 @@ pub async fn diff_suite(
                     || diag.code == DiagnosticCode::Cancelled;
                 diagnostics.push(diag);
                 startup_failed = true;
+            }
+        }
+
+        if !startup_failed {
+            match start_effect_sinks(ref_profile, defaults).await {
+                Ok((ae, sg)) => {
+                    ref_effects = ae;
+                    ref_sink_guard = Some(sg);
+                }
+                Err(diag) => {
+                    diagnostics.push(diag);
+                    startup_failed = true;
+                }
+            }
+        }
+
+        if !startup_failed {
+            match start_effect_sinks(cand_profile, defaults).await {
+                Ok((ae, sg)) => {
+                    cand_effects = ae;
+                    cand_sink_guard = Some(sg);
+                }
+                Err(diag) => {
+                    diagnostics.push(diag);
+                    startup_failed = true;
+                }
             }
         }
 
@@ -256,8 +287,13 @@ pub async fn diff_suite(
             }
 
             let scen_start = Instant::now();
-            let ref_exec =
-                execute_scenario_raw(scen, ref_profile, defaults, &run_id, &cmp_opts).await;
+            let ref_exec = execute_scenario_with_effects(
+                scen,
+                (ref_profile, defaults, &ref_effects),
+                &run_id,
+                &cmp_opts,
+            )
+            .await;
             if cmp_opts.cancel_flag.load(Ordering::SeqCst) {
                 interrupted = true;
             }
@@ -309,8 +345,13 @@ pub async fn diff_suite(
             }
 
             // Run candidate independently
-            let cand_exec =
-                execute_scenario_raw(scen, cand_profile, defaults, &run_id, &cmp_opts).await;
+            let cand_exec = execute_scenario_with_effects(
+                scen,
+                (cand_profile, defaults, &cand_effects),
+                &run_id,
+                &cmp_opts,
+            )
+            .await;
             if cmp_opts.cancel_flag.load(Ordering::SeqCst) {
                 interrupted = true;
             }
@@ -369,6 +410,44 @@ pub async fn diff_suite(
                                 });
                             }
                         }
+
+                        for (e_idx, eff_chk) in step.effects.iter().enumerate() {
+                            for jp in &eff_chk.diff {
+                                let key = (
+                                    step.id.clone(),
+                                    effect_projection_key(e_idx, &eff_chk.effect, jp),
+                                );
+                                let ref_val =
+                                    ref_exec.projections.get(&key).and_then(Option::as_ref);
+                                let cand_val =
+                                    cand_exec.projections.get(&key).and_then(Option::as_ref);
+
+                                let diff_code = match (ref_val, cand_val) {
+                                    (None, None) => Some(DiagnosticCode::ProjectionMissingBoth),
+                                    (Some(rv), Some(cv)) if rv == cv => None,
+                                    _ => Some(DiagnosticCode::BehaviorDifference),
+                                };
+
+                                if let Some(code) = diff_code {
+                                    diffs.push(DifferenceEvidence {
+                                        step_id: step.id.clone(),
+                                        region: "effects".to_string(),
+                                        path: format!("{}:{}", eff_chk.effect, jp.as_str()),
+                                        code,
+                                        reference: TypedValueEvidence::from_optional_value(
+                                            ref_val,
+                                            redact_values,
+                                            &combined_secrets,
+                                        ),
+                                        candidate: TypedValueEvidence::from_optional_value(
+                                            cand_val,
+                                            redact_values,
+                                            &combined_secrets,
+                                        ),
+                                    });
+                                }
+                            }
+                        }
                     }
 
                     if diffs.is_empty() {
@@ -408,6 +487,12 @@ pub async fn diff_suite(
 
     stop_managed_services(cand_guards).await;
     stop_managed_services(ref_guards).await;
+    if let Some(sg) = cand_sink_guard {
+        stop_effect_sinks(sg).await;
+    }
+    if let Some(sg) = ref_sink_guard {
+        stop_effect_sinks(sg).await;
+    }
     if cand_setup_entered {
         diagnostics.extend(run_profile_teardown(cand_profile, defaults).await);
     }

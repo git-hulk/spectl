@@ -1,8 +1,8 @@
 use crate::error::DiagnosticCode;
 use crate::jsonpath::Resolved;
 use crate::model::{
-    AssertionOp, CaptureSource, CompiledAssertion, HeaderSelection, ObservationSelector,
-    ResponseMode,
+    AssertionOp, CaptureSource, CompiledAssertion, CompiledEffectAssertion, HeaderSelection,
+    ObservationSelector, ResponseMode,
 };
 use crate::value::{SpecNumber, SpecValue};
 use std::borrow::Cow;
@@ -93,7 +93,36 @@ pub fn extract_capture_value(
 /// Evaluate a single compiled assertion deterministically against an `Observation`.
 pub fn evaluate_assertion(obs: &Observation, assertion: &CompiledAssertion) -> AssertionOutcome {
     let resolved = resolve_selector(obs, &assertion.selector);
-    let passed = match (&assertion.op, &resolved) {
+    build_assertion_outcome(
+        &assertion.id,
+        assertion.selector.region_name(),
+        assertion.selector.display_path(),
+        (&assertion.op, resolved),
+    )
+}
+
+pub(crate) fn evaluate_effect_assertion(
+    effect_name: &str,
+    snapshot: &SpecValue,
+    assertion: &CompiledEffectAssertion,
+) -> AssertionOutcome {
+    let resolved = assertion.path.resolve(snapshot);
+    build_assertion_outcome(
+        &assertion.id,
+        "effects",
+        format!("{effect_name}:{}", assertion.path.as_str()),
+        (&assertion.op, resolved),
+    )
+}
+
+fn build_assertion_outcome(
+    id: &str,
+    region: &str,
+    display_path: String,
+    target: (&AssertionOp, Resolved<'_>),
+) -> AssertionOutcome {
+    let (op, resolved) = target;
+    let passed = match (op, &resolved) {
         (AssertionOp::Exists, Resolved::Present(_)) => true,
         (AssertionOp::Exists, Resolved::Missing) => false,
         (AssertionOp::NotExists, Resolved::Missing) => true,
@@ -150,17 +179,17 @@ pub fn evaluate_assertion(obs: &Observation, assertion: &CompiledAssertion) -> A
     };
 
     AssertionOutcome {
-        id: assertion.id.clone(),
+        id: id.to_string(),
         passed,
         code: if passed {
             None
         } else {
             Some(DiagnosticCode::AssertionMismatch)
         },
-        region: assertion.selector.region_name().to_string(),
-        path: assertion.selector.display_path(),
-        operator: assertion.op.name().to_string(),
-        expected: assertion.op.expected_value(),
+        region: region.to_string(),
+        path: display_path,
+        operator: op.name().to_string(),
+        expected: op.expected_value(),
         actual: actual_opt,
     }
 }

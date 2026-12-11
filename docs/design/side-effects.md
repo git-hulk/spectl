@@ -161,7 +161,7 @@ Observer rules and snapshot schemas:
       ]
     }
     ```
-    Inbound request bodies exceeding `defaults.maxRequestBytes` receive HTTP `413` without buffering; sensitive headers (`is_sensitive_header_name`) have their values replaced with `"[redacted-sensitive-header]"` so downstream credentials never leak into reports or captures; `requests` retains up to `100` entries per step while `count` tracks exact total arrivals. If a step passes `params` to an `HTTP_SINK` effect check, compilation or profile validation rejects `params` on `HTTP_SINK` (`INVALID_PROFILE`)? No—keeping `HTTP_SINK` parameterless (`SCHEMA_ERROR` / `INVALID_PROFILE` when `params` is passed to an `HTTP_SINK` observer) catches accidental misuse early.
+    Inbound request bodies exceeding `defaults.maxRequestBytes` receive HTTP `413` without buffering; sensitive headers (`is_sensitive_header_name`) have their values replaced with `"[redacted-sensitive-header]"` so downstream credentials never leak into reports or captures; `requests` retains up to `100` entries per step while `count` tracks exact total arrivals. Passing `params` to an `HTTP_SINK` effect check is rejected during profile binding validation with `SCHEMA_ERROR`.
 - **`SCRIPT`**:
   - `script` (`configScriptBlock`, required) and optional `timeout` (`1..=600000`, default `defaults.stepTimeout`).
   - Runs in the isolated `env_clear()` + `process_group(0)` sandbox with `SPECTL_EFFECT_PARAMS` set to canonical JSON of resolved `params` (`"{}"` when omitted) and `SPECTL_OUTPUT` pointing to a temporary output file. Both `SPECTL_OUTPUT` and `SPECTL_EFFECT_PARAMS` are reserved and forbidden in `profiles.<profile>.env` and `script.env` (`SCHEMA_ERROR`).
@@ -177,6 +177,39 @@ Observer rules and snapshot schemas:
 Original contract: `request`-based `setupStep` accepts `id`, `request`, `expect`, `capture`, `timeout`; `businessStep` accepts `id`, `request`, `expect`, `capture`, `diff`, `timeout`.
 
 Changed contract (adds optional `effects` array of `1..=20` items to `request`-based `setupStep` and `businessStep`):
+
+```yaml
+steps:
+  - id: cancel_order
+    request:
+      auth: tenant_a
+      method: POST
+      path: [orders, {$ref: order_id}, cancel]
+    expect:
+      status: 200
+    effects:
+      - effect: order_webhook
+        eventually:
+          timeout: 2000
+          interval: 50
+        expect:
+          - {id: hook_count, path: "$.count", op: eq, value: 1}
+          - {id: hook_type, path: "$.requests[0].body.event", op: eq, value: order.cancelled}
+        capture:
+          delivery_id: $.requests[0].body.deliveryId
+        diff:
+          - $.count
+          - $.requests[0].body.event
+      - effect: redis_cache
+        params:
+          key: {$ref: order_id}
+        eventually:
+          timeout: 1000
+        expect:
+          - {id: cache_cleared, path: "$.exists", op: eq, value: false}
+        diff:
+          - $.exists
+```
 
 - **`setupEffectCheck`** (`setupStep` `request` variant):
   - `required: ["effect"]`, optional `params` (JSON object `ValueTemplate` supporting `{$ref: var}`), `eventually` (`{timeout: integer >= 1, interval?: integer >= 10}`), `expect` (`1..=100` `bodyAssertion` items `{id?, path?, op, value?}`), and `capture` (map of `ident` -> JSONPath string or `{body: JSONPath}`; `{header: ...}` is rejected with `SCHEMA_ERROR`).
