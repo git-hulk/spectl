@@ -1,6 +1,7 @@
 use crate::jsonpath::JsonPath;
 use crate::value::{SpecNumber, SpecValue};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 /// String literal or `{env: VAR}` reference in `spectl.config.yaml` (§4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +122,7 @@ pub struct ResetHookConfig {
 pub struct ProfileConfig {
     pub services: BTreeMap<String, ServiceConfig>,
     pub auth: BTreeMap<String, AuthPresetConfig>,
+    pub env: BTreeMap<String, StringOrEnv>,
     pub reset: Option<ResetHookConfig>,
     pub redact_values: bool,
     pub trace_headers: bool,
@@ -129,6 +131,7 @@ pub struct ProfileConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectConfig {
     pub name: String,
+    pub root_dir: Option<PathBuf>,
     pub spec_dir: String,
     pub known_failures_file: Option<String>,
     pub defaults: ProjectDefaults,
@@ -304,6 +307,37 @@ impl CompiledRequest {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptShell {
+    Bash,
+    Sh,
+    Python3,
+}
+
+impl ScriptShell {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::Sh => "sh",
+            Self::Python3 => "python3",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptPlan {
+    pub shell: ScriptShell,
+    pub working_dir: Option<String>,
+    pub env: BTreeMap<String, StringOrRef>,
+    pub run: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepOperation {
+    Request(CompiledRequest),
+    Script(ScriptPlan),
+}
+
 /// How an HTTP response header is selected when multiple values may exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderSelection {
@@ -464,7 +498,7 @@ impl StepPhase {
 pub struct CompiledStep {
     pub id: String,
     pub phase: StepPhase,
-    pub request: CompiledRequest,
+    pub operation: StepOperation,
     pub expect: Vec<CompiledAssertion>,
     pub capture: BTreeMap<String, CaptureSource>,
     pub diff: Vec<ObservationSelector>,

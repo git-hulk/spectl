@@ -122,6 +122,21 @@
         { "$ref": "#/$defs/graphqlRequest" }
       ]
     },
+    "scriptBlock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run"],
+      "properties": {
+        "shell": { "enum": ["bash", "sh", "python3"] },
+        "workingDir": { "type": "string", "minLength": 1 },
+        "env": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+          "additionalProperties": { "$ref": "#/$defs/stringOrRef" }
+        },
+        "run": { "type": "string", "minLength": 1 }
+      }
+    },
     "assertionOpName": {
       "enum": ["eq", "neq", "one_of", "exists", "not_exists", "contains", "length", "gt", "gte", "lt", "lte"]
     },
@@ -249,16 +264,31 @@
       }
     },
     "setupStep": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["id", "request", "expect"],
-      "properties": {
-        "id": { "$ref": "#/$defs/ident" },
-        "request": { "$ref": "#/$defs/request" },
-        "expect": { "$ref": "#/$defs/expectBlock" },
-        "capture": { "$ref": "#/$defs/captureMap" },
-        "timeoutMs": { "type": "integer", "minimum": 1 }
-      }
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "request", "expect"],
+          "properties": {
+            "id": { "$ref": "#/$defs/ident" },
+            "request": { "$ref": "#/$defs/request" },
+            "expect": { "$ref": "#/$defs/expectBlock" },
+            "capture": { "$ref": "#/$defs/captureMap" },
+            "timeoutMs": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "script"],
+          "properties": {
+            "id": { "$ref": "#/$defs/ident" },
+            "script": { "$ref": "#/$defs/scriptBlock" },
+            "capture": { "$ref": "#/$defs/captureMap" },
+            "timeoutMs": { "type": "integer", "minimum": 1 }
+          }
+        }
+      ]
     },
     "businessStep": {
       "type": "object",
@@ -274,20 +304,39 @@
       }
     },
     "teardownStep": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["id", "request", "expect"],
-      "properties": {
-        "id": { "$ref": "#/$defs/ident" },
-        "requires": {
-          "type": "array",
-          "uniqueItems": true,
-          "items": { "$ref": "#/$defs/ident" }
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "request", "expect"],
+          "properties": {
+            "id": { "$ref": "#/$defs/ident" },
+            "requires": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/ident" }
+            },
+            "request": { "$ref": "#/$defs/request" },
+            "expect": { "$ref": "#/$defs/expectBlock" },
+            "timeoutMs": { "type": "integer", "minimum": 1 }
+          }
         },
-        "request": { "$ref": "#/$defs/request" },
-        "expect": { "$ref": "#/$defs/expectBlock" },
-        "timeoutMs": { "type": "integer", "minimum": 1 }
-      }
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "script"],
+          "properties": {
+            "id": { "$ref": "#/$defs/ident" },
+            "requires": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/ident" }
+            },
+            "script": { "$ref": "#/$defs/scriptBlock" },
+            "timeoutMs": { "type": "integer", "minimum": 1 }
+          }
+        }
+      ]
     }
   }
 }

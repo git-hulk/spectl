@@ -42,6 +42,11 @@
         }
       ]
     },
+    "envMap": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+      "additionalProperties": { "$ref": "#/$defs/stringOrEnv" }
+    },
     "authPreset": {
       "type": "object",
       "additionalProperties": false,
@@ -100,6 +105,7 @@
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/authPreset" }
         },
+        "env": { "$ref": "#/$defs/envMap" },
         "reset": { "$ref": "#/$defs/resetHook" },
         "redactValues": { "type": "boolean" },
         "traceHeaders": { "type": "boolean" }

@@ -8,12 +8,13 @@ use crate::jsonpath::{JsonPath, is_sensitive_header_name};
 use crate::model::{
     AssertionOp, CaptureSource, CompiledAssertion, CompiledRequest, CompiledScenario, CompiledStep,
     GraphqlErrorsPolicy, GraphqlRequestPlan, HeaderSelection, HttpMethod, HttpRequestPlan,
-    ObservationSelector, QueryParamPlan, ResponseMode, ScenarioMetadata, StepPhase, StringOrRef,
-    ValueTemplate,
+    ObservationSelector, QueryParamPlan, ResponseMode, ScenarioMetadata, ScriptPlan, ScriptShell,
+    StepOperation, StepPhase, StringOrRef, ValueTemplate,
 };
 use crate::schema::{SchemaKind, validate_against_schema};
 use crate::value::{SpecNumber, SpecValue};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path};
 
 pub fn compile_scenario(
     val: &SpecValue,
@@ -199,6 +200,13 @@ fn check_raw_scenario_specific_codes(
                     check_malformed_ref_in_value(vv, display_file, spec_id, step_id, diags);
                 }
             }
+            if let Some(scr_obj) = step_obj.get("script").and_then(SpecValue::as_object)
+                && let Some(env_obj) = scr_obj.get("env").and_then(SpecValue::as_object)
+            {
+                for ev in env_obj.values() {
+                    check_malformed_ref_in_value(ev, display_file, spec_id, step_id, diags);
+                }
+            }
         }
     }
 }
@@ -315,14 +323,27 @@ fn compile_step(
     }
 
     let mut referenced_vars = Vec::new();
-    let request = compile_request(
-        &s_obj["request"],
-        display_file,
-        spec_id,
-        &step_id,
-        &mut referenced_vars,
-        diags,
-    )?;
+    let operation = if let Some(req_val) = s_obj.get("request") {
+        let req = compile_request(
+            req_val,
+            display_file,
+            spec_id,
+            &step_id,
+            &mut referenced_vars,
+            diags,
+        )?;
+        StepOperation::Request(req)
+    } else {
+        let scr = compile_script(
+            &s_obj["script"],
+            display_file,
+            spec_id,
+            &step_id,
+            &mut referenced_vars,
+            diags,
+        );
+        StepOperation::Script(scr)
+    };
 
     for var in &referenced_vars {
         if !declared_captures.contains(var) {
@@ -350,110 +371,90 @@ fn compile_step(
         }
     }
 
-    let expect_obj = s_obj["expect"].as_object().expect("validated expect block");
     let mut expect = Vec::new();
-    let mut seen_assert_ids = BTreeSet::new();
-    let mut has_valid_status_gate = false;
+    if let StepOperation::Request(ref request) = operation {
+        let expect_obj = s_obj["expect"].as_object().expect("validated expect block");
+        let mut seen_assert_ids = BTreeSet::new();
+        let mut has_valid_status_gate = false;
 
-    // Pre-register explicit assertion IDs first to detect duplicates deterministically
-    // and ensure auto-generated IDs never collide with user-supplied IDs.
-    let mut register_explicit_id = |a_obj: &BTreeMap<String, SpecValue>| -> Option<String> {
-        let raw_id = a_obj
-            .get("id")?
-            .as_str()
-            .expect("validated ident")
-            .to_string();
-        if !seen_assert_ids.insert(raw_id.clone()) {
-            diags.push(
-                Diagnostic::new(
-                    DiagnosticCode::DuplicateId,
-                    format!("duplicate assertion ID '{raw_id}' in step '{step_id}'"),
-                )
-                .with_file(display_file)
-                .with_spec(spec_id)
-                .with_step(&step_id),
-            );
-        }
-        Some(raw_id)
-    };
-
-    let raw_status_val = &expect_obj["status"];
-    let status_explicit_ids: Vec<Option<String>> = match raw_status_val {
-        SpecValue::Number(_) => vec![None],
-        SpecValue::Object(m) => vec![register_explicit_id(m)],
-        SpecValue::Array(arr) => arr
-            .iter()
-            .map(|v| register_explicit_id(v.as_object().expect("validated status assertion")))
-            .collect(),
-        _ => unreachable!(),
-    };
-    let raw_headers_arr = expect_obj
-        .get("headers")
-        .and_then(SpecValue::as_array)
-        .unwrap_or(&[]);
-    let header_explicit_ids: Vec<Option<String>> = raw_headers_arr
-        .iter()
-        .map(|v| register_explicit_id(v.as_object().expect("validated header assertion")))
-        .collect();
-    let raw_body_arr = expect_obj
-        .get("body")
-        .and_then(SpecValue::as_array)
-        .unwrap_or(&[]);
-    let body_explicit_ids: Vec<Option<String>> = raw_body_arr
-        .iter()
-        .map(|v| register_explicit_id(v.as_object().expect("validated body assertion")))
-        .collect();
-
-    // 1. Compile `expect.status`
-    match raw_status_val {
-        SpecValue::Number(num) => {
-            let v = SpecValue::Number(num.clone());
-            if is_valid_http_status_value(&v) {
-                has_valid_status_gate = true;
-                let a_id = allocate_auto_assertion_id("status".to_string(), &mut seen_assert_ids);
-                expect.push(CompiledAssertion {
-                    id: a_id,
-                    selector: ObservationSelector::Status,
-                    op: AssertionOp::Eq(v),
-                });
-            } else {
+        // Pre-register explicit assertion IDs first to detect duplicates deterministically
+        // and ensure auto-generated IDs never collide with user-supplied IDs.
+        let mut register_explicit_id = |a_obj: &BTreeMap<String, SpecValue>| -> Option<String> {
+            let raw_id = a_obj
+                .get("id")?
+                .as_str()
+                .expect("validated ident")
+                .to_string();
+            if !seen_assert_ids.insert(raw_id.clone()) {
                 diags.push(
                     Diagnostic::new(
-                        DiagnosticCode::SchemaError,
-                        "'expect.status' must be an integer HTTP status in 100..=599",
+                        DiagnosticCode::DuplicateId,
+                        format!("duplicate assertion ID '{raw_id}' in step '{step_id}'"),
                     )
                     .with_file(display_file)
                     .with_spec(spec_id)
-                    .with_step(&step_id)
-                    .with_path("status"),
+                    .with_step(&step_id),
                 );
             }
-        }
-        SpecValue::Object(a_obj) => {
-            let a_id = status_explicit_ids[0].clone().unwrap_or_else(|| {
-                allocate_auto_assertion_id("status".to_string(), &mut seen_assert_ids)
-            });
-            compile_status_assertion_item(
-                a_obj,
-                a_id,
-                display_file,
-                spec_id,
-                &step_id,
-                &mut has_valid_status_gate,
-                &mut expect,
-                diags,
-            );
-        }
-        SpecValue::Array(arr) => {
-            for (idx, item) in arr.iter().enumerate() {
-                let a_obj = item.as_object().expect("validated status assertion");
-                let default_base = if idx == 0 {
-                    "status".to_string()
+            Some(raw_id)
+        };
+
+        let raw_status_val = &expect_obj["status"];
+        let status_explicit_ids: Vec<Option<String>> = match raw_status_val {
+            SpecValue::Number(_) => vec![None],
+            SpecValue::Object(m) => vec![register_explicit_id(m)],
+            SpecValue::Array(arr) => arr
+                .iter()
+                .map(|v| register_explicit_id(v.as_object().expect("validated status assertion")))
+                .collect(),
+            _ => unreachable!(),
+        };
+        let raw_headers_arr = expect_obj
+            .get("headers")
+            .and_then(SpecValue::as_array)
+            .unwrap_or(&[]);
+        let header_explicit_ids: Vec<Option<String>> = raw_headers_arr
+            .iter()
+            .map(|v| register_explicit_id(v.as_object().expect("validated header assertion")))
+            .collect();
+        let raw_body_arr = expect_obj
+            .get("body")
+            .and_then(SpecValue::as_array)
+            .unwrap_or(&[]);
+        let body_explicit_ids: Vec<Option<String>> = raw_body_arr
+            .iter()
+            .map(|v| register_explicit_id(v.as_object().expect("validated body assertion")))
+            .collect();
+
+        // 1. Compile `expect.status`
+        match raw_status_val {
+            SpecValue::Number(num) => {
+                let v = SpecValue::Number(num.clone());
+                if is_valid_http_status_value(&v) {
+                    has_valid_status_gate = true;
+                    let a_id =
+                        allocate_auto_assertion_id("status".to_string(), &mut seen_assert_ids);
+                    expect.push(CompiledAssertion {
+                        id: a_id,
+                        selector: ObservationSelector::Status,
+                        op: AssertionOp::Eq(v),
+                    });
                 } else {
-                    format!("status_{idx}")
-                };
-                let a_id = status_explicit_ids[idx].clone().unwrap_or_else(|| {
-                    allocate_auto_assertion_id(default_base, &mut seen_assert_ids)
+                    diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::SchemaError,
+                            "'expect.status' must be an integer HTTP status in 100..=599",
+                        )
+                        .with_file(display_file)
+                        .with_spec(spec_id)
+                        .with_step(&step_id)
+                        .with_path("status"),
+                    );
+                }
+            }
+            SpecValue::Object(a_obj) => {
+                let a_id = status_explicit_ids[0].clone().unwrap_or_else(|| {
+                    allocate_auto_assertion_id("status".to_string(), &mut seen_assert_ids)
                 });
                 compile_status_assertion_item(
                     a_obj,
@@ -466,195 +467,224 @@ fn compile_step(
                     diags,
                 );
             }
-        }
-        _ => unreachable!(),
-    }
-
-    if !has_valid_status_gate {
-        diags.push(
-            Diagnostic::new(
-                DiagnosticCode::SchemaError,
-                format!(
-                    "step '{step_id}' must declare at least one 'expect.status' eq or one_of assertion in 100..=599 (§5.1)"
-                ),
-            )
-            .with_file(display_file)
-            .with_spec(spec_id)
-            .with_step(&step_id)
-            .with_path("status"),
-        );
-    }
-
-    // 2. Compile `expect.headers`
-    for (idx, h_val) in raw_headers_arr.iter().enumerate() {
-        let h_obj = h_val.as_object().expect("validated header assertion");
-        let a_id = header_explicit_ids[idx].clone().unwrap_or_else(|| {
-            allocate_auto_assertion_id(format!("header_{idx}"), &mut seen_assert_ids)
-        });
-        let raw_name = h_obj["name"].as_str().expect("validated header name");
-        let lower_name = raw_name.to_ascii_lowercase();
-        if http::header::HeaderName::from_bytes(lower_name.as_bytes()).is_err() {
-            diags.push(
-                Diagnostic::new(
-                    DiagnosticCode::InvalidPath,
-                    format!("invalid HTTP header name '{raw_name}' in 'expect.headers'"),
-                )
-                .with_file(display_file)
-                .with_spec(spec_id)
-                .with_step(&step_id)
-                .with_path(raw_name),
-            );
-            continue;
-        }
-        let selection = match compile_header_selection(h_obj) {
-            Ok(sel) => sel,
-            Err(msg) => {
-                diags.push(
-                    Diagnostic::new(DiagnosticCode::SchemaError, msg)
-                        .with_file(display_file)
-                        .with_spec(spec_id)
-                        .with_step(&step_id)
-                        .with_path(&lower_name),
-                );
-                continue;
+            SpecValue::Array(arr) => {
+                for (idx, item) in arr.iter().enumerate() {
+                    let a_obj = item.as_object().expect("validated status assertion");
+                    let default_base = if idx == 0 {
+                        "status".to_string()
+                    } else {
+                        format!("status_{idx}")
+                    };
+                    let a_id = status_explicit_ids[idx].clone().unwrap_or_else(|| {
+                        allocate_auto_assertion_id(default_base, &mut seen_assert_ids)
+                    });
+                    compile_status_assertion_item(
+                        a_obj,
+                        a_id,
+                        display_file,
+                        spec_id,
+                        &step_id,
+                        &mut has_valid_status_gate,
+                        &mut expect,
+                        diags,
+                    );
+                }
             }
-        };
-        let op_str = h_obj["op"].as_str().expect("validated op");
-        if is_sensitive_header_name(&lower_name) && !matches!(op_str, "exists" | "not_exists") {
+            _ => unreachable!(),
+        }
+
+        if !has_valid_status_gate {
             diags.push(
                 Diagnostic::new(
-                    DiagnosticCode::InvalidPath,
+                    DiagnosticCode::SchemaError,
                     format!(
-                        "sensitive header '{lower_name}' only permits 'exists' or 'not_exists' assertions (§12.2)"
+                        "step '{step_id}' must declare at least one 'expect.status' eq or one_of assertion in 100..=599 (§5.1)"
                     ),
                 )
                 .with_file(display_file)
                 .with_spec(spec_id)
                 .with_step(&step_id)
-                .with_path(&lower_name),
+                .with_path("status"),
             );
-            continue;
         }
-        match compile_assertion_op(op_str, h_obj.get("value")) {
-            Ok(compiled_op) => {
-                expect.push(CompiledAssertion {
-                    id: a_id,
-                    selector: ObservationSelector::Header {
-                        name: lower_name,
-                        selection,
-                    },
-                    op: compiled_op,
-                });
-            }
-            Err(msg) => {
-                diags.push(
-                    Diagnostic::new(DiagnosticCode::SchemaError, msg)
-                        .with_file(display_file)
-                        .with_spec(spec_id)
-                        .with_step(&step_id)
-                        .with_path(&lower_name),
-                );
-            }
-        }
-    }
 
-    // 3. Compile `expect.body`
-    if !raw_body_arr.is_empty() && request.response_mode() == ResponseMode::Empty {
-        diags.push(
-            Diagnostic::new(
-                DiagnosticCode::SchemaError,
-                format!(
-                    "step '{step_id}' cannot declare 'expect.body' assertions when request declares 'response: empty'"
-                ),
-            )
-            .with_file(display_file)
-            .with_spec(spec_id)
-            .with_step(&step_id),
-        );
-    }
-    for (idx, b_val) in raw_body_arr.iter().enumerate() {
-        let b_obj = b_val.as_object().expect("validated body assertion");
-        let a_id = body_explicit_ids[idx].clone().unwrap_or_else(|| {
-            allocate_auto_assertion_id(format!("body_{idx}"), &mut seen_assert_ids)
-        });
-        let raw_path = b_obj.get("path").and_then(SpecValue::as_str).unwrap_or("$");
-        let jp = match JsonPath::compile(raw_path) {
-            Ok(p) => p,
-            Err(e) => {
+        // 2. Compile `expect.headers`
+        for (idx, h_val) in raw_headers_arr.iter().enumerate() {
+            let h_obj = h_val.as_object().expect("validated header assertion");
+            let a_id = header_explicit_ids[idx].clone().unwrap_or_else(|| {
+                allocate_auto_assertion_id(format!("header_{idx}"), &mut seen_assert_ids)
+            });
+            let raw_name = h_obj["name"].as_str().expect("validated header name");
+            let lower_name = raw_name.to_ascii_lowercase();
+            if http::header::HeaderName::from_bytes(lower_name.as_bytes()).is_err() {
                 diags.push(
-                    Diagnostic::new(DiagnosticCode::InvalidPath, e.to_string())
-                        .with_file(display_file)
-                        .with_spec(spec_id)
-                        .with_step(&step_id)
-                        .with_path(raw_path),
+                    Diagnostic::new(
+                        DiagnosticCode::InvalidPath,
+                        format!("invalid HTTP header name '{raw_name}' in 'expect.headers'"),
+                    )
+                    .with_file(display_file)
+                    .with_spec(spec_id)
+                    .with_step(&step_id)
+                    .with_path(raw_name),
                 );
                 continue;
             }
-        };
-        let op_str = b_obj["op"].as_str().expect("validated op");
-        match compile_assertion_op(op_str, b_obj.get("value")) {
-            Ok(compiled_op) => {
-                expect.push(CompiledAssertion {
-                    id: a_id,
-                    selector: ObservationSelector::Body { path: jp },
-                    op: compiled_op,
-                });
-            }
-            Err(msg) => {
+            let selection = match compile_header_selection(h_obj) {
+                Ok(sel) => sel,
+                Err(msg) => {
+                    diags.push(
+                        Diagnostic::new(DiagnosticCode::SchemaError, msg)
+                            .with_file(display_file)
+                            .with_spec(spec_id)
+                            .with_step(&step_id)
+                            .with_path(&lower_name),
+                    );
+                    continue;
+                }
+            };
+            let op_str = h_obj["op"].as_str().expect("validated op");
+            if is_sensitive_header_name(&lower_name) && !matches!(op_str, "exists" | "not_exists") {
                 diags.push(
-                    Diagnostic::new(DiagnosticCode::SchemaError, msg)
-                        .with_file(display_file)
-                        .with_spec(spec_id)
-                        .with_step(&step_id)
-                        .with_path(raw_path),
+                    Diagnostic::new(
+                        DiagnosticCode::InvalidPath,
+                        format!(
+                            "sensitive header '{lower_name}' only permits 'exists' or 'not_exists' assertions (§12.2)"
+                        ),
+                    )
+                    .with_file(display_file)
+                    .with_spec(spec_id)
+                    .with_step(&step_id)
+                    .with_path(&lower_name),
                 );
+                continue;
+            }
+            match compile_assertion_op(op_str, h_obj.get("value")) {
+                Ok(compiled_op) => {
+                    expect.push(CompiledAssertion {
+                        id: a_id,
+                        selector: ObservationSelector::Header {
+                            name: lower_name,
+                            selection,
+                        },
+                        op: compiled_op,
+                    });
+                }
+                Err(msg) => {
+                    diags.push(
+                        Diagnostic::new(DiagnosticCode::SchemaError, msg)
+                            .with_file(display_file)
+                            .with_spec(spec_id)
+                            .with_step(&step_id)
+                            .with_path(&lower_name),
+                    );
+                }
+            }
+        }
+
+        // 3. Compile `expect.body`
+        if !raw_body_arr.is_empty() && request.response_mode() == ResponseMode::Empty {
+            diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::SchemaError,
+                    format!(
+                        "step '{step_id}' cannot declare 'expect.body' assertions when request declares 'response: empty'"
+                    ),
+                )
+                .with_file(display_file)
+                .with_spec(spec_id)
+                .with_step(&step_id),
+            );
+        }
+        for (idx, b_val) in raw_body_arr.iter().enumerate() {
+            let b_obj = b_val.as_object().expect("validated body assertion");
+            let a_id = body_explicit_ids[idx].clone().unwrap_or_else(|| {
+                allocate_auto_assertion_id(format!("body_{idx}"), &mut seen_assert_ids)
+            });
+            let raw_path = b_obj.get("path").and_then(SpecValue::as_str).unwrap_or("$");
+            let jp = match JsonPath::compile(raw_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    diags.push(
+                        Diagnostic::new(DiagnosticCode::InvalidPath, e.to_string())
+                            .with_file(display_file)
+                            .with_spec(spec_id)
+                            .with_step(&step_id)
+                            .with_path(raw_path),
+                    );
+                    continue;
+                }
+            };
+            let op_str = b_obj["op"].as_str().expect("validated op");
+            match compile_assertion_op(op_str, b_obj.get("value")) {
+                Ok(compiled_op) => {
+                    expect.push(CompiledAssertion {
+                        id: a_id,
+                        selector: ObservationSelector::Body { path: jp },
+                        op: compiled_op,
+                    });
+                }
+                Err(msg) => {
+                    diags.push(
+                        Diagnostic::new(DiagnosticCode::SchemaError, msg)
+                            .with_file(display_file)
+                            .with_spec(spec_id)
+                            .with_step(&step_id)
+                            .with_path(raw_path),
+                    );
+                }
+            }
+        }
+
+        // GraphQL envelope error-policy assertion rules (§6.3)
+        if let CompiledRequest::Graphql(gql) = request {
+            match gql.errors {
+                GraphqlErrorsPolicy::None => {}
+                GraphqlErrorsPolicy::Required => {
+                    let ok = expect.iter().any(|a| {
+                        matches!(&a.selector, ObservationSelector::Body { path } if path.starts_with_member("errors"))
+                            && !matches!(a.op, AssertionOp::Exists)
+                    });
+                    if !ok {
+                        diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::SchemaError,
+                                "GraphQL 'errors: required' requires at least one non-'exists' body assertion on '$.errors' or a subpath (§6.3)",
+                            )
+                            .with_file(display_file)
+                            .with_spec(spec_id)
+                            .with_step(&step_id),
+                        );
+                    }
+                }
+                GraphqlErrorsPolicy::Allowed => {
+                    let ok = expect.iter().any(|a| {
+                        matches!(
+                            &a.selector,
+                            ObservationSelector::Body { path }
+                                if path.starts_with_member("data") || path.starts_with_member("errors")
+                        )
+                    });
+                    if !ok {
+                        diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::SchemaError,
+                                "GraphQL 'errors: allowed' requires at least one body assertion on '$.data' or '$.errors' (§6.3)",
+                            )
+                            .with_file(display_file)
+                            .with_spec(spec_id)
+                            .with_step(&step_id),
+                        );
+                    }
+                }
             }
         }
     }
 
-    // GraphQL envelope error-policy assertion rules (§6.3)
-    if let CompiledRequest::Graphql(ref gql) = request {
-        match gql.errors {
-            GraphqlErrorsPolicy::None => {}
-            GraphqlErrorsPolicy::Required => {
-                let ok = expect.iter().any(|a| {
-                    matches!(&a.selector, ObservationSelector::Body { path } if path.starts_with_member("errors"))
-                        && !matches!(a.op, AssertionOp::Exists)
-                });
-                if !ok {
-                    diags.push(
-                        Diagnostic::new(
-                            DiagnosticCode::SchemaError,
-                            "GraphQL 'errors: required' requires at least one non-'exists' body assertion on '$.errors' or a subpath (§6.3)",
-                        )
-                        .with_file(display_file)
-                        .with_spec(spec_id)
-                        .with_step(&step_id),
-                    );
-                }
-            }
-            GraphqlErrorsPolicy::Allowed => {
-                let ok = expect.iter().any(|a| {
-                    matches!(
-                        &a.selector,
-                        ObservationSelector::Body { path }
-                            if path.starts_with_member("data") || path.starts_with_member("errors")
-                    )
-                });
-                if !ok {
-                    diags.push(
-                        Diagnostic::new(
-                            DiagnosticCode::SchemaError,
-                            "GraphQL 'errors: allowed' requires at least one body assertion on '$.data' or '$.errors' (§6.3)",
-                        )
-                        .with_file(display_file)
-                        .with_spec(spec_id)
-                        .with_step(&step_id),
-                    );
-                }
-            }
-        }
-    }
+    let is_empty_response = matches!(
+        operation,
+        StepOperation::Request(ref req) if req.response_mode() == ResponseMode::Empty
+    );
+    let is_script_step = matches!(operation, StepOperation::Script(_));
 
     // 4. Compile `capture`
     let mut capture = BTreeMap::new();
@@ -675,7 +705,7 @@ fn compile_step(
             }
             match cap_val {
                 SpecValue::String(raw_jp) => {
-                    if request.response_mode() == ResponseMode::Empty {
+                    if is_empty_response {
                         diags.push(
                             Diagnostic::new(
                                 DiagnosticCode::SchemaError,
@@ -706,7 +736,7 @@ fn compile_step(
                 }
                 SpecValue::Object(c_map) => {
                     if let Some(raw_jp) = c_map.get("body").and_then(SpecValue::as_str) {
-                        if request.response_mode() == ResponseMode::Empty {
+                        if is_empty_response {
                             diags.push(
                                 Diagnostic::new(
                                     DiagnosticCode::SchemaError,
@@ -735,6 +765,20 @@ fn compile_step(
                             }
                         }
                     } else if let Some(raw_hdr) = c_map.get("header").and_then(SpecValue::as_str) {
+                        if is_script_step {
+                            diags.push(
+                                Diagnostic::new(
+                                    DiagnosticCode::SchemaError,
+                                    format!(
+                                        "script step '{step_id}' cannot capture HTTP header '{raw_hdr}'; write JSON to '$SPECTL_OUTPUT' and capture via JSONPath"
+                                    ),
+                                )
+                                .with_file(display_file)
+                                .with_spec(spec_id)
+                                .with_step(&step_id),
+                            );
+                            continue;
+                        }
                         let lower_h = raw_hdr.to_ascii_lowercase();
                         if http::header::HeaderName::from_bytes(lower_h.as_bytes()).is_err() {
                             diags.push(
@@ -868,7 +912,7 @@ fn compile_step(
             }
         }
         if let Some(body_arr) = diff_obj.get("body").and_then(SpecValue::as_array) {
-            if !body_arr.is_empty() && request.response_mode() == ResponseMode::Empty {
+            if !body_arr.is_empty() && is_empty_response {
                 diags.push(
                     Diagnostic::new(
                         DiagnosticCode::SchemaError,
@@ -917,13 +961,108 @@ fn compile_step(
     Some(CompiledStep {
         id: step_id,
         phase,
-        request,
+        operation,
         expect,
         capture,
         diff,
         requires,
         timeout_ms,
     })
+}
+
+fn compile_script(
+    scr_val: &SpecValue,
+    display_file: &str,
+    spec_id: &str,
+    step_id: &str,
+    referenced_vars: &mut Vec<String>,
+    diags: &mut Vec<Diagnostic>,
+) -> ScriptPlan {
+    let scr_obj = scr_val.as_object().expect("validated script");
+    let shell = match scr_obj.get("shell").and_then(SpecValue::as_str) {
+        None | Some("bash") => ScriptShell::Bash,
+        Some("sh") => ScriptShell::Sh,
+        Some("python3") => ScriptShell::Python3,
+        _ => unreachable!(),
+    };
+
+    let mut working_dir = None;
+    if let Some(wd) = scr_obj.get("workingDir").and_then(SpecValue::as_str) {
+        let p = Path::new(wd);
+        if p.is_absolute()
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::SchemaError,
+                    format!(
+                        "script workingDir '{wd}' must be a contained relative path without '..'"
+                    ),
+                )
+                .with_file(display_file)
+                .with_spec(spec_id)
+                .with_step(step_id)
+                .with_path("script.workingDir"),
+            );
+        } else {
+            working_dir = Some(wd.to_string());
+        }
+    }
+
+    let mut env = BTreeMap::new();
+    if let Some(env_obj) = scr_obj.get("env").and_then(SpecValue::as_object) {
+        for (env_key, env_val) in env_obj {
+            if env_key == "SPECTL_OUTPUT" {
+                diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::SchemaError,
+                        "script.env cannot override reserved variable 'SPECTL_OUTPUT'",
+                    )
+                    .with_file(display_file)
+                    .with_spec(spec_id)
+                    .with_step(step_id)
+                    .with_path("script.env.SPECTL_OUTPUT"),
+                );
+                continue;
+            }
+
+            let sr = compile_string_or_ref(env_val, referenced_vars);
+            if let StringOrRef::Literal(ref lit) = sr
+                && lit.contains('\0')
+            {
+                diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::SchemaError,
+                        format!("script.env '{env_key}' must not contain NUL bytes"),
+                    )
+                    .with_file(display_file)
+                    .with_spec(spec_id)
+                    .with_step(step_id)
+                    .with_path(format!("script.env.{env_key}")),
+                );
+                continue;
+            }
+
+            env.insert(env_key.clone(), sr);
+        }
+    }
+
+    let run = scr_obj["run"]
+        .as_str()
+        .expect("validated script run")
+        .to_string();
+
+    ScriptPlan {
+        shell,
+        working_dir,
+        env,
+        run,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

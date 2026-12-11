@@ -97,6 +97,7 @@
         "phase": { "enum": ["setup", "steps", "teardown"] },
         "status": { "enum": ["PASS", "FAIL", "ERROR", "SKIPPED", "NOT_RUN"] },
         "httpStatus": { "type": "integer", "minimum": 100, "maximum": 599 },
+        "exitCode": { "type": "integer" },
         "durationMs": { "type": "integer", "minimum": 0 },
         "code": { "type": "string" },
         "message": { "type": "string" },

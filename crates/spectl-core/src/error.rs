@@ -34,6 +34,8 @@ pub enum DiagnosticCode {
     InvalidResolvedInput,
     ResetFailed,
     TeardownFailed,
+    ScriptFailed,
+    ScriptOutputInvalid,
     Cancelled,
     ReportError,
 
@@ -83,6 +85,8 @@ impl DiagnosticCode {
             Self::InvalidResolvedInput => "INVALID_RESOLVED_INPUT",
             Self::ResetFailed => "RESET_FAILED",
             Self::TeardownFailed => "TEARDOWN_FAILED",
+            Self::ScriptFailed => "SCRIPT_FAILED",
+            Self::ScriptOutputInvalid => "SCRIPT_OUTPUT_INVALID",
             Self::Cancelled => "CANCELLED",
             Self::ReportError => "REPORT_ERROR",
             Self::ReferenceContractFailed => "REFERENCE_CONTRACT_FAILED",

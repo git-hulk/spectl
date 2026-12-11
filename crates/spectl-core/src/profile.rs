@@ -3,13 +3,14 @@
 //! Separated physically from `crate::compiler` so the static compiler never reads runtime
 //! environment credentials (§2.1).
 
-use crate::compiler::{is_json_content_type, validate_base_url};
+use crate::compiler::{is_json_content_type, is_sensitive_env_name, validate_base_url};
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::model::{
     CompiledRequest, CompiledScenario, HttpMethod, ProjectConfig, ServiceConfig, ServiceType,
-    StringOrEnv,
+    StepOperation, StringOrEnv,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 /// Runtime-resolved service ready for HTTP / GraphQL execution.
 #[derive(Debug, Clone)]
@@ -31,9 +32,12 @@ pub struct ResolvedResetHook {
 #[derive(Debug, Clone)]
 pub struct ResolvedProfile {
     pub name: String,
+    pub root_dir: Option<PathBuf>,
     pub services: BTreeMap<String, ResolvedService>,
     /// auth_name -> lowercase header_name -> resolved header value
     pub auth: BTreeMap<String, BTreeMap<String, String>>,
+    /// profile.env key -> resolved environment value for script steps
+    pub env: BTreeMap<String, String>,
     pub reset: Option<ResolvedResetHook>,
     pub redact_values: bool,
     pub trace_headers: bool,
@@ -130,8 +134,12 @@ pub fn validate_logical_profile_bindings(
             .chain(scen.steps.iter())
             .chain(scen.teardown.iter())
         {
+            let StepOperation::Request(ref req) = step.operation else {
+                continue;
+            };
+
             if let Err((code, msg)) =
-                resolve_request_service_name(&step.request, &prof.services, profile_name, &step.id)
+                resolve_request_service_name(req, &prof.services, profile_name, &step.id)
             {
                 diags.push(
                     Diagnostic::new(code, msg)
@@ -141,7 +149,7 @@ pub fn validate_logical_profile_bindings(
                 );
             }
 
-            if let Some(auth_name) = step.request.auth() {
+            if let Some(auth_name) = req.auth() {
                 match prof.auth.get(auth_name) {
                     None => {
                         diags.push(
@@ -157,7 +165,7 @@ pub fn validate_logical_profile_bindings(
                         );
                     }
                     Some(auth_cfg) => {
-                        if step.request.expected_service_type() == ServiceType::Graphql {
+                        if req.expected_service_type() == ServiceType::Graphql {
                             for forbidden in ["content-type", "accept"] {
                                 if auth_cfg.headers.contains_key(forbidden) {
                                     diags.push(
@@ -174,7 +182,7 @@ pub fn validate_logical_profile_bindings(
                                 }
                             }
                         }
-                        for step_hdr in step.request.headers().keys() {
+                        for step_hdr in req.headers().keys() {
                             if auth_cfg.headers.contains_key(step_hdr) {
                                 diags.push(
                                     Diagnostic::new(
@@ -215,6 +223,7 @@ where
 
     let mut needed_services: BTreeSet<String> = BTreeSet::new();
     let mut needed_auth: BTreeSet<String> = BTreeSet::new();
+    let mut uses_script = false;
     for scen in scenarios {
         for step in scen
             .setup
@@ -222,12 +231,19 @@ where
             .chain(scen.steps.iter())
             .chain(scen.teardown.iter())
         {
-            let svc_name =
-                resolve_request_service_name(&step.request, &prof.services, profile_name, &step.id)
-                    .expect("validated service binding");
-            needed_services.insert(svc_name.to_string());
-            if let Some(auth_name) = step.request.auth() {
-                needed_auth.insert(auth_name.to_string());
+            match &step.operation {
+                StepOperation::Request(req) => {
+                    let svc_name =
+                        resolve_request_service_name(req, &prof.services, profile_name, &step.id)
+                            .expect("validated service binding");
+                    needed_services.insert(svc_name.to_string());
+                    if let Some(auth_name) = req.auth() {
+                        needed_auth.insert(auth_name.to_string());
+                    }
+                }
+                StepOperation::Script(_) => {
+                    uses_script = true;
+                }
             }
         }
     }
@@ -241,7 +257,43 @@ where
     let mut diags = Vec::new();
     let mut resolved_services = BTreeMap::new();
     let mut resolved_auth = BTreeMap::new();
+    let mut resolved_env = BTreeMap::new();
     let mut secret_values = BTreeSet::new();
+
+    if uses_script {
+        for (env_key, env_src) in &prof.env {
+            match env_src {
+                StringOrEnv::Literal(s) => {
+                    resolved_env.insert(env_key.clone(), s.clone());
+                }
+                StringOrEnv::Env(var) => match env_lookup(var) {
+                    Some(v) if !v.is_empty() => {
+                        if v.contains('\0') {
+                            diags.push(Diagnostic::new(
+                                DiagnosticCode::InvalidProfile,
+                                format!(
+                                    "environment variable '{var}' for profile env '{env_key}' contains NUL bytes"
+                                ),
+                            ));
+                        } else {
+                            if is_sensitive_env_name(env_key) || is_sensitive_env_name(var) {
+                                secret_values.insert(v.clone());
+                            }
+                            resolved_env.insert(env_key.clone(), v);
+                        }
+                    }
+                    _ => {
+                        diags.push(Diagnostic::new(
+                            DiagnosticCode::MissingEnv,
+                            format!(
+                                "missing or empty environment variable '{var}' for profile env '{env_key}' in profile '{profile_name}'"
+                            ),
+                        ));
+                    }
+                },
+            }
+        }
+    }
 
     for svc_name in needed_services {
         let svc_cfg = &prof.services[&svc_name];
@@ -328,7 +380,7 @@ where
                 .chain(scen.steps.iter())
                 .chain(scen.teardown.iter())
             {
-                if let CompiledRequest::Http(ref h) = step.request
+                if let StepOperation::Request(CompiledRequest::Http(ref h)) = step.operation
                     && h.json.is_some()
                     && let Some(ref auth_name) = h.auth
                     && let Some(ahdrs) = resolved_auth.get(auth_name)
@@ -366,8 +418,10 @@ where
 
     Ok(ResolvedProfile {
         name: profile_name.to_string(),
+        root_dir: config.root_dir.clone(),
         services: resolved_services,
         auth: resolved_auth,
+        env: resolved_env,
         reset,
         redact_values: prof.redact_values,
         trace_headers: prof.trace_headers,

@@ -154,6 +154,18 @@ pub(crate) fn is_json_content_type(val: &str) -> bool {
     false
 }
 
+pub(crate) fn is_sensitive_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.contains("TOKEN")
+        || upper.contains("SECRET")
+        || upper.contains("PASSWORD")
+        || upper.contains("API_KEY")
+        || upper.contains("APIKEY")
+        || upper.contains("CREDENTIAL")
+        || upper.contains("AUTH")
+        || upper.contains("PRIVATE_KEY")
+}
+
 /// Load and statically compile an entire project from a `spectl.config.yaml` path (no network, no env reads).
 pub fn load_and_compile_project(config_path: &Path) -> Result<LoadedProject, Vec<Diagnostic>> {
     let config_display = config_path.to_string_lossy().to_string();
@@ -199,7 +211,8 @@ pub fn load_and_compile_project(config_path: &Path) -> Result<LoadedProject, Vec
         .unwrap_or(config_display);
 
     let config_val = load_document_file(&abs_config, &config_rel).map_err(|d| vec![d])?;
-    let config = compile_project_config(&config_val, &config_rel)?;
+    let mut config = compile_project_config(&config_val, &config_rel)?;
+    config.root_dir = Some(root_dir.clone());
 
     let spec_dir_path = resolve_contained_path(&root_dir, &config.spec_dir, "specDir")
         .map_err(|d| vec![d.with_file(&config_rel)])?;

@@ -1,5 +1,6 @@
 use crate::compiler::{
-    is_forbidden_transport_header, sha256_prefixed, validate_base_url, validate_static_path_segment,
+    is_forbidden_transport_header, is_sensitive_env_name, sha256_prefixed, validate_base_url,
+    validate_static_path_segment,
 };
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::jsonpath::is_sensitive_header_name;
@@ -175,6 +176,56 @@ pub fn compile_project_config(
                         headers: norm_headers,
                     },
                 );
+            }
+        }
+
+        // 1b. Compile optional profile-level `env` whitelist for script steps
+        let mut env = BTreeMap::new();
+        if let Some(env_map) = prof_obj.get("env").and_then(SpecValue::as_object) {
+            for (env_key, env_val) in env_map {
+                let env_path = format!("/profiles/{prof_name}/env/{env_key}");
+                if env_key == "SPECTL_OUTPUT" {
+                    diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::SchemaError,
+                            "profile env cannot override reserved variable 'SPECTL_OUTPUT'",
+                        )
+                        .with_file(display_file)
+                        .with_path(env_path),
+                    );
+                    continue;
+                }
+
+                let parsed_val = parse_string_or_env(env_val);
+                if is_sensitive_env_name(env_key) && matches!(parsed_val, StringOrEnv::Literal(_)) {
+                    diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::SchemaError,
+                            format!(
+                                "sensitive env variable '{env_key}' must use '{{env: VAR}}' instead of a literal string"
+                            ),
+                        )
+                        .with_file(display_file)
+                        .with_path(env_path),
+                    );
+                    continue;
+                }
+
+                if let StringOrEnv::Literal(ref lit) = parsed_val
+                    && lit.contains('\0')
+                {
+                    diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::SchemaError,
+                            format!("env variable '{env_key}' must not contain NUL bytes"),
+                        )
+                        .with_file(display_file)
+                        .with_path(env_path),
+                    );
+                    continue;
+                }
+
+                env.insert(env_key.clone(), parsed_val);
             }
         }
 
@@ -360,6 +411,7 @@ pub fn compile_project_config(
             ProfileConfig {
                 services,
                 auth,
+                env,
                 reset,
                 redact_values,
                 trace_headers,
@@ -374,6 +426,7 @@ pub fn compile_project_config(
     let config_digest = sha256_prefixed(val.to_canonical_json().as_bytes());
     Ok(ProjectConfig {
         name,
+        root_dir: None,
         spec_dir,
         known_failures_file,
         defaults,

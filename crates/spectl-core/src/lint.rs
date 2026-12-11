@@ -3,7 +3,7 @@
 use crate::compiler::load_and_compile_project;
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::loader::{load_document_file, resolve_contained_path};
-use crate::model::{CompiledRequest, CompiledScenario, StringOrRef, ValueTemplate};
+use crate::model::{CompiledRequest, CompiledScenario, StepOperation, StringOrRef, ValueTemplate};
 use crate::profile::{resolve_request_service_name, validate_logical_profile_bindings};
 use crate::value::SpecValue;
 use serde::Serialize;
@@ -69,16 +69,15 @@ pub fn lint_project(config_path: &Path) -> Result<LintReport, Vec<Diagnostic>> {
                 .chain(scen.steps.iter())
                 .chain(scen.teardown.iter())
             {
-                if let Ok(svc_name) = resolve_request_service_name(
-                    &step.request,
-                    &prof_cfg.services,
-                    prof_name,
-                    &step.id,
-                ) {
-                    used_services.insert(svc_name);
-                }
-                if let Some(auth_name) = step.request.auth() {
-                    used_auth.insert(auth_name);
+                if let StepOperation::Request(ref req) = step.operation {
+                    if let Ok(svc_name) =
+                        resolve_request_service_name(req, &prof_cfg.services, prof_name, &step.id)
+                    {
+                        used_services.insert(svc_name);
+                    }
+                    if let Some(auth_name) = req.auth() {
+                        used_auth.insert(auth_name);
+                    }
                 }
             }
         }
@@ -184,8 +183,8 @@ pub fn lint_project(config_path: &Path) -> Result<LintReport, Vec<Diagnostic>> {
                 referenced_vars.insert(req_var.as_str());
             }
 
-            match &step.request {
-                CompiledRequest::Http(h) => {
+            match &step.operation {
+                StepOperation::Request(CompiledRequest::Http(h)) => {
                     for seg in &h.path {
                         if let StringOrRef::Ref(v) = seg {
                             referenced_vars.insert(v.as_str());
@@ -200,10 +199,17 @@ pub fn lint_project(config_path: &Path) -> Result<LintReport, Vec<Diagnostic>> {
                         collect_template_refs(tpl, &mut referenced_vars);
                     }
                 }
-                CompiledRequest::Graphql(g) => {
+                StepOperation::Request(CompiledRequest::Graphql(g)) => {
                     if let Some(ref vars) = g.variables {
                         for tpl in vars.values() {
                             collect_template_refs(tpl, &mut referenced_vars);
+                        }
+                    }
+                }
+                StepOperation::Script(scr) => {
+                    for sr in scr.env.values() {
+                        if let StringOrRef::Ref(v) = sr {
+                            referenced_vars.insert(v.as_str());
                         }
                     }
                 }

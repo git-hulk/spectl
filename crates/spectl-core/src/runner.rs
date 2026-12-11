@@ -11,7 +11,7 @@ use crate::jsonpath::Resolved;
 use crate::known_failures::apply_known_failure_gate;
 use crate::model::{
     CompiledRequest, CompiledScenario, CompiledStep, KnownFailuresLedger, ProjectDefaults,
-    StepPhase,
+    StepOperation, StepPhase,
 };
 use crate::profile::{ResolvedProfile, ResolvedResetHook};
 use crate::transport::{HttpTransport, RawHttpRequest};
@@ -259,6 +259,7 @@ fn not_run_step_evidence(step: &CompiledStep) -> StepEvidence {
         phase: step.phase.as_str().to_string(),
         status: StepExecutionStatus::NotRun,
         http_status: None,
+        exit_code: None,
         duration_ms: None,
         code: None,
         message: None,
@@ -438,6 +439,7 @@ pub async fn execute_scenario_raw(
                 phase: StepPhase::Teardown.as_str().to_string(),
                 status: StepExecutionStatus::Skipped,
                 http_status: None,
+                exit_code: None,
                 duration_ms: Some(0),
                 code: None,
                 message: None,
@@ -569,6 +571,7 @@ async fn execute_single_step(
             phase: step.phase.as_str().to_string(),
             status: StepExecutionStatus::Error,
             http_status: None,
+            exit_code: None,
             duration_ms: Some(0),
             code: Some(DiagnosticCode::Cancelled),
             message: Some("execution cancelled by signal".to_string()),
@@ -585,6 +588,7 @@ async fn execute_single_step(
             phase: step.phase.as_str().to_string(),
             status: StepExecutionStatus::Error,
             http_status: None,
+            exit_code: None,
             duration_ms: Some(0),
             code: Some(DiagnosticCode::Timeout),
             message: Some("phase deadline expired before step execution".to_string()),
@@ -600,9 +604,25 @@ async fn execute_single_step(
         .unwrap_or(defaults.step_timeout_ms);
     let effective_timeout = Duration::from_millis(configured_step_ms).min(remaining_phase);
 
-    let service = profile.service_for_request(&step.request);
+    let StepOperation::Request(ref request_op) = step.operation else {
+        return StepEvidence {
+            id: step.id.clone(),
+            phase: step.phase.as_str().to_string(),
+            status: StepExecutionStatus::Error,
+            http_status: None,
+            exit_code: None,
+            duration_ms: Some(0),
+            code: Some(DiagnosticCode::ScriptFailed),
+            message: Some("script execution not yet wired".to_string()),
+            missing_variables: None,
+            skip_reason: None,
+            assertions: Vec::new(),
+        };
+    };
 
-    let raw_req_res = match &step.request {
+    let service = profile.service_for_request(request_op);
+
+    let raw_req_res = match request_op {
         CompiledRequest::Http(http_plan) => {
             prepare_http_request(http_plan, service, &profile.auth, variables, extra_headers)
         }
@@ -619,6 +639,7 @@ async fn execute_single_step(
                 phase: step.phase.as_str().to_string(),
                 status: StepExecutionStatus::Error,
                 http_status: None,
+                exit_code: None,
                 duration_ms: Some(0),
                 code: Some(te.code),
                 message: Some(mask_secrets_and_controls(
@@ -656,6 +677,7 @@ async fn execute_single_step(
                 phase: step.phase.as_str().to_string(),
                 status: StepExecutionStatus::Error,
                 http_status: None,
+                exit_code: None,
                 duration_ms: None,
                 code: Some(te.code),
                 message: Some(mask_secrets_and_controls(
@@ -669,7 +691,7 @@ async fn execute_single_step(
         }
     };
 
-    let decode_outcome = match &step.request {
+    let decode_outcome = match request_op {
         CompiledRequest::Http(http_plan) => {
             decode_http_response(raw_resp, http_plan.response, defaults.max_response_bytes)
         }
@@ -696,6 +718,7 @@ async fn execute_single_step(
                 phase: step.phase.as_str().to_string(),
                 status: st,
                 http_status: Some(http_status),
+                exit_code: None,
                 duration_ms: Some(duration_ms),
                 code: Some(code),
                 message: Some(mask_secrets_and_controls(&message, &profile.secret_values)),
@@ -765,6 +788,7 @@ async fn execute_single_step(
             phase: step.phase.as_str().to_string(),
             status: st,
             http_status: Some(obs.status),
+            exit_code: None,
             duration_ms: Some(obs.duration_ms),
             code: step_code,
             message: None,
@@ -786,6 +810,7 @@ async fn execute_single_step(
                     phase: step.phase.as_str().to_string(),
                     status: StepExecutionStatus::Error,
                     http_status: Some(obs.status),
+                    exit_code: None,
                     duration_ms: Some(obs.duration_ms),
                     code: Some(DiagnosticCode::CaptureMissing),
                     message: Some(format!(
@@ -803,6 +828,7 @@ async fn execute_single_step(
                     phase: step.phase.as_str().to_string(),
                     status: StepExecutionStatus::Error,
                     http_status: Some(obs.status),
+                    exit_code: None,
                     duration_ms: Some(obs.duration_ms),
                     code: Some(DiagnosticCode::CaptureMissing),
                     message: Some(msg),
@@ -836,6 +862,7 @@ async fn execute_single_step(
         phase: step.phase.as_str().to_string(),
         status: StepExecutionStatus::Pass,
         http_status: Some(obs.status),
+        exit_code: None,
         duration_ms: Some(obs.duration_ms),
         code: None,
         message: None,

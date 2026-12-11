@@ -4,7 +4,7 @@ use serde::Serialize;
 use spectl_core::compiler::load_and_compile_project;
 use spectl_core::error::ExitCode;
 use spectl_core::lint::lint_project;
-use spectl_core::model::CompiledScenario;
+use spectl_core::model::{CompiledScenario, StepOperation};
 use spectl_core::profile::{resolve_request_service_name, validate_logical_profile_bindings};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -172,15 +172,17 @@ pub fn execute_show(config_path: &Path, id: &str, format: TextOrJsonFormat) -> i
         .chain(scen.steps.iter())
         .chain(scen.teardown.iter())
     {
-        if let Some(s) = st.request.service() {
+        let StepOperation::Request(ref req) = st.operation else {
+            continue;
+        };
+        if let Some(s) = req.service() {
             services.insert(s.to_string());
         } else if let Some((pname, pcfg)) = first_prof
-            && let Ok(resolved) =
-                resolve_request_service_name(&st.request, &pcfg.services, pname, &st.id)
+            && let Ok(resolved) = resolve_request_service_name(req, &pcfg.services, pname, &st.id)
         {
             services.insert(resolved.to_string());
         }
-        if let Some(a) = st.request.auth() {
+        if let Some(a) = req.auth() {
             auth.insert(a.to_string());
         }
     }

@@ -1,6 +1,6 @@
 use crate::model::{
     CaptureSource, CompiledAssertion, CompiledRequest, CompiledScenario, CompiledStep,
-    HeaderSelection, ObservationSelector, StepPhase, StringOrRef,
+    HeaderSelection, ObservationSelector, ScriptPlan, StepOperation, StepPhase, StringOrRef,
 };
 use crate::value::{SpecNumber, SpecValue};
 use std::collections::BTreeMap;
@@ -83,19 +83,23 @@ pub fn scenario_to_normalized_spec_value(scen: &CompiledScenario) -> SpecValue {
 fn step_to_normalized_spec_value(step: &CompiledStep) -> SpecValue {
     let mut m = BTreeMap::new();
     m.insert("id".to_string(), SpecValue::String(step.id.clone()));
-    m.insert(
-        "request".to_string(),
-        request_to_normalized_spec_value(&step.request),
-    );
-    m.insert(
-        "expect".to_string(),
-        SpecValue::Array(
-            step.expect
-                .iter()
-                .map(assertion_to_normalized_spec_value)
-                .collect(),
-        ),
-    );
+    match &step.operation {
+        StepOperation::Request(req) => {
+            m.insert("request".to_string(), request_to_normalized_spec_value(req));
+            m.insert(
+                "expect".to_string(),
+                SpecValue::Array(
+                    step.expect
+                        .iter()
+                        .map(assertion_to_normalized_spec_value)
+                        .collect(),
+                ),
+            );
+        }
+        StepOperation::Script(scr) => {
+            m.insert("script".to_string(), script_to_normalized_spec_value(scr));
+        }
+    }
     if step.phase != StepPhase::Teardown {
         let mut cap = BTreeMap::new();
         for (k, src) in &step.capture {
@@ -213,6 +217,24 @@ fn request_to_normalized_spec_value(request: &CompiledRequest) -> SpecValue {
             );
         }
     }
+    SpecValue::Object(m)
+}
+
+fn script_to_normalized_spec_value(scr: &ScriptPlan) -> SpecValue {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "shell".to_string(),
+        SpecValue::String(scr.shell.as_str().to_string()),
+    );
+    if let Some(ref wd) = scr.working_dir {
+        m.insert("workingDir".to_string(), SpecValue::String(wd.clone()));
+    }
+    let mut env = BTreeMap::new();
+    for (k, v) in &scr.env {
+        env.insert(k.clone(), string_or_ref_to_spec_value(v));
+    }
+    m.insert("env".to_string(), SpecValue::Object(env));
+    m.insert("run".to_string(), SpecValue::String(scr.run.clone()));
     SpecValue::Object(m)
 }
 
