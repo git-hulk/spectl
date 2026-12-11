@@ -5,7 +5,9 @@ use crate::error::DiagnosticCode;
 use crate::model::{HttpRequestPlan, ResponseMode, StringOrRef, ValueTemplate};
 use crate::parser::{MAX_NESTING_DEPTH, parse_json_strict};
 use crate::profile::ResolvedService;
-use crate::transport::{RawHttpRequest, RawHttpResponse, TransportError};
+use crate::transport::{
+    DecompressError, RawHttpRequest, RawHttpResponse, TransportError, decompress_response_body,
+};
 use crate::value::SpecValue;
 use std::collections::BTreeMap;
 
@@ -162,33 +164,36 @@ pub fn decode_http_response(
     mode: ResponseMode,
     max_response_bytes: usize,
 ) -> AdapterDecodeOutcome {
-    // §6.2: Non-identity Content-Encoding is treated as unsupported response format (FAIL).
-    if let Some(encodings) = raw.headers.get("content-encoding") {
-        let non_identity = encodings.iter().any(|opt| match opt {
-            None => true,
-            Some(s) => !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("identity"),
-        });
-        if non_identity {
+    let body_bytes = match decompress_response_body(&raw.headers, raw.body, max_response_bytes) {
+        Ok(b) => b,
+        Err(DecompressError::ResponseTooLarge(message)) => {
+            return AdapterDecodeOutcome::ExecutionError {
+                http_status: raw.status,
+                duration: raw.duration,
+                code: DiagnosticCode::ResponseTooLarge,
+                message,
+            };
+        }
+        Err(DecompressError::InvalidEncoding(message)) => {
             return AdapterDecodeOutcome::ContractFailure {
                 http_status: raw.status,
                 duration: raw.duration,
                 code: DiagnosticCode::ResponseModeMismatch,
-                message: "non-identity Content-Encoding is not supported in Phase 1 (§6.2)"
-                    .to_string(),
+                message,
             };
         }
-    }
+    };
 
     match mode {
         ResponseMode::Empty => {
-            if !raw.body.is_empty() {
+            if !body_bytes.is_empty() {
                 return AdapterDecodeOutcome::ContractFailure {
                     http_status: raw.status,
                     duration: raw.duration,
                     code: DiagnosticCode::ResponseModeMismatch,
                     message: format!(
                         "expected empty response body, received {} bytes",
-                        raw.body.len()
+                        body_bytes.len()
                     ),
                 };
             }
@@ -200,7 +205,7 @@ pub fn decode_http_response(
                 duration: raw.duration,
             })
         }
-        ResponseMode::Text => match String::from_utf8(raw.body) {
+        ResponseMode::Text => match String::from_utf8(body_bytes) {
             Ok(text) => AdapterDecodeOutcome::Valid(Observation {
                 status: raw.status,
                 headers: raw.headers,
@@ -216,7 +221,7 @@ pub fn decode_http_response(
             },
         },
         ResponseMode::Json => {
-            if raw.body.is_empty() {
+            if body_bytes.is_empty() {
                 return AdapterDecodeOutcome::ContractFailure {
                     http_status: raw.status,
                     duration: raw.duration,
@@ -234,7 +239,7 @@ pub fn decode_http_response(
                             .to_string(),
                 };
             }
-            match parse_json_strict(&raw.body, max_response_bytes, MAX_NESTING_DEPTH) {
+            match parse_json_strict(&body_bytes, max_response_bytes, MAX_NESTING_DEPTH) {
                 Ok(val) => AdapterDecodeOutcome::Valid(Observation {
                     status: raw.status,
                     headers: raw.headers,

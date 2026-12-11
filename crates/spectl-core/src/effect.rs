@@ -14,7 +14,7 @@ use crate::model::{
 use crate::parser::{MAX_NESTING_DEPTH, parse_json_strict};
 use crate::profile::{ResolvedEffectObserver, ResolvedProfile};
 use crate::script::execute_effect_script_probe;
-use crate::transport::{HttpTransport, RawHttpRequest};
+use crate::transport::{DecompressError, HttpTransport, RawHttpRequest, decompress_response_body};
 use crate::value::{SpecNumber, SpecValue};
 use axum::Router;
 use axum::extract::{Request, State};
@@ -821,7 +821,16 @@ async fn execute_http_effect_probe(
         ));
     }
 
-    if resp.body.is_empty() {
+    let body_bytes =
+        decompress_response_body(&resp.headers, resp.body, env.defaults.max_response_bytes)
+            .map_err(|err| match err {
+                DecompressError::ResponseTooLarge(msg) | DecompressError::InvalidEncoding(msg) => (
+                    DiagnosticCode::EffectFailed,
+                    format!("HTTP effect '{effect_name}' decompression failed: {msg}"),
+                ),
+            })?;
+
+    if body_bytes.is_empty() {
         return Err((
             DiagnosticCode::EffectFailed,
             format!("HTTP effect '{effect_name}' returned empty body, expected JSON"),
@@ -829,7 +838,7 @@ async fn execute_http_effect_probe(
     }
 
     parse_json_strict(
-        &resp.body,
+        &body_bytes,
         env.defaults.max_response_bytes,
         MAX_NESTING_DEPTH,
     )
