@@ -1,6 +1,17 @@
 use crate::error::DiagnosticCode;
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::time::{Duration, Instant};
+
+const DEFAULT_ACCEPT_ENCODING: &str = "gzip, deflate, br";
+const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
+
+#[derive(Debug, Clone)]
+pub(crate) enum DecompressError {
+    ResponseTooLarge(String),
+    InvalidEncoding(String),
+}
 
 #[derive(Debug, Clone)]
 pub struct RawHttpRequest {
@@ -27,8 +38,8 @@ pub struct TransportError {
 }
 
 /// Shared bounded HTTP transport (§2.1, §8.3, §12.1).
-/// Explicitly disables redirects, system proxies, automatic retries, cookie jar,
-/// and transparent decompression (`reqwest` compiled without compression features).
+/// Explicitly disables redirects, system proxies, and cookie jar, and enforces
+/// `maxResponseBytes` on both wire streams and transparent decompression.
 #[derive(Clone)]
 pub struct HttpTransport {
     client: reqwest::Client,
@@ -80,6 +91,9 @@ impl HttpTransport {
             let mut builder = self.client.request(req.method, req.url);
             for (k, v) in &req.headers {
                 builder = builder.header(k.as_str(), v.as_str());
+            }
+            if !req.headers.contains_key("accept-encoding") {
+                builder = builder.header(http::header::ACCEPT_ENCODING, DEFAULT_ACCEPT_ENCODING);
             }
             if let Some(body_bytes) = req.body {
                 builder = builder.body(body_bytes);
@@ -165,4 +179,99 @@ fn classify_reqwest_error(err: reqwest::Error) -> TransportError {
 /// Strip URLs/queries from `reqwest::Error` so query tokens or secrets never leak in diagnostics (§11.4).
 fn sanitize_reqwest_err(err: reqwest::Error) -> String {
     err.without_url().to_string()
+}
+
+/// Transparently decompress an HTTP response body according to `Content-Encoding`
+/// (`gzip`, `x-gzip`, `deflate`, `br`, `identity`) in reverse order per RFC 9110 §8.4,
+/// strictly bounded by `max_response_bytes` to prevent decompression bombs.
+pub(crate) fn decompress_response_body(
+    headers: &BTreeMap<String, Vec<Option<String>>>,
+    body: Vec<u8>,
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, DecompressError> {
+    let Some(raw_values) = headers.get("content-encoding") else {
+        return Ok(body);
+    };
+
+    let mut codings: Vec<String> = Vec::new();
+    for opt in raw_values {
+        let Some(val) = opt else {
+            return Err(DecompressError::InvalidEncoding(
+                "Content-Encoding header contains non-UTF-8 bytes".to_string(),
+            ));
+        };
+        for token in val.split(',') {
+            let norm = token.trim().to_ascii_lowercase();
+            if !norm.is_empty() && norm != "identity" {
+                codings.push(norm);
+            }
+        }
+    }
+
+    if codings.is_empty() || body.is_empty() {
+        return Ok(body);
+    }
+
+    if codings.len() > MAX_CONTENT_ENCODING_LAYERS {
+        return Err(DecompressError::InvalidEncoding(format!(
+            "Content-Encoding chain length ({}) exceeds limit of {MAX_CONTENT_ENCODING_LAYERS}",
+            codings.len()
+        )));
+    }
+
+    let mut current = body;
+    for coding in codings.iter().rev() {
+        current = match coding.as_str() {
+            "gzip" | "x-gzip" => read_bounded_decoded(
+                MultiGzDecoder::new(current.as_slice()),
+                coding,
+                max_response_bytes,
+            )?,
+            "deflate" => match read_bounded_decoded(
+                ZlibDecoder::new(current.as_slice()),
+                coding,
+                max_response_bytes,
+            ) {
+                Ok(decoded) => decoded,
+                Err(DecompressError::ResponseTooLarge(msg)) => {
+                    return Err(DecompressError::ResponseTooLarge(msg));
+                }
+                Err(DecompressError::InvalidEncoding(_)) => read_bounded_decoded(
+                    DeflateDecoder::new(current.as_slice()),
+                    coding,
+                    max_response_bytes,
+                )?,
+            },
+            "br" => read_bounded_decoded(
+                brotli::Decompressor::new(current.as_slice(), 4096),
+                coding,
+                max_response_bytes,
+            )?,
+            other => {
+                return Err(DecompressError::InvalidEncoding(format!(
+                    "unsupported Content-Encoding '{other}'"
+                )));
+            }
+        };
+    }
+
+    Ok(current)
+}
+
+fn read_bounded_decoded<R: Read>(
+    reader: R,
+    coding: &str,
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, DecompressError> {
+    let limit = (max_response_bytes as u64).saturating_add(1);
+    let mut out = Vec::new();
+    reader.take(limit).read_to_end(&mut out).map_err(|e| {
+        DecompressError::InvalidEncoding(format!("failed to decode '{coding}' response body: {e}"))
+    })?;
+    if out.len() > max_response_bytes {
+        return Err(DecompressError::ResponseTooLarge(format!(
+            "decompressed '{coding}' response body exceeds maxResponseBytes ({max_response_bytes})"
+        )));
+    }
+    Ok(out)
 }

@@ -13,4 +13,10 @@ pub enum AdapterDecodeOutcome {
         code: DiagnosticCode,
         message: String,
     },
+    ExecutionError {
+        http_status: u16,
+        duration: u64,
+        code: DiagnosticCode,
+        message: String,
+    },
 }

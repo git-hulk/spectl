@@ -830,6 +830,26 @@ async fn execute_single_step(
                 assertions: Vec::new(),
             };
         }
+        AdapterDecodeOutcome::ExecutionError {
+            http_status,
+            duration,
+            code,
+            message,
+        } => {
+            return StepEvidence {
+                id: step.id.clone(),
+                phase: step.phase.as_str().to_string(),
+                status: StepExecutionStatus::Error,
+                http_status: Some(http_status),
+                exit_code: None,
+                duration: Some(duration),
+                code: Some(code),
+                message: Some(mask_secrets_and_controls(&message, &profile.secret_values)),
+                missing_variables: None,
+                skip_reason: None,
+                assertions: Vec::new(),
+            };
+        }
     };
 
     let mut assertion_evidences = Vec::with_capacity(step.expect.len());

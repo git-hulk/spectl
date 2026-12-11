@@ -21,6 +21,8 @@ chrono.workspace = true
 tracing.workspace = true
 tempfile.workspace = true
 axum.workspace = true
+flate2.workspace = true
+brotli.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
