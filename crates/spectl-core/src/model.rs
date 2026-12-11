@@ -298,6 +298,7 @@ pub enum ResponseMode {
     Json,
     Text,
     Empty,
+    Sse,
 }
 
 impl ResponseMode {
@@ -306,7 +307,21 @@ impl ResponseMode {
             Self::Json => "json",
             Self::Text => "text",
             Self::Empty => "empty",
+            Self::Sse => "sse",
         }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SseOptions {
+    pub max_events: Option<usize>,
+    pub until_event: Option<String>,
+    pub until_data: Option<String>,
+}
+
+impl SseOptions {
+    pub fn has_stop_condition(&self) -> bool {
+        self.max_events.is_some() || self.until_event.is_some() || self.until_data.is_some()
     }
 }
 
@@ -343,6 +358,7 @@ pub struct HttpRequestPlan {
     pub headers: BTreeMap<String, String>,
     pub json: Option<ValueTemplate>,
     pub response: ResponseMode,
+    pub sse: Option<SseOptions>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

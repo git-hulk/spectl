@@ -1,8 +1,9 @@
 use crate::adapter::AdapterDecodeOutcome;
+use crate::adapter::sse::{SseStreamParser, has_sse_media_type};
 use crate::assertion::Observation;
 use crate::compiler::validate_static_path_segment;
 use crate::error::DiagnosticCode;
-use crate::model::{HttpRequestPlan, ResponseMode, StringOrRef, ValueTemplate};
+use crate::model::{HttpRequestPlan, ResponseMode, SseOptions, StringOrRef, ValueTemplate};
 use crate::parser::{MAX_NESTING_DEPTH, parse_json_strict};
 use crate::profile::ResolvedService;
 use crate::transport::{
@@ -83,6 +84,18 @@ pub fn prepare_http_request(
 
     if plan.response == ResponseMode::Json && !headers.contains_key("accept") {
         headers.insert("accept".to_string(), "application/json".to_string());
+    } else if plan.response == ResponseMode::Sse {
+        if !headers.contains_key("accept") {
+            headers.insert("accept".to_string(), "text/event-stream".to_string());
+        }
+        if plan
+            .sse
+            .as_ref()
+            .is_some_and(SseOptions::has_stop_condition)
+            && !headers.contains_key("accept-encoding")
+        {
+            headers.insert("accept-encoding".to_string(), "identity".to_string());
+        }
     }
 
     let body = if let Some(ref tpl) = plan.json {
@@ -163,6 +176,15 @@ pub fn decode_http_response(
     raw: RawHttpResponse,
     mode: ResponseMode,
     max_response_bytes: usize,
+) -> AdapterDecodeOutcome {
+    decode_http_response_with_sse(raw, mode, max_response_bytes, None)
+}
+
+pub(crate) fn decode_http_response_with_sse(
+    raw: RawHttpResponse,
+    mode: ResponseMode,
+    max_response_bytes: usize,
+    sse_options: Option<&SseOptions>,
 ) -> AdapterDecodeOutcome {
     let body_bytes = match decompress_response_body(&raw.headers, raw.body, max_response_bytes) {
         Ok(b) => b,
@@ -252,6 +274,41 @@ pub fn decode_http_response(
                     duration: raw.duration,
                     code: DiagnosticCode::ResponseModeMismatch,
                     message: format!("invalid JSON in response body: {}", pe.message),
+                },
+            }
+        }
+        ResponseMode::Sse => {
+            if !has_sse_media_type(&raw.headers) {
+                return AdapterDecodeOutcome::ContractFailure {
+                    http_status: raw.status,
+                    duration: raw.duration,
+                    code: DiagnosticCode::ResponseModeMismatch,
+                    message: "response Content-Type must be text/event-stream for 'sse' mode"
+                        .to_string(),
+                };
+            }
+            let mut parser = SseStreamParser::new(max_response_bytes, sse_options);
+            if let Err(msg) = parser.push_bytes(&body_bytes) {
+                return AdapterDecodeOutcome::ContractFailure {
+                    http_status: raw.status,
+                    duration: raw.duration,
+                    code: DiagnosticCode::ResponseModeMismatch,
+                    message: msg,
+                };
+            }
+            match parser.finish() {
+                Ok(val) => AdapterDecodeOutcome::Valid(Observation {
+                    status: raw.status,
+                    headers: raw.headers,
+                    body_kind: ResponseMode::Sse,
+                    body: val,
+                    duration: raw.duration,
+                }),
+                Err(msg) => AdapterDecodeOutcome::ContractFailure {
+                    http_status: raw.status,
+                    duration: raw.duration,
+                    code: DiagnosticCode::ResponseModeMismatch,
+                    message: msg,
                 },
             }
         }

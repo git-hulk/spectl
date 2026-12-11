@@ -293,6 +293,22 @@ fn request_to_normalized_spec_value(request: &CompiledRequest) -> SpecValue {
                 "response".to_string(),
                 SpecValue::String(h.response.as_str().to_string()),
             );
+            if let Some(ref sse) = h.sse {
+                let mut sm = BTreeMap::new();
+                if let Some(me) = sse.max_events {
+                    sm.insert(
+                        "maxEvents".to_string(),
+                        SpecValue::Number(SpecNumber::from_u64(me as u64)),
+                    );
+                }
+                if let Some(ref ue) = sse.until_event {
+                    sm.insert("untilEvent".to_string(), SpecValue::String(ue.clone()));
+                }
+                if let Some(ref ud) = sse.until_data {
+                    sm.insert("untilData".to_string(), SpecValue::String(ud.clone()));
+                }
+                m.insert("sse".to_string(), SpecValue::Object(sm));
+            }
         }
         CompiledRequest::Graphql(g) => {
             m.insert("type".to_string(), SpecValue::String("GRAPHQL".to_string()));

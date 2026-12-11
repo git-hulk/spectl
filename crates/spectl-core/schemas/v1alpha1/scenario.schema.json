@@ -73,6 +73,15 @@
         "value": { "$ref": "#/$defs/stringOrRef" }
       }
     },
+    "sseOptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxEvents": { "type": "integer", "minimum": 1, "maximum": 1000 },
+        "untilEvent": { "type": "string", "minLength": 1 },
+        "untilData": { "type": "string" }
+      }
+    },
     "httpRequest": {
       "type": "object",
       "additionalProperties": false,
@@ -95,7 +104,8 @@
           "additionalProperties": { "type": "string" }
         },
         "json": {},
-        "response": { "enum": ["json", "text", "empty"] }
+        "response": { "enum": ["json", "text", "empty", "sse"] },
+        "sse": { "$ref": "#/$defs/sseOptions" }
       }
     },
     "graphqlRequest": {
