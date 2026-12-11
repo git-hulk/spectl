@@ -36,6 +36,8 @@ pub enum DiagnosticCode {
     TeardownFailed,
     ScriptFailed,
     ScriptOutputInvalid,
+    ProfileHookFailed,
+    ServiceStartFailed,
     Cancelled,
     ReportError,
 
@@ -87,6 +89,8 @@ impl DiagnosticCode {
             Self::TeardownFailed => "TEARDOWN_FAILED",
             Self::ScriptFailed => "SCRIPT_FAILED",
             Self::ScriptOutputInvalid => "SCRIPT_OUTPUT_INVALID",
+            Self::ProfileHookFailed => "PROFILE_HOOK_FAILED",
+            Self::ServiceStartFailed => "SERVICE_START_FAILED",
             Self::Cancelled => "CANCELLED",
             Self::ReportError => "REPORT_ERROR",
             Self::ReferenceContractFailed => "REFERENCE_CONTRACT_FAILED",

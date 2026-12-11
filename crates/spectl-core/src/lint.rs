@@ -1,9 +1,11 @@
 //! Read-only static quality, cross-profile hygiene, and style checks (`spectl lint`).
 
-use crate::compiler::load_and_compile_project;
+use crate::compiler::{load_and_compile_project, validate_base_url};
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::loader::{load_document_file, resolve_contained_path};
-use crate::model::{CompiledRequest, CompiledScenario, StepOperation, StringOrRef, ValueTemplate};
+use crate::model::{
+    CompiledRequest, CompiledScenario, StepOperation, StringOrEnv, StringOrRef, ValueTemplate,
+};
 use crate::profile::{resolve_request_service_name, validate_logical_profile_bindings};
 use crate::value::SpecValue;
 use serde::Serialize;
@@ -78,6 +80,40 @@ pub fn lint_project(config_path: &Path) -> Result<LintReport, Vec<Diagnostic>> {
                     if let Some(auth_name) = req.auth() {
                         used_auth.insert(auth_name);
                     }
+                }
+            }
+        }
+
+        // A managed service (`script` present) whose literal `(scheme, host, port)` matches
+        // a used sibling service (e.g., single-process HTTP + GraphQL binary) is also active.
+        let used_literal_origins: BTreeSet<(String, String, Option<u16>)> = used_services
+            .iter()
+            .filter_map(|name| {
+                let scfg = prof_cfg.services.get(*name)?;
+                let StringOrEnv::Literal(ref raw) = scfg.base_url else {
+                    return None;
+                };
+                let parsed = validate_base_url(raw).ok()?;
+                Some((
+                    parsed.scheme().to_ascii_lowercase(),
+                    parsed.host_str().unwrap_or("").to_ascii_lowercase(),
+                    parsed.port_or_known_default(),
+                ))
+            })
+            .collect();
+
+        for (svc_name, svc_cfg) in &prof_cfg.services {
+            if svc_cfg.script.is_some()
+                && let StringOrEnv::Literal(ref raw) = svc_cfg.base_url
+                && let Ok(parsed) = validate_base_url(raw)
+            {
+                let key = (
+                    parsed.scheme().to_ascii_lowercase(),
+                    parsed.host_str().unwrap_or("").to_ascii_lowercase(),
+                    parsed.port_or_known_default(),
+                );
+                if used_literal_origins.contains(&key) {
+                    used_services.insert(svc_name.as_str());
                 }
             }
         }

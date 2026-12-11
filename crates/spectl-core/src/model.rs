@@ -53,9 +53,46 @@ pub struct AuthPresetConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigScriptConfig {
+    pub shell: ScriptShell,
+    pub working_dir: Option<String>,
+    pub env: BTreeMap<String, StringOrEnv>,
+    pub run: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileHookConfig {
+    pub id: String,
+    pub script: ConfigScriptConfig,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceReadyConfig {
+    pub path: Option<Vec<String>>,
+    pub expected_status: Vec<u16>,
+    pub timeout_ms: u64,
+    pub interval_ms: u64,
+}
+
+impl Default for ServiceReadyConfig {
+    fn default() -> Self {
+        Self {
+            path: None,
+            expected_status: vec![200],
+            timeout_ms: 30_000,
+            interval_ms: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceConfig {
     pub service_type: ServiceType,
     pub base_url: StringOrEnv,
+    pub script: Option<ConfigScriptConfig>,
+    pub ready: ServiceReadyConfig,
+    pub reuse_existing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +160,8 @@ pub struct ProfileConfig {
     pub services: BTreeMap<String, ServiceConfig>,
     pub auth: BTreeMap<String, AuthPresetConfig>,
     pub env: BTreeMap<String, StringOrEnv>,
+    pub setup: Vec<ProfileHookConfig>,
+    pub teardown: Vec<ProfileHookConfig>,
     pub reset: Option<ResetHookConfig>,
     pub redact_values: bool,
     pub trace_headers: bool,

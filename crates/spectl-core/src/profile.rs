@@ -6,17 +6,35 @@
 use crate::compiler::{is_json_content_type, is_sensitive_env_name, validate_base_url};
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::model::{
-    CompiledRequest, CompiledScenario, HttpMethod, ProjectConfig, ServiceConfig, ServiceType,
-    StepOperation, StringOrEnv,
+    CompiledRequest, CompiledScenario, ConfigScriptConfig, HttpMethod, ProjectConfig, ScriptShell,
+    ServiceConfig, ServiceReadyConfig, ServiceType, StepOperation, StringOrEnv,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-/// Runtime-resolved service ready for HTTP / GraphQL execution.
+#[derive(Debug, Clone)]
+pub struct ResolvedScript {
+    pub shell: ScriptShell,
+    pub working_dir: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub run: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedProfileHook {
+    pub id: String,
+    pub script: ResolvedScript,
+    pub timeout_ms: Option<u64>,
+}
+
+/// Runtime-resolved service ready for HTTP / GraphQL execution (and optional daemon lifecycle).
 #[derive(Debug, Clone)]
 pub struct ResolvedService {
     pub service_type: ServiceType,
     pub base_url: url::Url,
+    pub script: Option<ResolvedScript>,
+    pub ready: ServiceReadyConfig,
+    pub reuse_existing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +56,8 @@ pub struct ResolvedProfile {
     pub auth: BTreeMap<String, BTreeMap<String, String>>,
     /// profile.env key -> resolved environment value for script steps
     pub env: BTreeMap<String, String>,
+    pub setup: Vec<ResolvedProfileHook>,
+    pub teardown: Vec<ResolvedProfileHook>,
     pub reset: Option<ResolvedResetHook>,
     pub redact_values: bool,
     pub trace_headers: bool,
@@ -258,45 +278,15 @@ where
     let mut resolved_services = BTreeMap::new();
     let mut resolved_auth = BTreeMap::new();
     let mut resolved_env = BTreeMap::new();
+    let mut resolved_setup = Vec::with_capacity(prof.setup.len());
+    let mut resolved_teardown = Vec::with_capacity(prof.teardown.len());
     let mut secret_values = BTreeSet::new();
 
-    if uses_script {
-        for (env_key, env_src) in &prof.env {
-            match env_src {
-                StringOrEnv::Literal(s) => {
-                    resolved_env.insert(env_key.clone(), s.clone());
-                }
-                StringOrEnv::Env(var) => match env_lookup(var) {
-                    Some(v) if !v.is_empty() => {
-                        if v.contains('\0') {
-                            diags.push(Diagnostic::new(
-                                DiagnosticCode::InvalidProfile,
-                                format!(
-                                    "environment variable '{var}' for profile env '{env_key}' contains NUL bytes"
-                                ),
-                            ));
-                        } else {
-                            if is_sensitive_env_name(env_key) || is_sensitive_env_name(var) {
-                                secret_values.insert(v.clone());
-                            }
-                            resolved_env.insert(env_key.clone(), v);
-                        }
-                    }
-                    _ => {
-                        diags.push(Diagnostic::new(
-                            DiagnosticCode::MissingEnv,
-                            format!(
-                                "missing or empty environment variable '{var}' for profile env '{env_key}' in profile '{profile_name}'"
-                            ),
-                        ));
-                    }
-                },
-            }
-        }
-    }
-
-    for svc_name in needed_services {
-        let svc_cfg = &prof.services[&svc_name];
+    // First pass: resolve directly needed services' baseUrls
+    let mut needed_urls: BTreeMap<String, url::Url> = BTreeMap::new();
+    let mut needed_origins: BTreeSet<(String, String, Option<u16>)> = BTreeSet::new();
+    for svc_name in &needed_services {
+        let svc_cfg = &prof.services[svc_name];
         let url_str = match &svc_cfg.base_url {
             StringOrEnv::Literal(s) => Some(s.clone()),
             StringOrEnv::Env(var) => match env_lookup(var) {
@@ -316,13 +306,8 @@ where
         if let Some(raw) = url_str {
             match validate_base_url(&raw) {
                 Ok(base_url) => {
-                    resolved_services.insert(
-                        svc_name,
-                        ResolvedService {
-                            service_type: svc_cfg.service_type,
-                            base_url,
-                        },
-                    );
+                    needed_origins.insert(url_origin_key(&base_url));
+                    needed_urls.insert(svc_name.clone(), base_url);
                 }
                 Err(msg) => {
                     diags.push(Diagnostic::new(
@@ -334,6 +319,123 @@ where
                 }
             }
         }
+    }
+
+    // Auto-include any managed sibling service in the same profile sharing `(scheme, host, port)`
+    // with a needed service (e.g., single-process HTTP + GraphQL server).
+    for (cand_name, cand_cfg) in &prof.services {
+        if needed_services.contains(cand_name) || cand_cfg.script.is_none() {
+            continue;
+        }
+        let cand_raw = match &cand_cfg.base_url {
+            StringOrEnv::Literal(s) => Some(s.clone()),
+            StringOrEnv::Env(var) => env_lookup(var).filter(|v| !v.is_empty()),
+        };
+        if let Some(raw) = cand_raw
+            && let Ok(parsed) = validate_base_url(&raw)
+            && needed_origins.contains(&url_origin_key(&parsed))
+        {
+            needed_services.insert(cand_name.clone());
+            needed_urls.insert(cand_name.clone(), parsed);
+        }
+    }
+
+    let mut managed_origins: BTreeMap<(String, String, Option<u16>), String> = BTreeMap::new();
+    for svc_name in &needed_services {
+        let svc_cfg = &prof.services[svc_name];
+        let Some(base_url) = needed_urls.get(svc_name).cloned() else {
+            continue;
+        };
+
+        let resolved_script = if let Some(ref scr_cfg) = svc_cfg.script {
+            let origin_key = url_origin_key(&base_url);
+            if let Some(prev_svc) = managed_origins.insert(origin_key, svc_name.clone()) {
+                diags.push(Diagnostic::new(
+                    DiagnosticCode::InvalidProfile,
+                    format!(
+                        "services '{prev_svc}' and '{svc_name}' in profile '{profile_name}' both declare 'script' on the same resolved host:port"
+                    ),
+                ));
+            }
+            let mut sink = EnvResolveSink {
+                secret_values: &mut secret_values,
+                diags: &mut diags,
+            };
+            Some(resolve_config_script(
+                scr_cfg,
+                &format!("service '{svc_name}' script in profile '{profile_name}'"),
+                &mut env_lookup,
+                &mut sink,
+            ))
+        } else {
+            None
+        };
+
+        resolved_services.insert(
+            svc_name.clone(),
+            ResolvedService {
+                service_type: svc_cfg.service_type,
+                base_url,
+                script: resolved_script,
+                ready: svc_cfg.ready.clone(),
+                reuse_existing: svc_cfg.reuse_existing,
+            },
+        );
+    }
+
+    for hook in &prof.setup {
+        let mut sink = EnvResolveSink {
+            secret_values: &mut secret_values,
+            diags: &mut diags,
+        };
+        let scr = resolve_config_script(
+            &hook.script,
+            &format!("profile setup '{}' in profile '{profile_name}'", hook.id),
+            &mut env_lookup,
+            &mut sink,
+        );
+        resolved_setup.push(ResolvedProfileHook {
+            id: hook.id.clone(),
+            script: scr,
+            timeout_ms: hook.timeout_ms,
+        });
+    }
+
+    for hook in &prof.teardown {
+        let mut sink = EnvResolveSink {
+            secret_values: &mut secret_values,
+            diags: &mut diags,
+        };
+        let scr = resolve_config_script(
+            &hook.script,
+            &format!("profile teardown '{}' in profile '{profile_name}'", hook.id),
+            &mut env_lookup,
+            &mut sink,
+        );
+        resolved_teardown.push(ResolvedProfileHook {
+            id: hook.id.clone(),
+            script: scr,
+            timeout_ms: hook.timeout_ms,
+        });
+    }
+
+    let any_managed_service = resolved_services.values().any(|s| s.script.is_some());
+    let needs_profile_env = uses_script
+        || any_managed_service
+        || !resolved_setup.is_empty()
+        || !resolved_teardown.is_empty();
+
+    if needs_profile_env {
+        let mut sink = EnvResolveSink {
+            secret_values: &mut secret_values,
+            diags: &mut diags,
+        };
+        resolved_env = resolve_env_map(
+            &prof.env,
+            &format!("profile env in profile '{profile_name}'"),
+            &mut env_lookup,
+            &mut sink,
+        );
     }
 
     for auth_name in needed_auth {
@@ -422,9 +524,87 @@ where
         services: resolved_services,
         auth: resolved_auth,
         env: resolved_env,
+        setup: resolved_setup,
+        teardown: resolved_teardown,
         reset,
         redact_values: prof.redact_values,
         trace_headers: prof.trace_headers,
         secret_values: secret_values.into_iter().collect(),
     })
+}
+
+fn url_origin_key(u: &url::Url) -> (String, String, Option<u16>) {
+    (
+        u.scheme().to_ascii_lowercase(),
+        u.host_str().unwrap_or("").to_ascii_lowercase(),
+        u.port_or_known_default(),
+    )
+}
+
+struct EnvResolveSink<'a> {
+    secret_values: &'a mut BTreeSet<String>,
+    diags: &'a mut Vec<Diagnostic>,
+}
+
+fn resolve_config_script<F>(
+    scr: &ConfigScriptConfig,
+    context: &str,
+    env_lookup: &mut F,
+    sink: &mut EnvResolveSink<'_>,
+) -> ResolvedScript
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let env = resolve_env_map(&scr.env, context, env_lookup, sink);
+    ResolvedScript {
+        shell: scr.shell,
+        working_dir: scr.working_dir.clone(),
+        env,
+        run: scr.run.clone(),
+    }
+}
+
+fn resolve_env_map<F>(
+    src_map: &BTreeMap<String, StringOrEnv>,
+    context: &str,
+    env_lookup: &mut F,
+    sink: &mut EnvResolveSink<'_>,
+) -> BTreeMap<String, String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut out_map = BTreeMap::new();
+    for (env_key, env_src) in src_map {
+        match env_src {
+            StringOrEnv::Literal(s) => {
+                out_map.insert(env_key.clone(), s.clone());
+            }
+            StringOrEnv::Env(var) => match env_lookup(var) {
+                Some(v) if !v.is_empty() => {
+                    if v.contains('\0') {
+                        sink.diags.push(Diagnostic::new(
+                            DiagnosticCode::InvalidProfile,
+                            format!(
+                                "environment variable '{var}' for '{env_key}' in {context} contains NUL bytes"
+                            ),
+                        ));
+                    } else {
+                        if is_sensitive_env_name(env_key) || is_sensitive_env_name(var) {
+                            sink.secret_values.insert(v.clone());
+                        }
+                        out_map.insert(env_key.clone(), v);
+                    }
+                }
+                _ => {
+                    sink.diags.push(Diagnostic::new(
+                        DiagnosticCode::MissingEnv,
+                        format!(
+                            "missing or empty environment variable '{var}' for '{env_key}' in {context}"
+                        ),
+                    ));
+                }
+            },
+        }
+    }
+    out_map
 }

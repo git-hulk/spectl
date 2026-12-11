@@ -47,6 +47,49 @@
       "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
       "additionalProperties": { "$ref": "#/$defs/stringOrEnv" }
     },
+    "configScriptBlock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run"],
+      "properties": {
+        "shell": { "enum": ["bash", "sh", "python3"] },
+        "workingDir": { "type": "string", "minLength": 1 },
+        "env": { "$ref": "#/$defs/envMap" },
+        "run": { "type": "string", "minLength": 1 }
+      }
+    },
+    "profileHookStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "script"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+        "script": { "$ref": "#/$defs/configScriptBlock" },
+        "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 600000 }
+      }
+    },
+    "serviceReady": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "expectedStatus": {
+          "oneOf": [
+            { "type": "integer", "minimum": 100, "maximum": 599 },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "integer", "minimum": 100, "maximum": 599 }
+            }
+          ]
+        },
+        "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 600000 },
+        "intervalMs": { "type": "integer", "minimum": 10, "maximum": 10000 }
+      }
+    },
     "authPreset": {
       "type": "object",
       "additionalProperties": false,
@@ -64,7 +107,10 @@
       "required": ["type", "baseUrl"],
       "properties": {
         "type": { "enum": ["HTTP", "GRAPHQL"] },
-        "baseUrl": { "$ref": "#/$defs/stringOrEnv" }
+        "baseUrl": { "$ref": "#/$defs/stringOrEnv" },
+        "script": { "$ref": "#/$defs/configScriptBlock" },
+        "ready": { "$ref": "#/$defs/serviceReady" },
+        "reuseExisting": { "type": "boolean" }
       }
     },
     "resetHook": {
@@ -106,6 +152,14 @@
           "additionalProperties": { "$ref": "#/$defs/authPreset" }
         },
         "env": { "$ref": "#/$defs/envMap" },
+        "setup": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/profileHookStep" }
+        },
+        "teardown": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/profileHookStep" }
+        },
         "reset": { "$ref": "#/$defs/resetHook" },
         "redactValues": { "type": "boolean" },
         "traceHeaders": { "type": "boolean" }
