@@ -42,8 +42,8 @@ jobs:
             if curl -fsS http://127.0.0.1:18080/health >/dev/null 2>&1; then break; fi
             sleep 0.1
           done
-          export ORDER_HTTP_ORIGIN="http://127.0.0.1:18080"
-          export ORDER_GRAPHQL_ORIGIN="http://127.0.0.1:18080"
+          export ORDER_HTTP_URL="http://127.0.0.1:18080"
+          export ORDER_GRAPHQL_URL="http://127.0.0.1:18080/graphql"
           export TENANT_A_AUTH="Bearer ci-synthetic-tenant-a"
           export TENANT_B_AUTH="Bearer ci-synthetic-tenant-b"
           ./target/debug/spectl --config examples/order-api/spectl.config.yaml validate --profile local
