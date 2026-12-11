@@ -1,0 +1,77 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.cancel.already_shipped
+  title: Shipped order cannot be cancelled
+  owner: order-team
+  tags: [orders, cancellation, graphql, negative]
+  complexity: 35
+rule: Once an order transitions to SHIPPED, cancelOrder returns CANNOT_CANCEL_SHIPPED and preserves SHIPPED status.
+setup:
+  - id: create_order
+    request:
+      auth: tenant_a
+      method: POST
+      path: [orders]
+      json: {productId: product-001, quantity: 1}
+    expect:
+      status: 201
+    capture:
+      order_id: $.id
+steps:
+  - id: ship_order
+    request:
+      auth: tenant_a
+      document: |
+        mutation ShipOrder($id: ID!) {
+          shipOrder(id: $id) { id status }
+        }
+      operationName: ShipOrder
+      variables:
+        id: {$ref: order_id}
+      errors: none
+    expect:
+      status: 200
+      body:
+        - {path: $.data.shipOrder.status, op: eq, value: SHIPPED}
+  - id: reject_cancel
+    request:
+      auth: tenant_a
+      document: |
+        mutation CancelOrder($id: ID!) {
+          cancelOrder(id: $id) { id }
+        }
+      operationName: CancelOrder
+      variables:
+        id: {$ref: order_id}
+      errors: required
+    expect:
+      status: 200
+      body:
+        - {path: $.data.cancelOrder, op: eq, value: null}
+        - {path: "$.errors[0].extensions.code", op: eq, value: CANNOT_CANCEL_SHIPPED}
+  - id: confirm_still_shipped
+    request:
+      auth: tenant_a
+      document: |
+        query GetOrder($id: ID!) {
+          order(id: $id) { id status }
+        }
+      operationName: GetOrder
+      variables:
+        id: {$ref: order_id}
+      errors: none
+    expect:
+      status: 200
+      body:
+        - {path: $.data.order.status, op: eq, value: SHIPPED}
+teardown:
+  - id: delete_order
+    requires: [order_id]
+    request:
+      auth: tenant_a
+      method: DELETE
+      path: [orders, {$ref: order_id}]
+      response: empty
+    expect:
+      status: 204

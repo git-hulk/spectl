@@ -1,0 +1,3 @@
+apiVersion: spectl/v1alpha1
+kind: Baseline
+entries: []

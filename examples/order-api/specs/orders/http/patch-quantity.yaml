@@ -1,0 +1,43 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.http.patch_quantity
+  title: Patch order quantity recalculates totalCents
+  owner: order-team
+  tags: [orders, http]
+  complexity: 20
+rule: PATCH /orders/{id} updates quantity and recalculates totalCents.
+setup:
+  - id: create_order
+    request:
+      auth: tenant_a
+      method: POST
+      path: [orders]
+      json: {productId: product-001, quantity: 1}
+    expect:
+      status: 201
+    capture:
+      order_id: $.id
+steps:
+  - id: patch_qty
+    request:
+      auth: tenant_a
+      method: PATCH
+      path: [orders, {$ref: order_id}]
+      json: {quantity: 3}
+    expect:
+      status: 200
+      body:
+        - {path: $.quantity, op: eq, value: 3}
+        - {path: $.totalCents, op: eq, value: 3750}
+        - {path: $.totalCents, op: gt, value: 1250}
+teardown:
+  - id: delete_order
+    requires: [order_id]
+    request:
+      auth: tenant_a
+      method: DELETE
+      path: [orders, {$ref: order_id}]
+      response: empty
+    expect:
+      status: 204

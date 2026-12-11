@@ -1,0 +1,72 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.cancel.pending
+  title: Pending order can be cancelled
+  owner: order-team
+  source: ORDER-1024
+  tags: [orders, cancellation, graphql, diff-ready]
+  complexity: 20
+rule: A pending order can be cancelled and the new state is observable through the API.
+setup:
+  - id: create_order
+    request:
+      auth: tenant_a
+      method: POST
+      path: [orders]
+      json:
+        productId: product-001
+        quantity: 1
+    expect:
+      status: 201
+      body:
+        - {path: $.status, op: eq, value: PENDING}
+    capture:
+      order_id: $.id
+steps:
+  - id: cancel_order
+    request:
+      auth: tenant_a
+      document: |
+        mutation CancelOrder($id: ID!) {
+          cancelOrder(id: $id) { id }
+        }
+      operationName: CancelOrder
+      variables:
+        id: {$ref: order_id}
+      errors: none
+    expect:
+      status: 200
+      body:
+        - {path: $.data.cancelOrder.id, op: exists}
+    diff:
+      status: true
+  - id: verify_order
+    request:
+      auth: tenant_a
+      document: |
+        query GetOrder($id: ID!) {
+          order(id: $id) { id status }
+        }
+      operationName: GetOrder
+      variables:
+        id: {$ref: order_id}
+      errors: none
+    expect:
+      status: 200
+      body:
+        - {path: $.data.order.status, op: eq, value: CANCELLED}
+    diff:
+      status: true
+      body:
+        - $.data.order.status
+teardown:
+  - id: delete_order
+    requires: [order_id]
+    request:
+      auth: tenant_a
+      method: DELETE
+      path: [orders, {$ref: order_id}]
+      response: empty
+    expect:
+      status: 204

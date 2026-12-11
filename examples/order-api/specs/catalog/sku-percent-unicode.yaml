@@ -1,0 +1,20 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.http.sku_percent_unicode
+  title: Catalog lookup encodes literal percent spaces and Unicode safely
+  owner: catalog-team
+  tags: [catalog, http, encoding]
+  complexity: 25
+rule: Path segments containing literal percent signs, spaces, and Unicode characters resolve accurately.
+steps:
+  - id: lookup_promo_sku
+    request:
+      auth: tenant_a
+      method: GET
+      path: [catalog, "50% off 礼盒"]
+    expect:
+      status: 200
+      body:
+        - {path: $.sku, op: eq, value: "50% off 礼盒"}
+        - {path: $.unitPrice, op: eq, value: 19.9}

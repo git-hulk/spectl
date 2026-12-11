@@ -1,0 +1,29 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.graphql.get_missing
+  title: GraphQL GetOrder for unknown ID returns null data without errors
+  owner: order-team
+  tags: [orders, graphql, diff-ready]
+  complexity: 15
+rule: Querying a nonexistent order via GraphQL returns data.order as null with no errors.
+steps:
+  - id: query_missing
+    request:
+      auth: tenant_a
+      document: |
+        query GetOrder($id: ID!) {
+          order(id: $id) { id status }
+        }
+      operationName: GetOrder
+      variables:
+        id: "unknown-gql-order-999"
+      errors: none
+    expect:
+      status: 200
+      body:
+        - {path: $.data.order, op: eq, value: null}
+    diff:
+      status: true
+      body:
+        - $.data.order

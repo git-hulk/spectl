@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spectl.local/schemas/v1alpha1/baseline.schema.json",
+  "title": "spectl Known Failures Baseline",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "entries"],
+  "properties": {
+    "apiVersion": { "const": "spectl/v1alpha1" },
+    "kind": { "const": "Baseline" },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["specId", "profile", "specDigest", "failures", "reason", "issue"],
+        "properties": {
+          "specId": {
+            "type": "string",
+            "maxLength": 128,
+            "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z0-9_-]+)*$"
+          },
+          "profile": { "type": "string", "minLength": 1 },
+          "specDigest": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "failures": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["stepId", "assertionId"],
+              "properties": {
+                "stepId": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+                "assertionId": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" }
+              }
+            }
+          },
+          "reason": { "type": "string", "minLength": 1 },
+          "issue": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,68 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.security.cross_tenant
+  title: A tenant cannot read another tenant order via GraphQL
+  owner: order-team
+  source: SECURITY-100
+  tags: [orders, security, tenant-isolation, graphql]
+  complexity: 30
+rule: An order owned by tenant A must not be readable by tenant B.
+setup:
+  - id: create_private_order
+    request:
+      auth: tenant_a
+      method: POST
+      path: [orders]
+      json:
+        productId: product-001
+        quantity: 1
+    expect:
+      status: 201
+      body:
+        - {path: $.id, op: exists}
+    capture:
+      private_order_id: $.id
+steps:
+  - id: owner_can_read
+    request:
+      auth: tenant_a
+      document: |
+        query GetOrder($id: ID!) {
+          order(id: $id) { id status }
+        }
+      operationName: GetOrder
+      variables:
+        id: {$ref: private_order_id}
+      errors: none
+    expect:
+      status: 200
+      body:
+        - {path: $.data.order.status, op: eq, value: PENDING}
+  - id: unauthorized_read
+    request:
+      auth: tenant_b
+      document: |
+        query GetOrder($id: ID!) {
+          order(id: $id) { id status }
+        }
+      operationName: GetOrder
+      variables:
+        id: {$ref: private_order_id}
+      errors: required
+    expect:
+      status: 200
+      body:
+        - {path: $.data.order, op: eq, value: null}
+        - {path: "$.errors[0].extensions.code", op: eq, value: FORBIDDEN}
+        - {path: $.errors, op: length, value: 1}
+teardown:
+  - id: delete_private_order
+    requires: [private_order_id]
+    request:
+      auth: tenant_a
+      method: DELETE
+      path: [orders, {$ref: private_order_id}]
+      response: empty
+    expect:
+      status: 204

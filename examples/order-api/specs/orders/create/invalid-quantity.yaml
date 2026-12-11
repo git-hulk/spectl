@@ -1,0 +1,26 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.create.invalid_quantity
+  title: Zero quantity is rejected with 422
+  owner: order-team
+  tags: [orders, validation, negative, diff-ready]
+  complexity: 5
+rule: Creating an order with zero quantity is rejected with HTTP 422 INVALID_QUANTITY.
+steps:
+  - id: create_invalid_order
+    request:
+      auth: tenant_a
+      method: POST
+      path: [orders]
+      json:
+        productId: product-001
+        quantity: 0
+    expect:
+      status: 422
+      body:
+        - {path: $.code, op: eq, value: INVALID_QUANTITY}
+    diff:
+      status: true
+      body:
+        - $.code

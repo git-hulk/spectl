@@ -1,0 +1,46 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.http.list_by_status
+  title: List tenant orders with repeated query filter parameters
+  owner: order-team
+  tags: [orders, http, query]
+  complexity: 25
+rule: GET /orders filters orders for the authenticated tenant and preserves repeated tag parameters.
+setup:
+  - id: create_order
+    request:
+      auth: tenant_a
+      method: POST
+      path: [orders]
+      json: {productId: product-001, quantity: 1}
+    expect:
+      status: 201
+    capture:
+      order_id: $.id
+steps:
+  - id: list_orders
+    request:
+      auth: tenant_a
+      method: GET
+      path: [orders]
+      query:
+        - {name: status, value: PENDING}
+        - {name: tag, value: rush}
+        - {name: tag, value: vip}
+    expect:
+      status: 200
+      body:
+        - {path: $.count, op: gte, value: 1}
+        - {path: $.appliedTags, op: length, value: 2}
+        - {path: $.appliedTags, op: contains, value: vip}
+teardown:
+  - id: delete_order
+    requires: [order_id]
+    request:
+      auth: tenant_a
+      method: DELETE
+      path: [orders, {$ref: order_id}]
+      response: empty
+    expect:
+      status: 204

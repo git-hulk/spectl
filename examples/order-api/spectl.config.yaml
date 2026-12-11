@@ -1,0 +1,74 @@
+apiVersion: spectl/v1alpha1
+kind: Config
+name: order-service-example
+specDir: specs
+knownFailuresFile: known-failures.yaml
+
+defaults:
+  stepTimeoutMs: 5000
+  scenarioTimeoutMs: 30000
+  teardownTimeoutMs: 10000
+  maxRequestBytes: 1048576
+  maxResponseBytes: 2097152
+
+profiles:
+  local:
+    reset:
+      method: POST
+      path: [__test__, reset]
+      expectedStatus: 204
+    traceHeaders: true
+    auth:
+      tenant_a:
+        headers:
+          authorization: {env: TENANT_A_AUTH}
+      tenant_b:
+        headers:
+          authorization: {env: TENANT_B_AUTH}
+    services:
+      order-api:
+        type: HTTP
+        baseUrl: {env: ORDER_HTTP_URL}
+      order-graphql:
+        type: GRAPHQL
+        baseUrl: {env: ORDER_GRAPHQL_URL}
+
+  reference:
+    reset:
+      method: POST
+      path: [__test__, reset]
+      expectedStatus: 204
+    auth:
+      tenant_a:
+        headers:
+          authorization: {env: REF_TENANT_A_AUTH}
+      tenant_b:
+        headers:
+          authorization: {env: REF_TENANT_B_AUTH}
+    services:
+      order-api:
+        type: HTTP
+        baseUrl: {env: REF_HTTP_URL}
+      order-graphql:
+        type: GRAPHQL
+        baseUrl: {env: REF_GRAPHQL_URL}
+
+  candidate:
+    reset:
+      method: POST
+      path: [__test__, reset]
+      expectedStatus: 204
+    auth:
+      tenant_a:
+        headers:
+          authorization: {env: CANDIDATE_TENANT_A_AUTH}
+      tenant_b:
+        headers:
+          authorization: {env: CANDIDATE_TENANT_B_AUTH}
+    services:
+      order-api:
+        type: HTTP
+        baseUrl: {env: CANDIDATE_HTTP_URL}
+      order-graphql:
+        type: GRAPHQL
+        baseUrl: {env: CANDIDATE_GRAPHQL_URL}

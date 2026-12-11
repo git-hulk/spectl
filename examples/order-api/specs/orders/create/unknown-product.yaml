@@ -1,0 +1,22 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.create.unknown_product
+  title: Unknown product ID returns 404 PRODUCT_NOT_FOUND
+  owner: order-team
+  tags: [orders, validation, negative]
+  complexity: 15
+rule: Ordering an unknown productId fails with HTTP 404 PRODUCT_NOT_FOUND.
+steps:
+  - id: order_unknown_sku
+    request:
+      auth: tenant_a
+      method: POST
+      path: [orders]
+      json:
+        productId: unknown-product-999
+        quantity: 1
+    expect:
+      status: 404
+      body:
+        - {path: $.code, op: eq, value: PRODUCT_NOT_FOUND}

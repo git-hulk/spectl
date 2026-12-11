@@ -1,0 +1,45 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.http.put_note
+  title: Replace order delivery note with PUT
+  owner: order-team
+  tags: [orders, http, diff-ready]
+  complexity: 20
+rule: PUT /orders/{id}/note updates the delivery note on a pending order.
+setup:
+  - id: create_order
+    request:
+      auth: tenant_a
+      method: POST
+      path: [orders]
+      json: {productId: product-001, quantity: 1}
+    expect:
+      status: 201
+    capture:
+      order_id: $.id
+steps:
+  - id: put_note
+    request:
+      auth: tenant_a
+      method: PUT
+      path: [orders, {$ref: order_id}, note]
+      json: {note: "Leave at front desk"}
+    expect:
+      status: 200
+      body:
+        - {path: $.note, op: eq, value: "Leave at front desk"}
+    diff:
+      status: true
+      body:
+        - $.note
+teardown:
+  - id: delete_order
+    requires: [order_id]
+    request:
+      auth: tenant_a
+      method: DELETE
+      path: [orders, {$ref: order_id}]
+      response: empty
+    expect:
+      status: 204

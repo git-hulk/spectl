@@ -1,0 +1,51 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.graphql.partial_audit
+  title: Partial GraphQL response under errors allow policy
+  owner: order-team
+  tags: [orders, graphql, security]
+  complexity: 40
+rule: Querying orderAudit without elevated audit permission returns partial summary data alongside FORBIDDEN_FIELD error.
+setup:
+  - id: create_order
+    request:
+      auth: tenant_a
+      method: POST
+      path: [orders]
+      json: {productId: product-001, quantity: 1}
+    expect:
+      status: 201
+    capture:
+      order_id: $.id
+steps:
+  - id: partial_audit_query
+    request:
+      auth: tenant_a
+      document: |
+        query OrderAudit($id: ID!) {
+          orderAudit(id: $id) {
+            summary { status }
+            restrictedAuditLog
+          }
+        }
+      operationName: OrderAudit
+      variables:
+        id: {$ref: order_id}
+      errors: allowed
+    expect:
+      status: 200
+      body:
+        - {path: $.data.orderAudit.summary.status, op: eq, value: PENDING}
+        - {path: $.data.orderAudit.restrictedAuditLog, op: eq, value: null}
+        - {path: "$.errors[0].extensions.code", op: eq, value: FORBIDDEN_FIELD}
+teardown:
+  - id: delete_order
+    requires: [order_id]
+    request:
+      auth: tenant_a
+      method: DELETE
+      path: [orders, {$ref: order_id}]
+      response: empty
+    expect:
+      status: 204

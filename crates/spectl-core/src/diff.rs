@@ -1,0 +1,330 @@
+use crate::error::{Diagnostic, DiagnosticCode};
+use crate::evidence::{
+    DifferenceEvidence, GateScenarioStatus, RawScenarioStatus, Report, ScenarioReport, SideReport,
+    TypedValueEvidence,
+};
+use crate::model::{CompiledScenario, ProjectDefaults};
+use crate::profile::ResolvedProfile;
+use crate::runner::{
+    RunOptions, compute_run_exit_code, compute_summary, effective_redact_actual,
+    execute_scenario_raw, next_run_id,
+};
+use chrono::Utc;
+use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+/// Validate preflight invariants specific to `spectl diff` before any network call (§9.2, A36).
+pub fn validate_diff_preflight(
+    scenarios: &[&CompiledScenario],
+    ref_profile: &ResolvedProfile,
+    cand_profile: &ResolvedProfile,
+) -> Result<(), Vec<Diagnostic>> {
+    let mut diags = Vec::new();
+
+    if ref_profile.name == cand_profile.name {
+        diags.push(Diagnostic::new(
+            DiagnosticCode::InvalidProfile,
+            format!(
+                "reference and candidate profiles must differ (both were '{}')",
+                ref_profile.name
+            ),
+        ));
+    }
+
+    // Check resolved baseUrl host non-overlap across reference and candidate profiles (§9.2, A36)
+    let ref_hosts: BTreeSet<(String, String, Option<u16>)> = ref_profile
+        .services
+        .values()
+        .map(|s| {
+            (
+                s.base_url.scheme().to_ascii_lowercase(),
+                s.base_url.host_str().unwrap_or("").to_ascii_lowercase(),
+                s.base_url.port_or_known_default(),
+            )
+        })
+        .collect();
+
+    for (svc_name, csvc) in &cand_profile.services {
+        let key = (
+            csvc.base_url.scheme().to_ascii_lowercase(),
+            csvc.base_url.host_str().unwrap_or("").to_ascii_lowercase(),
+            csvc.base_url.port_or_known_default(),
+        );
+        if ref_hosts.contains(&key) {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::InvalidProfile,
+                format!(
+                    "candidate service '{svc_name}' baseUrl '{}' overlaps with reference profile host (§9.2)",
+                    csvc.base_url
+                ),
+            ));
+        }
+    }
+
+    // Every selected Scenario must declare at least one `diff` projection (§9.2, A36)
+    for scen in scenarios {
+        let has_projection = scen.steps.iter().any(|st| !st.diff.is_empty());
+        if !has_projection {
+            diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::SchemaError,
+                    format!(
+                        "selected scenario '{}' declares no 'diff' projections (§9.2)",
+                        scen.metadata.id
+                    ),
+                )
+                .with_file(&scen.file)
+                .with_spec(&scen.metadata.id),
+            );
+        }
+    }
+
+    if diags.is_empty() { Ok(()) } else { Err(diags) }
+}
+
+/// Run explicit differential comparison between `ref_profile` and `cand_profile` (§9.2).
+pub async fn diff_suite(
+    scenarios: &[&CompiledScenario],
+    ref_profile: &ResolvedProfile,
+    cand_profile: &ResolvedProfile,
+    defaults: &ProjectDefaults,
+    config_digest: Option<String>,
+    options: &RunOptions,
+) -> Report {
+    let run_id = next_run_id();
+    let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let suite_start = Instant::now();
+
+    let cmp_opts = RunOptions {
+        require_all_pass: false,
+        capture_projections: true,
+        ..options.clone()
+    };
+
+    let redact_values = effective_redact_actual(ref_profile, &cmp_opts)
+        || effective_redact_actual(cand_profile, &cmp_opts);
+
+    let mut combined_secrets = ref_profile.secret_values.clone();
+    for s in &cand_profile.secret_values {
+        if !combined_secrets.contains(s) {
+            combined_secrets.push(s.clone());
+        }
+    }
+
+    let mut scenario_reports = Vec::with_capacity(scenarios.len());
+    let mut interrupted = false;
+
+    for (idx, scen) in scenarios.iter().enumerate() {
+        if cmp_opts.cancel_flag.load(Ordering::SeqCst) {
+            interrupted = true;
+            for rem in &scenarios[idx..] {
+                scenario_reports.push(not_run_diff_scenario(rem));
+            }
+            break;
+        }
+
+        let scen_start = Instant::now();
+        let ref_exec = execute_scenario_raw(scen, ref_profile, defaults, &run_id, &cmp_opts).await;
+        if cmp_opts.cancel_flag.load(Ordering::SeqCst) {
+            interrupted = true;
+        }
+
+        let ref_side = SideReport {
+            status: ref_exec.raw_status,
+            primary_status: Some(ref_exec.primary_status),
+            teardown_status: Some(ref_exec.teardown_status),
+            duration_ms: Some(ref_exec.duration_ms),
+            steps: Some(ref_exec.steps),
+        };
+
+        // Reference must complete with raw PASS before candidate runs (§9.2, A35)
+        if ref_exec.raw_status != RawScenarioStatus::Pass || interrupted {
+            let code = match ref_exec.raw_status {
+                RawScenarioStatus::Fail => DiagnosticCode::ReferenceContractFailed,
+                _ => DiagnosticCode::ReferenceExecutionError,
+            };
+            scenario_reports.push(ScenarioReport {
+                spec_id: scen.metadata.id.clone(),
+                spec_digest: scen.digest.clone(),
+                complexity: scen.metadata.complexity,
+                raw_status: None,
+                status: GateScenarioStatus::Error,
+                primary_status: None,
+                teardown_status: None,
+                code: Some(code),
+                duration_ms: scen_start.elapsed().as_millis() as u64,
+                waiver: None,
+                steps: None,
+                reference: Some(ref_side),
+                candidate: Some(SideReport {
+                    status: RawScenarioStatus::NotRun,
+                    primary_status: None,
+                    teardown_status: None,
+                    duration_ms: None,
+                    steps: None,
+                }),
+                differences: None,
+            });
+
+            if interrupted {
+                for rem in &scenarios[idx + 1..] {
+                    scenario_reports.push(not_run_diff_scenario(rem));
+                }
+                break;
+            }
+            continue;
+        }
+
+        // Run candidate independently
+        let cand_exec =
+            execute_scenario_raw(scen, cand_profile, defaults, &run_id, &cmp_opts).await;
+        if cmp_opts.cancel_flag.load(Ordering::SeqCst) {
+            interrupted = true;
+        }
+
+        let cand_side = SideReport {
+            status: cand_exec.raw_status,
+            primary_status: Some(cand_exec.primary_status),
+            teardown_status: Some(cand_exec.teardown_status),
+            duration_ms: Some(cand_exec.duration_ms),
+            steps: Some(cand_exec.steps),
+        };
+
+        let (top_status, top_code, diffs_opt) = match cand_exec.raw_status {
+            RawScenarioStatus::Fail => (
+                GateScenarioStatus::Fail,
+                Some(DiagnosticCode::CandidateContractFailed),
+                None,
+            ),
+            RawScenarioStatus::Error | RawScenarioStatus::NotRun => (
+                GateScenarioStatus::Error,
+                Some(DiagnosticCode::CandidateExecutionError),
+                None,
+            ),
+            RawScenarioStatus::Pass => {
+                let mut diffs = Vec::new();
+                for step in &scen.steps {
+                    for sel in &step.diff {
+                        let key = (step.id.clone(), sel.projection_key());
+                        let ref_val = ref_exec.projections.get(&key).and_then(Option::as_ref);
+                        let cand_val = cand_exec.projections.get(&key).and_then(Option::as_ref);
+
+                        let diff_code = match (ref_val, cand_val) {
+                            (None, None) => Some(DiagnosticCode::ProjectionMissingBoth),
+                            (Some(rv), Some(cv)) if rv == cv => None,
+                            _ => Some(DiagnosticCode::BehaviorDifference),
+                        };
+
+                        if let Some(code) = diff_code {
+                            let safe_unredacted = sel.is_status();
+                            let redact = redact_values && !safe_unredacted;
+                            diffs.push(DifferenceEvidence {
+                                step_id: step.id.clone(),
+                                region: sel.region_name().to_string(),
+                                path: sel.display_path(),
+                                code,
+                                reference: TypedValueEvidence::from_optional_value(
+                                    ref_val,
+                                    redact,
+                                    &combined_secrets,
+                                ),
+                                candidate: TypedValueEvidence::from_optional_value(
+                                    cand_val,
+                                    redact,
+                                    &combined_secrets,
+                                ),
+                            });
+                        }
+                    }
+                }
+
+                if diffs.is_empty() {
+                    (GateScenarioStatus::Pass, None, None)
+                } else {
+                    let first_code = diffs[0].code;
+                    (GateScenarioStatus::Fail, Some(first_code), Some(diffs))
+                }
+            }
+        };
+
+        scenario_reports.push(ScenarioReport {
+            spec_id: scen.metadata.id.clone(),
+            spec_digest: scen.digest.clone(),
+            complexity: scen.metadata.complexity,
+            raw_status: None,
+            status: top_status,
+            primary_status: None,
+            teardown_status: None,
+            code: top_code,
+            duration_ms: scen_start.elapsed().as_millis() as u64,
+            waiver: None,
+            steps: None,
+            reference: Some(ref_side),
+            candidate: Some(cand_side),
+            differences: diffs_opt,
+        });
+
+        if interrupted {
+            for rem in &scenarios[idx + 1..] {
+                scenario_reports.push(not_run_diff_scenario(rem));
+            }
+            break;
+        }
+    }
+
+    let summary = compute_summary(scenarios.len(), &scenario_reports);
+    let exit_code = compute_run_exit_code(&summary, interrupted, false);
+
+    Report {
+        api_version: "spectl/v1alpha1".to_string(),
+        kind: "Report".to_string(),
+        mode: "diff".to_string(),
+        run_id,
+        engine_version: env!("CARGO_PKG_VERSION").to_string(),
+        profile: None,
+        reference_profile: Some(ref_profile.name.clone()),
+        candidate_profile: Some(cand_profile.name.clone()),
+        config_digest,
+        known_failures_digest: None,
+        started_at,
+        duration_ms: suite_start.elapsed().as_millis() as u64,
+        interrupted,
+        require_all_pass: false,
+        summary,
+        scenarios: scenario_reports,
+        diagnostics: Vec::new(),
+        exit_code: exit_code.as_i32(),
+    }
+}
+
+fn not_run_diff_scenario(scen: &CompiledScenario) -> ScenarioReport {
+    ScenarioReport {
+        spec_id: scen.metadata.id.clone(),
+        spec_digest: scen.digest.clone(),
+        complexity: scen.metadata.complexity,
+        raw_status: None,
+        status: GateScenarioStatus::NotRun,
+        primary_status: None,
+        teardown_status: None,
+        code: None,
+        duration_ms: 0,
+        waiver: None,
+        steps: None,
+        reference: Some(SideReport {
+            status: RawScenarioStatus::NotRun,
+            primary_status: None,
+            teardown_status: None,
+            duration_ms: None,
+            steps: None,
+        }),
+        candidate: Some(SideReport {
+            status: RawScenarioStatus::NotRun,
+            primary_status: None,
+            teardown_status: None,
+            duration_ms: None,
+            steps: None,
+        }),
+        differences: None,
+    }
+}

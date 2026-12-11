@@ -1,0 +1,22 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.create.negative_quantity
+  title: Negative quantity is rejected with 422
+  owner: order-team
+  tags: [orders, validation, negative]
+  complexity: 10
+rule: Creating an order with negative quantity is rejected with HTTP 422 INVALID_QUANTITY.
+steps:
+  - id: create_negative_order
+    request:
+      auth: tenant_a
+      method: POST
+      path: [orders]
+      json:
+        productId: product-001
+        quantity: -5
+    expect:
+      status: 422
+      body:
+        - {path: $.code, op: eq, value: INVALID_QUANTITY}

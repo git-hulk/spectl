@@ -1,0 +1,22 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.system.health
+  title: Health endpoint returns JSON ok
+  owner: platform-team
+  tags: [system, smoke, diff-ready]
+  complexity: 5
+rule: GET /health returns HTTP 200 with JSON status ok.
+steps:
+  - id: check_health
+    request:
+      method: GET
+      path: [health]
+    expect:
+      status: 200
+      body:
+        - {path: $.status, op: eq, value: ok}
+    diff:
+      status: true
+      body:
+        - $.status

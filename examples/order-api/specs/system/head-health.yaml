@@ -1,0 +1,17 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.system.head_health
+  title: HEAD health returns 200 with empty body
+  owner: platform-team
+  tags: [system, http]
+  complexity: 10
+rule: HEAD /health returns HTTP 200 with an empty response body.
+steps:
+  - id: head_check
+    request:
+      method: HEAD
+      path: [health]
+      response: empty
+    expect:
+      status: 200

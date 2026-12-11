@@ -1,0 +1,18 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.security.unauthenticated
+  title: Unauthenticated order access returns 401
+  owner: security-team
+  tags: [orders, security, negative]
+  complexity: 15
+rule: Calling protected order endpoints without an authenticated actor returns HTTP 401.
+steps:
+  - id: anonymous_get
+    request:
+      method: GET
+      path: [orders, ord-1]
+    expect:
+      status: 401
+      body:
+        - {path: $.code, op: eq, value: UNAUTHORIZED}

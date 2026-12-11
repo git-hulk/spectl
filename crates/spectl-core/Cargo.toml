@@ -1,0 +1,25 @@
+[package]
+name = "spectl-core"
+description = "Core specification compiler, exact decimal value model, and HTTP/GraphQL verification engine for spectl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+saphyr-parser.workspace = true
+jsonschema.workspace = true
+url.workspace = true
+http.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true

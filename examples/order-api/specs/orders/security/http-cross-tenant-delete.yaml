@@ -1,0 +1,50 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.security.http_cross_tenant_delete
+  title: Tenant B cannot delete Tenant A order over HTTP
+  owner: security-team
+  source: SECURITY-101
+  tags: [orders, security, tenant-isolation]
+  complexity: 30
+rule: Attempting to DELETE another tenant order is rejected with 403 and leaves the order intact.
+setup:
+  - id: create_a
+    request:
+      auth: tenant_a
+      method: POST
+      path: [orders]
+      json: {productId: product-001, quantity: 1}
+    expect:
+      status: 201
+    capture:
+      order_id: $.id
+steps:
+  - id: forbidden_delete_by_b
+    request:
+      auth: tenant_b
+      method: DELETE
+      path: [orders, {$ref: order_id}]
+    expect:
+      status: 403
+      body:
+        - {path: $.code, op: eq, value: FORBIDDEN}
+  - id: verify_still_exists_for_a
+    request:
+      auth: tenant_a
+      method: GET
+      path: [orders, {$ref: order_id}]
+    expect:
+      status: 200
+      body:
+        - {path: $.status, op: eq, value: PENDING}
+teardown:
+  - id: delete_a
+    requires: [order_id]
+    request:
+      auth: tenant_a
+      method: DELETE
+      path: [orders, {$ref: order_id}]
+      response: empty
+    expect:
+      status: 204

@@ -1,0 +1,19 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.graphql.invalid_syntax
+  title: Malformed GraphQL syntax returns HTTP 400 with GRAPHQL_PARSE_FAILED
+  owner: order-team
+  tags: [orders, graphql, negative]
+  complexity: 20
+rule: Malformed GraphQL documents are rejected by the server with HTTP 400 and a structured GraphQL parse error.
+steps:
+  - id: malformed_query
+    request:
+      auth: tenant_a
+      document: "query BrokenSyntax { order(id: "
+      errors: required
+    expect:
+      status: 400
+      body:
+        - {path: "$.errors[0].extensions.code", op: eq, value: GRAPHQL_PARSE_FAILED}

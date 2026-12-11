@@ -1,0 +1,28 @@
+[package]
+name = "spectl-cli"
+description = "Command-line runner and regression ratchet for HTTP and GraphQL API specifications"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "spectl"
+path = "src/main.rs"
+
+[dependencies]
+spectl-core = { path = "../spectl-core" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+order-api-mock = { path = "../order-api-mock" }
+axum.workspace = true
+tempfile.workspace = true
+jsonschema.workspace = true

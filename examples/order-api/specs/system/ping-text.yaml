@@ -1,0 +1,23 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.system.ping_text
+  title: Plain-text ping endpoint returns pong
+  owner: platform-team
+  tags: [system, smoke, diff-ready]
+  complexity: 5
+rule: GET /ping responds with plain UTF-8 text pong.
+steps:
+  - id: ping
+    request:
+      method: GET
+      path: [ping]
+      response: text
+    expect:
+      status: 200
+      body:
+        - {path: $, op: eq, value: pong}
+    diff:
+      status: true
+      body:
+        - $

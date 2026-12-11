@@ -1,0 +1,23 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.http.get_missing
+  title: Reading a nonexistent order over HTTP returns 404
+  owner: order-team
+  tags: [orders, http, negative, diff-ready]
+  complexity: 10
+rule: GET /orders/{id} for an unknown ID returns HTTP 404 ORDER_NOT_FOUND.
+steps:
+  - id: get_missing
+    request:
+      auth: tenant_a
+      method: GET
+      path: [orders, does-not-exist-000]
+    expect:
+      status: 404
+      body:
+        - {path: $.code, op: eq, value: ORDER_NOT_FOUND}
+    diff:
+      status: true
+      body:
+        - $.code

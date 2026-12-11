@@ -1,0 +1,195 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spectl.local/schemas/v1alpha1/report.schema.json",
+  "title": "spectl Verification Evidence Report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "mode",
+    "runId",
+    "engineVersion",
+    "startedAt",
+    "durationMs",
+    "interrupted",
+    "requireAllPass",
+    "summary",
+    "scenarios",
+    "diagnostics",
+    "exitCode"
+  ],
+  "properties": {
+    "apiVersion": { "const": "spectl/v1alpha1" },
+    "kind": { "const": "Report" },
+    "mode": { "enum": ["run", "diff"] },
+    "runId": { "type": "string", "minLength": 1 },
+    "engineVersion": { "type": "string", "minLength": 1 },
+    "profile": { "type": "string", "minLength": 1 },
+    "referenceProfile": { "type": "string", "minLength": 1 },
+    "candidateProfile": { "type": "string", "minLength": 1 },
+    "configDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "knownFailuresDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "implementationRef": { "type": "string" },
+    "sourceRevision": { "type": "string" },
+    "startedAt": { "type": "string", "minLength": 1 },
+    "durationMs": { "type": "integer", "minimum": 0 },
+    "interrupted": { "type": "boolean" },
+    "requireAllPass": { "type": "boolean" },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["selected", "pass", "fail", "error", "invalid", "xfail", "xpass", "notRun"],
+      "properties": {
+        "selected": { "type": "integer", "minimum": 0 },
+        "pass": { "type": "integer", "minimum": 0 },
+        "fail": { "type": "integer", "minimum": 0 },
+        "error": { "type": "integer", "minimum": 0 },
+        "invalid": { "type": "integer", "minimum": 0 },
+        "xfail": { "type": "integer", "minimum": 0 },
+        "xpass": { "type": "integer", "minimum": 0 },
+        "notRun": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "scenarios": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/scenarioReport" }
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/diagnostic" }
+    },
+    "exitCode": { "enum": [0, 1, 2, 3, 4, 130] }
+  },
+  "$defs": {
+    "typedValueEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "enum": ["missing", "null", "boolean", "number", "string", "array", "object"] },
+        "redacted": { "type": "boolean" },
+        "truncated": { "type": "boolean" },
+        "value": {}
+      }
+    },
+    "assertionEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "status"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "status": { "enum": ["PASS", "FAIL"] },
+        "code": { "type": "string" },
+        "region": { "enum": ["status", "headers", "body"] },
+        "path": { "type": "string" },
+        "operator": { "type": "string" },
+        "expected": { "$ref": "#/$defs/typedValueEvidence" },
+        "actual": { "$ref": "#/$defs/typedValueEvidence" }
+      }
+    },
+    "stepEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "phase", "status", "assertions"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "phase": { "enum": ["setup", "steps", "teardown"] },
+        "status": { "enum": ["PASS", "FAIL", "ERROR", "SKIPPED", "NOT_RUN"] },
+        "httpStatus": { "type": "integer", "minimum": 100, "maximum": 599 },
+        "durationMs": { "type": "integer", "minimum": 0 },
+        "code": { "type": "string" },
+        "message": { "type": "string" },
+        "missingVariables": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "skipReason": { "type": "string" },
+        "assertions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/assertionEvidence" }
+        }
+      }
+    },
+    "waiverInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile", "issue", "reason"],
+      "properties": {
+        "profile": { "type": "string" },
+        "issue": { "type": "string" },
+        "reason": { "type": "string" }
+      }
+    },
+    "sideReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": { "enum": ["PASS", "FAIL", "ERROR", "NOT_RUN"] },
+        "primaryStatus": { "enum": ["PASS", "FAIL", "ERROR", "NOT_RUN"] },
+        "teardownStatus": { "enum": ["PASS", "FAIL", "ERROR", "NOT_RUN"] },
+        "durationMs": { "type": "integer", "minimum": 0 },
+        "steps": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/stepEvidence" }
+        }
+      }
+    },
+    "differenceEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stepId", "region", "path", "code", "reference", "candidate"],
+      "properties": {
+        "stepId": { "type": "string", "minLength": 1 },
+        "region": { "enum": ["status", "headers", "body"] },
+        "path": { "type": "string", "minLength": 1 },
+        "code": { "type": "string", "minLength": 1 },
+        "reference": { "$ref": "#/$defs/typedValueEvidence" },
+        "candidate": { "$ref": "#/$defs/typedValueEvidence" }
+      }
+    },
+    "scenarioReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["specId", "specDigest", "complexity", "status", "durationMs"],
+      "properties": {
+        "specId": { "type": "string", "minLength": 1 },
+        "specDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "complexity": { "type": "integer", "minimum": 0, "maximum": 1000 },
+        "rawStatus": { "enum": ["PASS", "FAIL", "ERROR", "NOT_RUN"] },
+        "status": { "enum": ["PASS", "FAIL", "ERROR", "XFAIL", "XPASS", "NOT_RUN"] },
+        "primaryStatus": { "enum": ["PASS", "FAIL", "ERROR", "NOT_RUN"] },
+        "teardownStatus": { "enum": ["PASS", "FAIL", "ERROR", "NOT_RUN"] },
+        "code": { "type": "string" },
+        "durationMs": { "type": "integer", "minimum": 0 },
+        "waiver": { "$ref": "#/$defs/waiverInfo" },
+        "steps": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/stepEvidence" }
+        },
+        "reference": { "$ref": "#/$defs/sideReport" },
+        "candidate": { "$ref": "#/$defs/sideReport" },
+        "differences": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/differenceEvidence" }
+        }
+      }
+    },
+    "diagnostic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string", "minLength": 1 },
+        "message": { "type": "string", "minLength": 1 },
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 },
+        "column": { "type": "integer", "minimum": 1 },
+        "specId": { "type": "string" },
+        "stepId": { "type": "string" },
+        "path": { "type": "string" }
+      }
+    }
+  }
+}

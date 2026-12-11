@@ -1,0 +1,19 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.system.options
+  title: OPTIONS on orders collection returns 204
+  owner: platform-team
+  tags: [system, http]
+  complexity: 10
+rule: OPTIONS /orders returns HTTP 204 with allowed methods header.
+steps:
+  - id: options_orders
+    request:
+      method: OPTIONS
+      path: [orders]
+      response: empty
+    expect:
+      status: 204
+      headers:
+        - {name: allow, op: contains, value: POST}

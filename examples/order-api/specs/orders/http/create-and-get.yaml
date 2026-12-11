@@ -1,0 +1,53 @@
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata:
+  id: orders.http.create_and_get
+  title: Create an order over HTTP and read its initial state
+  owner: order-team
+  source: ORDER-1001
+  tags: [orders, http, diff-ready]
+  complexity: 15
+rule: Creating a valid order assigns PENDING status and computes totalCents from product unit price.
+setup:
+  - id: create_order
+    request:
+      auth: tenant_a
+      method: POST
+      path: [orders]
+      json:
+        productId: product-001
+        quantity: 2
+    expect:
+      status: 201
+      body:
+        - {path: $.status, op: eq, value: PENDING}
+    capture:
+      order_id: $.id
+steps:
+  - id: read_order
+    request:
+      auth: tenant_a
+      method: GET
+      path: [orders, {$ref: order_id}]
+    expect:
+      status: 200
+      body:
+        - {path: $.status, op: eq, value: PENDING}
+        - {path: $.quantity, op: eq, value: 2}
+        - {path: $.totalCents, op: eq, value: 2500}
+    diff:
+      status: true
+      body:
+        - $.status
+        - $.quantity
+        - $.totalCents
+teardown:
+  - id: delete_order
+    requires: [order_id]
+    request:
+      auth: tenant_a
+      method: DELETE
+      path: [orders, {$ref: order_id}]
+      response: empty
+    expect:
+      status: 204
