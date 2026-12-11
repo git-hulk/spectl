@@ -141,6 +141,36 @@ fn step_to_normalized_spec_value(step: &CompiledStep) -> SpecValue {
             ),
         );
     }
+    if let Some(ref retry) = step.retry {
+        let mut rm = BTreeMap::new();
+        rm.insert(
+            "maxAttempts".to_string(),
+            SpecValue::Number(SpecNumber::from_u64(retry.max_attempts as u64)),
+        );
+        rm.insert(
+            "backoff".to_string(),
+            SpecValue::Number(SpecNumber::from_u64(retry.backoff)),
+        );
+        rm.insert(
+            "maxBackoff".to_string(),
+            SpecValue::Number(SpecNumber::from_u64(retry.max_backoff)),
+        );
+        rm.insert(
+            "retryOnStatus".to_string(),
+            SpecValue::Array(
+                retry
+                    .retry_on_status
+                    .iter()
+                    .map(|s| SpecValue::Number(SpecNumber::from_u64(*s as u64)))
+                    .collect(),
+            ),
+        );
+        rm.insert(
+            "retryOnTransportError".to_string(),
+            SpecValue::Bool(retry.retry_on_transport_error),
+        );
+        m.insert("retry".to_string(), SpecValue::Object(rm));
+    }
     if let Some(t) = step.timeout {
         m.insert(
             "timeout".to_string(),

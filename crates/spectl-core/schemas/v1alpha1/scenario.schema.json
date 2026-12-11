@@ -272,6 +272,23 @@
         "interval": { "type": "integer", "minimum": 10, "maximum": 10000 }
       }
     },
+    "retryPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxAttempts"],
+      "properties": {
+        "maxAttempts": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "backoff": { "type": "integer", "minimum": 10, "maximum": 30000 },
+        "maxBackoff": { "type": "integer", "minimum": 10, "maximum": 60000 },
+        "retryOnStatus": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 20,
+          "items": { "type": "integer", "minimum": 100, "maximum": 599 }
+        },
+        "retryOnTransportError": { "type": "boolean" }
+      }
+    },
     "setupEffectCheck": {
       "type": "object",
       "additionalProperties": false,
@@ -329,6 +346,7 @@
               "maxItems": 20,
               "items": { "$ref": "#/$defs/setupEffectCheck" }
             },
+            "retry": { "$ref": "#/$defs/retryPolicy" },
             "timeout": { "type": "integer", "minimum": 1 }
           }
         },
@@ -361,6 +379,7 @@
           "maxItems": 20,
           "items": { "$ref": "#/$defs/businessEffectCheck" }
         },
+        "retry": { "$ref": "#/$defs/retryPolicy" },
         "timeout": { "type": "integer", "minimum": 1 }
       }
     },
@@ -379,6 +398,7 @@
             },
             "request": { "$ref": "#/$defs/request" },
             "expect": { "$ref": "#/$defs/expectBlock" },
+            "retry": { "$ref": "#/$defs/retryPolicy" },
             "timeout": { "type": "integer", "minimum": 1 }
           }
         },

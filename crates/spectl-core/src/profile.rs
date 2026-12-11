@@ -10,8 +10,8 @@ use crate::compiler::{
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::model::{
     CompiledRequest, CompiledScenario, ConfigScriptConfig, EffectObserverConfig, HttpMethod,
-    HttpSinkRouteConfig, ProjectConfig, ScriptShell, ServiceConfig, ServiceReadyConfig,
-    ServiceType, StepOperation, StringOrEnv,
+    HttpSinkRouteConfig, ProfileRetryConfig, ProjectConfig, ScriptShell, ServiceConfig,
+    ServiceReadyConfig, ServiceType, StepOperation, StringOrEnv,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -83,6 +83,7 @@ pub struct ResolvedProfile {
     pub setup: Vec<ResolvedProfileHook>,
     pub teardown: Vec<ResolvedProfileHook>,
     pub reset: Option<ResolvedResetHook>,
+    pub retry: Option<ProfileRetryConfig>,
     pub redact_values: bool,
     pub trace_headers: bool,
     /// Non-empty secret strings read from `{env: VAR}` for masking in `--show-values` mode (§12.2).
@@ -714,6 +715,7 @@ where
         setup: resolved_setup,
         teardown: resolved_teardown,
         reset,
+        retry: prof.retry.clone(),
         redact_values: prof.redact_values,
         trace_headers: prof.trace_headers,
         secret_values: secret_values.into_iter().collect(),

@@ -1,7 +1,7 @@
 use crate::compiler::digest::scenario_to_normalized_spec_value;
 use crate::compiler::{
-    is_forbidden_transport_header, is_json_content_type, is_valid_ident, sha256_prefixed,
-    validate_static_path_segment,
+    compile_retry_policy, is_forbidden_transport_header, is_json_content_type, is_valid_ident,
+    sha256_prefixed, validate_static_path_segment,
 };
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::jsonpath::{JsonPath, is_sensitive_header_name};
@@ -1003,6 +1003,22 @@ fn compile_step(
         diags,
     );
 
+    let mut retry = None;
+    if let Some(retry_obj) = s_obj.get("retry").and_then(SpecValue::as_object) {
+        match compile_retry_policy(retry_obj) {
+            Ok(policy) => retry = Some(policy),
+            Err(msg) => {
+                diags.push(
+                    Diagnostic::new(DiagnosticCode::SchemaError, msg)
+                        .with_file(display_file)
+                        .with_spec(spec_id)
+                        .with_step(&step_id)
+                        .with_path("retry"),
+                );
+            }
+        }
+    }
+
     Some(CompiledStep {
         id: step_id,
         phase,
@@ -1012,6 +1028,7 @@ fn compile_step(
         diff,
         effects,
         requires,
+        retry,
         timeout,
     })
 }

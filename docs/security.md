@@ -7,7 +7,7 @@
 - **Hardened HTTP transport**:
   - Automatic HTTP redirects are disabled (`redirect::Policy::none()`).
   - System proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) are ignored (`.no_proxy()`).
-  - Automatic retries, cookie jars, and URL userinfo credentials are disabled by default.
+  - Automatic retries are disabled by default and require explicit bounded opt-in (`retry: {maxAttempts, backoff?, maxBackoff?, retryOnStatus?, retryOnTransportError?}` on a step, or `profiles.<profile>.retry` which restricts automatic retries to idempotent HTTP methods by default). Cookie jars and URL userinfo credentials remain disabled.
   - Request bodies (`maxRequestBytes`), streaming response chunks, and transparent HTTP response decompression (`gzip`, `deflate`, `br`) are strictly bounded by `maxResponseBytes` before buffering.
 - **Filesystem containment**: Project paths disallow absolute paths, `..` traversal, and symlinks (`symlink_metadata` checked per segment). Atomic `--output` writes refuse to overwrite `spectl.config.yaml`, `known-failures.yaml`, `AGENTS.md`, or any path inside `specDir`.
 
