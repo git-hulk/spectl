@@ -1,48 +1,38 @@
 # spectl
 
-`spectl` is a local-first, language-agnostic external API specification engine and regression ratchet for **HTTP/JSON** and **GraphQL over HTTP** services, designed for deterministic human and AI Coding Agent feedback loops.
+[![CI](https://github.com/git-hulk/spectl/actions/workflows/ci.yml/badge.svg)](https://github.com/git-hulk/spectl/actions/workflows/ci.yml)
 
-## Highlights
+----
 
-- **Strict, deterministic contract AST (`SpecValue`)**: Parses a strict JSON-compatible YAML 1.2 subset and RFC 8259 JSON, rejecting duplicate keys at any depth, YAML anchors/aliases/tags/multi-docs, nesting deeper than 64 levels, and floating-point precision loss (exact 128-significant-digit decimal arithmetic).
-- **HTTP & GraphQL protocol boundaries**: Validates HTTP status, headers, `json` / `text` / `empty` body modes, and GraphQL response envelopes with explicit `errors: none | required | allowed` policies over a shared bounded, non-redirecting, proxy-free `rustls` transport.
-- **Strict regression ratchet (`known-failures.yaml`)**: Externalizes temporary implementation waivers bound to `(specId, profile, specDigest)` and exact `(stepId, assertionId)` pairs. Unexpected passes block CI as `XPASS` until the waiver is reviewed and removed.
-- **First-class side effects & `eventually` polling**: Intercepts outbound HTTP/webhook calls via built-in loopback `HTTP_SINK` mock/spy servers and inspects cache/datastore/queue state via parameterized `SCRIPT` and `HTTP` probes (`profiles.<profile>.effects`), supporting `testify`-style `eventually: {timeout, interval}` convergence, side-effect `capture`, `known-failures.yaml` waivers, and side-effect `spectl diff`.
-- **Explicit differential comparison (`spectl diff`)**: Runs isolated `reference` and `candidate` deployments independently and compares declared `status`, `headers`, `body`, and `effects` `diff` projections without vacuous passes.
-- **Fast local Agent loop**: Supports one-shot `profile.setup` / `profile.teardown` hooks and managed `services.<name>.script` daemons with TCP/HTTP readiness probing and `reuseExisting` port safety, exposes static `expected` literals safely by default, masks configured secret environment values, supports optional per-profile HTTP `reset` hooks for sub-second repeatability, and orders actionable work via `spectl next`.
+`spectl` is a local-first, language-agnostic external API specification engine and
+regression ratchet for **HTTP/JSON**, **GraphQL**, and **SSE** services.
 
-## Repository Layout
+Write declarative behavioral scenarios once in YAML or JSON and verify any
+implementation with deterministic assertions, first-class side-effect probes
+(`HTTP_SINK`, `SCRIPT`, `HTTP`) with `eventually` polling, strict
+`known-failures.yaml` (`XFAIL`/`XPASS`) regression gates, and `reference` vs
+`candidate` differential comparison (`spectl diff`).
 
-- `crates/spectl-core` — Pure specification parser (`parser/`), exact 128-digit value model (`value/`), embedded Draft 2020-12 JSON Schema validator (`schema.rs`), contained loader (`loader.rs`), static compiler (`compiler/`), static linter (`lint.rs`), runtime profile resolver (`profile.rs`), isolated script & managed service supervisor (`script.rs`), built-in `HTTP_SINK` & side-effect probe engine (`effect.rs`), RFC 9535 JSONPath & region-separated assertion engine (`jsonpath.rs`, `assertion.rs`), HTTP/GraphQL adapters, runner, known-failure gate, and differential comparator.
-- `crates/spectl-cli` — `spectl` command-line binary (`cli.rs`, `commands/`, `reporter/`).
-- `crates/order-api-mock` — Internal (`publish = false`) deterministic HTTP + GraphQL Order API fixture shared by integration tests and interactive demos.
-- `schemas/v1alpha1/` — Draft 2020-12 JSON Schemas (`config`, `scenario`, `baseline`, `report`), synced with `crates/spectl-core/schemas/v1alpha1/`.
-- `examples/order-api/` — Complete 21-scenario HTTP + GraphQL Order Service specification suite organized by domain namespace.
-- `docs/` — [design.md](docs/design.md), [specification.md](docs/specification.md), [cli.md](docs/cli.md), and [security.md](docs/security.md).
+`spectl` is designed for fast, repeatable feedback loops for both humans and
+AI Coding Agents—supporting managed `service.script` daemons, opt-in retries,
+transparent response decompression, parallel `--jobs` execution, and
+complexity-ordered work queues via `spectl next`.
 
-## Prerequisites
+----
 
-- Stable Rust toolchain (`>= 1.85`, Rust 2024 edition). No Docker, database, external network, or API keys are required to build or run the test suite.
+## To start using spectl
 
-## Quickstart & Exact Verification Commands
+See the [Specification Protocol] and [CLI Reference] for full documentation.
 
-### 1. Format, Lint, and Run Full Acceptance Matrix (`A01–A46`)
+##### Try the built-in Order API example (21 HTTP + GraphQL scenarios)
 
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --locked
-```
-
-### 2. Run the 21-Scenario `examples/order-api` Suite Interactively
-
-In terminal 1, start the self-contained local mock Order API server:
+Start the self-contained mock server in one terminal:
 
 ```bash
 cargo run -p order-api-mock -- --port 18080
 ```
 
-In terminal 2, validate, inspect, and execute the suite against it:
+Validate and run the suite in another terminal:
 
 ```bash
 export ORDER_HTTP_URL="http://127.0.0.1:18080"
@@ -51,13 +41,41 @@ export TENANT_A_AUTH="Bearer local-tenant-a"
 export TENANT_B_AUTH="Bearer local-tenant-b"
 
 cargo run -p spectl-cli -- --config examples/order-api/spectl.config.yaml validate --profile local
-cargo run -p spectl-cli -- --config examples/order-api/spectl.config.yaml lint
-cargo run -p spectl-cli -- --config examples/order-api/spectl.config.yaml list
-cargo run -p spectl-cli -- --config examples/order-api/spectl.config.yaml show orders.cancel.pending
-cargo run -p spectl-cli -- --config examples/order-api/spectl.config.yaml run --profile local --all --format console
+cargo run -p spectl-cli -- --config examples/order-api/spectl.config.yaml run --profile local --all
 ```
 
-## Phase 1 Limitations
+##### Initialize your own project
 
-- Business `steps` support `HTTP` and `GRAPHQL` (query/mutation over HTTP POST) requests only; Scenario `setup` / `teardown` steps additionally support isolated `script` steps (`bash`, `sh`, `python3`) with `$SPECTL_OUTPUT` JSON `capture` ([setup-teardown-script.md](docs/design/setup-teardown-script.md)), and `Config` profiles support one-shot `setup` / `teardown` hooks plus managed `services.<name>.script` daemons with TCP/HTTP `ready` probes ([profile-managed-services.md](docs/design/profile-managed-services.md)). No gRPC, WebSockets/SSE, multipart uploads, automatic retries, or transparent HTTP response decompression in Phase 1.
-- Scenarios execute sequentially (`--jobs` parallelism is deferred); server-side state isolation is owned by the target environment or coordinated through the optional per-profile `reset` HTTP hook.
+```bash
+spectl init
+spectl validate
+spectl run --profile local --all --jobs 4
+```
+
+## To start developing spectl
+
+Requires a stable [Rust toolchain] (`>= 1.85`, edition 2024). No Docker,
+database, or external network is required to build or run the test suite.
+
+```bash
+git clone https://github.com/git-hulk/spectl
+cd spectl
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+```
+
+## Documentation
+
+- [Specification Protocol] — Scenario syntax, JSONPath assertions, SSE, retries, effects, and managed services.
+- [CLI Reference] — Subcommands, flags, and exit codes.
+- [Security & Trust Model] — Transport bounds, secret redaction, and independent CI verification.
+- [Architecture & Design] — Core engine design and technical proposals (`docs/design/`).
+- [Order API Example] — End-to-end HTTP + GraphQL specification suite walkthrough.
+
+[Architecture & Design]: docs/design.md
+[CLI Reference]: docs/cli.md
+[Order API Example]: examples/order-api/README.md
+[Rust toolchain]: https://www.rust-lang.org/tools/install
+[Security & Trust Model]: docs/security.md
+[Specification Protocol]: docs/specification.md
