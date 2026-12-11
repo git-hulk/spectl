@@ -105,6 +105,10 @@ pub struct RunArgs {
     /// Force redaction of actual values even if profile sets redactValues: false
     #[arg(long)]
     pub redact_values: bool,
+
+    /// Maximum number of Scenarios to execute concurrently (default: 1)
+    #[arg(short = 'j', long, default_value_t = 1)]
+    pub jobs: usize,
 }
 
 #[derive(Debug, Args)]
@@ -144,6 +148,10 @@ pub struct DiffArgs {
     /// Force redaction of actual values even if profile sets redactValues: false
     #[arg(long)]
     pub redact_values: bool,
+
+    /// Maximum number of Scenarios to diff concurrently (default: 1)
+    #[arg(short = 'j', long, default_value_t = 1)]
+    pub jobs: usize,
 }
 
 #[derive(Debug, Args)]

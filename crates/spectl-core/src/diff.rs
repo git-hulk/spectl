@@ -9,13 +9,14 @@ use crate::model::{CompiledScenario, ProjectDefaults};
 use crate::profile::{ResolvedEffectObserver, ResolvedProfile};
 use crate::runner::{
     RunOptions, compute_run_exit_code, compute_summary, effective_redact_actual,
-    execute_scenario_with_effects, next_run_id,
+    execute_scenario_with_effects, next_run_id, wait_for_cancel,
 };
 use crate::script::{
     run_profile_setup, run_profile_teardown, start_managed_services, stop_managed_services,
 };
 use chrono::Utc;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -276,7 +277,18 @@ pub async fn diff_suite(
         for scen in scenarios {
             scenario_reports.push(not_run_diff_scenario(scen));
         }
-    } else {
+    } else if cmp_opts.jobs <= 1 || scenarios.len() <= 1 {
+        let ctx = DiffExecContext {
+            ref_profile,
+            cand_profile,
+            ref_effects: &ref_effects,
+            cand_effects: &cand_effects,
+            defaults,
+            run_id: &run_id,
+            opts: &cmp_opts,
+            redact_values,
+            combined_secrets: &combined_secrets,
+        };
         for (idx, scen) in scenarios.iter().enumerate() {
             if cmp_opts.cancel_flag.load(Ordering::SeqCst) {
                 interrupted = true;
@@ -286,195 +298,11 @@ pub async fn diff_suite(
                 break;
             }
 
-            let scen_start = Instant::now();
-            let ref_exec = execute_scenario_with_effects(
-                scen,
-                (ref_profile, defaults, &ref_effects),
-                &run_id,
-                &cmp_opts,
-            )
-            .await;
+            let rep = execute_diff_scenario(scen, &ctx).await;
             if cmp_opts.cancel_flag.load(Ordering::SeqCst) {
                 interrupted = true;
             }
-
-            let ref_side = SideReport {
-                status: ref_exec.raw_status,
-                primary_status: Some(ref_exec.primary_status),
-                teardown_status: Some(ref_exec.teardown_status),
-                duration: Some(ref_exec.duration),
-                steps: Some(ref_exec.steps),
-            };
-
-            // Reference must complete with raw PASS before candidate runs (§9.2, A35)
-            if ref_exec.raw_status != RawScenarioStatus::Pass || interrupted {
-                let code = match ref_exec.raw_status {
-                    RawScenarioStatus::Fail => DiagnosticCode::ReferenceContractFailed,
-                    _ => DiagnosticCode::ReferenceExecutionError,
-                };
-                scenario_reports.push(ScenarioReport {
-                    spec_id: scen.metadata.id.clone(),
-                    spec_digest: scen.digest.clone(),
-                    complexity: scen.metadata.complexity,
-                    raw_status: None,
-                    status: GateScenarioStatus::Error,
-                    primary_status: None,
-                    teardown_status: None,
-                    code: Some(code),
-                    duration: scen_start.elapsed().as_millis() as u64,
-                    waiver: None,
-                    steps: None,
-                    reference: Some(ref_side),
-                    candidate: Some(SideReport {
-                        status: RawScenarioStatus::NotRun,
-                        primary_status: None,
-                        teardown_status: None,
-                        duration: None,
-                        steps: None,
-                    }),
-                    differences: None,
-                });
-
-                if interrupted {
-                    for rem in &scenarios[idx + 1..] {
-                        scenario_reports.push(not_run_diff_scenario(rem));
-                    }
-                    break;
-                }
-                continue;
-            }
-
-            // Run candidate independently
-            let cand_exec = execute_scenario_with_effects(
-                scen,
-                (cand_profile, defaults, &cand_effects),
-                &run_id,
-                &cmp_opts,
-            )
-            .await;
-            if cmp_opts.cancel_flag.load(Ordering::SeqCst) {
-                interrupted = true;
-            }
-
-            let cand_side = SideReport {
-                status: cand_exec.raw_status,
-                primary_status: Some(cand_exec.primary_status),
-                teardown_status: Some(cand_exec.teardown_status),
-                duration: Some(cand_exec.duration),
-                steps: Some(cand_exec.steps),
-            };
-
-            let (top_status, top_code, diffs_opt) = match cand_exec.raw_status {
-                RawScenarioStatus::Fail => (
-                    GateScenarioStatus::Fail,
-                    Some(DiagnosticCode::CandidateContractFailed),
-                    None,
-                ),
-                RawScenarioStatus::Error | RawScenarioStatus::NotRun => (
-                    GateScenarioStatus::Error,
-                    Some(DiagnosticCode::CandidateExecutionError),
-                    None,
-                ),
-                RawScenarioStatus::Pass => {
-                    let mut diffs = Vec::new();
-                    for step in &scen.steps {
-                        for sel in &step.diff {
-                            let key = (step.id.clone(), sel.projection_key());
-                            let ref_val = ref_exec.projections.get(&key).and_then(Option::as_ref);
-                            let cand_val = cand_exec.projections.get(&key).and_then(Option::as_ref);
-
-                            let diff_code = match (ref_val, cand_val) {
-                                (None, None) => Some(DiagnosticCode::ProjectionMissingBoth),
-                                (Some(rv), Some(cv)) if rv == cv => None,
-                                _ => Some(DiagnosticCode::BehaviorDifference),
-                            };
-
-                            if let Some(code) = diff_code {
-                                let safe_unredacted = sel.is_status();
-                                let redact = redact_values && !safe_unredacted;
-                                diffs.push(DifferenceEvidence {
-                                    step_id: step.id.clone(),
-                                    region: sel.region_name().to_string(),
-                                    path: sel.display_path(),
-                                    code,
-                                    reference: TypedValueEvidence::from_optional_value(
-                                        ref_val,
-                                        redact,
-                                        &combined_secrets,
-                                    ),
-                                    candidate: TypedValueEvidence::from_optional_value(
-                                        cand_val,
-                                        redact,
-                                        &combined_secrets,
-                                    ),
-                                });
-                            }
-                        }
-
-                        for (e_idx, eff_chk) in step.effects.iter().enumerate() {
-                            for jp in &eff_chk.diff {
-                                let key = (
-                                    step.id.clone(),
-                                    effect_projection_key(e_idx, &eff_chk.effect, jp),
-                                );
-                                let ref_val =
-                                    ref_exec.projections.get(&key).and_then(Option::as_ref);
-                                let cand_val =
-                                    cand_exec.projections.get(&key).and_then(Option::as_ref);
-
-                                let diff_code = match (ref_val, cand_val) {
-                                    (None, None) => Some(DiagnosticCode::ProjectionMissingBoth),
-                                    (Some(rv), Some(cv)) if rv == cv => None,
-                                    _ => Some(DiagnosticCode::BehaviorDifference),
-                                };
-
-                                if let Some(code) = diff_code {
-                                    diffs.push(DifferenceEvidence {
-                                        step_id: step.id.clone(),
-                                        region: "effects".to_string(),
-                                        path: format!("{}:{}", eff_chk.effect, jp.as_str()),
-                                        code,
-                                        reference: TypedValueEvidence::from_optional_value(
-                                            ref_val,
-                                            redact_values,
-                                            &combined_secrets,
-                                        ),
-                                        candidate: TypedValueEvidence::from_optional_value(
-                                            cand_val,
-                                            redact_values,
-                                            &combined_secrets,
-                                        ),
-                                    });
-                                }
-                            }
-                        }
-                    }
-
-                    if diffs.is_empty() {
-                        (GateScenarioStatus::Pass, None, None)
-                    } else {
-                        let first_code = diffs[0].code;
-                        (GateScenarioStatus::Fail, Some(first_code), Some(diffs))
-                    }
-                }
-            };
-
-            scenario_reports.push(ScenarioReport {
-                spec_id: scen.metadata.id.clone(),
-                spec_digest: scen.digest.clone(),
-                complexity: scen.metadata.complexity,
-                raw_status: None,
-                status: top_status,
-                primary_status: None,
-                teardown_status: None,
-                code: top_code,
-                duration: scen_start.elapsed().as_millis() as u64,
-                waiver: None,
-                steps: None,
-                reference: Some(ref_side),
-                candidate: Some(cand_side),
-                differences: diffs_opt,
-            });
+            scenario_reports.push(rep);
 
             if interrupted {
                 for rem in &scenarios[idx + 1..] {
@@ -482,6 +310,87 @@ pub async fn diff_suite(
                 }
                 break;
             }
+        }
+    } else {
+        let effective_jobs = cmp_opts.jobs.min(scenarios.len());
+        let sem = Arc::new(tokio::sync::Semaphore::new(effective_jobs));
+        let ref_prof_arc = Arc::new(ref_profile.clone());
+        let cand_prof_arc = Arc::new(cand_profile.clone());
+        let defs_arc = Arc::new(defaults.clone());
+        let run_id_arc = Arc::new(run_id.clone());
+        let opts_arc = Arc::new(cmp_opts.clone());
+        let secrets_arc = Arc::new(combined_secrets.clone());
+
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut results: Vec<Option<ScenarioReport>> = vec![None; scenarios.len()];
+
+        for (idx, scen) in scenarios.iter().enumerate() {
+            if cmp_opts.cancel_flag.load(Ordering::SeqCst) {
+                interrupted = true;
+                break;
+            }
+
+            let permit = tokio::select! {
+                p = Arc::clone(&sem).acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
+                _ = wait_for_cancel(&cmp_opts.cancel_flag) => {
+                    interrupted = true;
+                    break;
+                }
+            };
+
+            if cmp_opts.cancel_flag.load(Ordering::SeqCst) {
+                drop(permit);
+                interrupted = true;
+                break;
+            }
+
+            let scen_owned = (*scen).clone();
+            let ref_prof_task = Arc::clone(&ref_prof_arc);
+            let cand_prof_task = Arc::clone(&cand_prof_arc);
+            let ref_eff_task = ref_effects.clone();
+            let cand_eff_task = cand_effects.clone();
+            let defs_task = Arc::clone(&defs_arc);
+            let run_id_task = Arc::clone(&run_id_arc);
+            let opts_task = Arc::clone(&opts_arc);
+            let secrets_task = Arc::clone(&secrets_arc);
+
+            join_set.spawn(async move {
+                let _permit = permit;
+                let ctx = DiffExecContext {
+                    ref_profile: &ref_prof_task,
+                    cand_profile: &cand_prof_task,
+                    ref_effects: &ref_eff_task,
+                    cand_effects: &cand_eff_task,
+                    defaults: &defs_task,
+                    run_id: &run_id_task,
+                    opts: &opts_task,
+                    redact_values,
+                    combined_secrets: &secrets_task,
+                };
+                let rep = execute_diff_scenario(&scen_owned, &ctx).await;
+                (idx, rep)
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((idx, rep)) = joined {
+                results[idx] = Some(rep);
+            }
+        }
+
+        if cmp_opts.cancel_flag.load(Ordering::SeqCst) {
+            interrupted = true;
+        }
+
+        for (idx, scen) in scenarios.iter().enumerate() {
+            scenario_reports.push(
+                results[idx]
+                    .take()
+                    .unwrap_or_else(|| not_run_diff_scenario(scen)),
+            );
         }
     }
 
@@ -531,6 +440,198 @@ pub async fn diff_suite(
         scenarios: scenario_reports,
         diagnostics,
         exit_code: exit_code.as_i32(),
+    }
+}
+
+struct DiffExecContext<'a> {
+    ref_profile: &'a ResolvedProfile,
+    cand_profile: &'a ResolvedProfile,
+    ref_effects: &'a ActiveEffects,
+    cand_effects: &'a ActiveEffects,
+    defaults: &'a ProjectDefaults,
+    run_id: &'a str,
+    opts: &'a RunOptions,
+    redact_values: bool,
+    combined_secrets: &'a [String],
+}
+
+async fn execute_diff_scenario(
+    scen: &CompiledScenario,
+    ctx: &DiffExecContext<'_>,
+) -> ScenarioReport {
+    let scen_start = Instant::now();
+    let ref_exec = execute_scenario_with_effects(
+        scen,
+        (ctx.ref_profile, ctx.defaults, ctx.ref_effects),
+        ctx.run_id,
+        ctx.opts,
+    )
+    .await;
+
+    let ref_side = SideReport {
+        status: ref_exec.raw_status,
+        primary_status: Some(ref_exec.primary_status),
+        teardown_status: Some(ref_exec.teardown_status),
+        duration: Some(ref_exec.duration),
+        steps: Some(ref_exec.steps),
+    };
+
+    // Reference must complete with raw PASS before candidate runs (§9.2, A35)
+    if ref_exec.raw_status != RawScenarioStatus::Pass || ctx.opts.cancel_flag.load(Ordering::SeqCst)
+    {
+        let code = match ref_exec.raw_status {
+            RawScenarioStatus::Fail => DiagnosticCode::ReferenceContractFailed,
+            _ => DiagnosticCode::ReferenceExecutionError,
+        };
+        return ScenarioReport {
+            spec_id: scen.metadata.id.clone(),
+            spec_digest: scen.digest.clone(),
+            complexity: scen.metadata.complexity,
+            raw_status: None,
+            status: GateScenarioStatus::Error,
+            primary_status: None,
+            teardown_status: None,
+            code: Some(code),
+            duration: scen_start.elapsed().as_millis() as u64,
+            waiver: None,
+            steps: None,
+            reference: Some(ref_side),
+            candidate: Some(SideReport {
+                status: RawScenarioStatus::NotRun,
+                primary_status: None,
+                teardown_status: None,
+                duration: None,
+                steps: None,
+            }),
+            differences: None,
+        };
+    }
+
+    // Run candidate independently
+    let cand_exec = execute_scenario_with_effects(
+        scen,
+        (ctx.cand_profile, ctx.defaults, ctx.cand_effects),
+        ctx.run_id,
+        ctx.opts,
+    )
+    .await;
+
+    let cand_side = SideReport {
+        status: cand_exec.raw_status,
+        primary_status: Some(cand_exec.primary_status),
+        teardown_status: Some(cand_exec.teardown_status),
+        duration: Some(cand_exec.duration),
+        steps: Some(cand_exec.steps),
+    };
+
+    let (top_status, top_code, diffs_opt) = match cand_exec.raw_status {
+        RawScenarioStatus::Fail => (
+            GateScenarioStatus::Fail,
+            Some(DiagnosticCode::CandidateContractFailed),
+            None,
+        ),
+        RawScenarioStatus::Error | RawScenarioStatus::NotRun => (
+            GateScenarioStatus::Error,
+            Some(DiagnosticCode::CandidateExecutionError),
+            None,
+        ),
+        RawScenarioStatus::Pass => {
+            let mut diffs = Vec::new();
+            for step in &scen.steps {
+                for sel in &step.diff {
+                    let key = (step.id.clone(), sel.projection_key());
+                    let ref_val = ref_exec.projections.get(&key).and_then(Option::as_ref);
+                    let cand_val = cand_exec.projections.get(&key).and_then(Option::as_ref);
+
+                    let diff_code = match (ref_val, cand_val) {
+                        (None, None) => Some(DiagnosticCode::ProjectionMissingBoth),
+                        (Some(rv), Some(cv)) if rv == cv => None,
+                        _ => Some(DiagnosticCode::BehaviorDifference),
+                    };
+
+                    if let Some(code) = diff_code {
+                        let safe_unredacted = sel.is_status();
+                        let redact = ctx.redact_values && !safe_unredacted;
+                        diffs.push(DifferenceEvidence {
+                            step_id: step.id.clone(),
+                            region: sel.region_name().to_string(),
+                            path: sel.display_path(),
+                            code,
+                            reference: TypedValueEvidence::from_optional_value(
+                                ref_val,
+                                redact,
+                                ctx.combined_secrets,
+                            ),
+                            candidate: TypedValueEvidence::from_optional_value(
+                                cand_val,
+                                redact,
+                                ctx.combined_secrets,
+                            ),
+                        });
+                    }
+                }
+
+                for (e_idx, eff_chk) in step.effects.iter().enumerate() {
+                    for jp in &eff_chk.diff {
+                        let key = (
+                            step.id.clone(),
+                            effect_projection_key(e_idx, &eff_chk.effect, jp),
+                        );
+                        let ref_val = ref_exec.projections.get(&key).and_then(Option::as_ref);
+                        let cand_val = cand_exec.projections.get(&key).and_then(Option::as_ref);
+
+                        let diff_code = match (ref_val, cand_val) {
+                            (None, None) => Some(DiagnosticCode::ProjectionMissingBoth),
+                            (Some(rv), Some(cv)) if rv == cv => None,
+                            _ => Some(DiagnosticCode::BehaviorDifference),
+                        };
+
+                        if let Some(code) = diff_code {
+                            diffs.push(DifferenceEvidence {
+                                step_id: step.id.clone(),
+                                region: "effects".to_string(),
+                                path: format!("{}:{}", eff_chk.effect, jp.as_str()),
+                                code,
+                                reference: TypedValueEvidence::from_optional_value(
+                                    ref_val,
+                                    ctx.redact_values,
+                                    ctx.combined_secrets,
+                                ),
+                                candidate: TypedValueEvidence::from_optional_value(
+                                    cand_val,
+                                    ctx.redact_values,
+                                    ctx.combined_secrets,
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
+            if diffs.is_empty() {
+                (GateScenarioStatus::Pass, None, None)
+            } else {
+                let first_code = diffs[0].code;
+                (GateScenarioStatus::Fail, Some(first_code), Some(diffs))
+            }
+        }
+    };
+
+    ScenarioReport {
+        spec_id: scen.metadata.id.clone(),
+        spec_digest: scen.digest.clone(),
+        complexity: scen.metadata.complexity,
+        raw_status: None,
+        status: top_status,
+        primary_status: None,
+        teardown_status: None,
+        code: top_code,
+        duration: scen_start.elapsed().as_millis() as u64,
+        waiver: None,
+        steps: None,
+        reference: Some(ref_side),
+        candidate: Some(cand_side),
+        differences: diffs_opt,
     }
 }
 

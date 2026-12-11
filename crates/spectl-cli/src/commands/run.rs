@@ -4,7 +4,9 @@ use crate::reporter::emit_report;
 use spectl_core::compiler::load_and_compile_project;
 use spectl_core::error::{Diagnostic, DiagnosticCode, ExitCode};
 use spectl_core::profile::resolve_profile_for_scenarios;
-use spectl_core::runner::{RunOptions, preflight_invalid_report, run_suite};
+use spectl_core::runner::{
+    RunOptions, preflight_invalid_report, run_suite, validate_parallel_options,
+};
 use std::path::Path;
 
 pub async fn execute_run(config_path: &Path, args: RunArgs) -> i32 {
@@ -109,11 +111,29 @@ pub async fn execute_run(config_path: &Path, args: RunArgs) -> i32 {
             }
         };
 
+    if let Err(diags) = validate_parallel_options(&resolved_profile, args.jobs) {
+        return emit_report(
+            &preflight_invalid_report(
+                "run",
+                Some(args.profile),
+                None,
+                None,
+                args.require_all_pass,
+                diags,
+                ExitCode::Invalid,
+            ),
+            args.format,
+            args.output.as_deref(),
+            &protected,
+        );
+    }
+
     let opts = RunOptions {
         show_values: args.show_values,
         force_redact_values: args.redact_values,
         require_all_pass: args.require_all_pass,
         capture_projections: false,
+        jobs: args.jobs,
         cancel_flag: spawn_ctrlc_listener(),
     };
 

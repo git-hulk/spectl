@@ -5,7 +5,7 @@ use spectl_core::compiler::load_and_compile_project;
 use spectl_core::diff::{diff_suite, validate_diff_preflight};
 use spectl_core::error::{Diagnostic, DiagnosticCode, ExitCode};
 use spectl_core::profile::resolve_profile_for_scenarios;
-use spectl_core::runner::{RunOptions, preflight_invalid_report};
+use spectl_core::runner::{RunOptions, preflight_invalid_report, validate_parallel_options};
 use std::path::Path;
 
 pub async fn execute_diff(config_path: &Path, args: DiffArgs) -> i32 {
@@ -150,11 +150,38 @@ pub async fn execute_diff(config_path: &Path, args: DiffArgs) -> i32 {
         );
     }
 
+    let mut parallel_diags = Vec::new();
+    if let Err(mut d) = validate_parallel_options(&ref_resolved, args.jobs) {
+        parallel_diags.append(&mut d);
+    }
+    if args.jobs > 0
+        && let Err(mut d) = validate_parallel_options(&cand_resolved, args.jobs)
+    {
+        parallel_diags.append(&mut d);
+    }
+    if !parallel_diags.is_empty() {
+        return emit_report(
+            &preflight_invalid_report(
+                "diff",
+                None,
+                Some(args.reference),
+                Some(args.candidate),
+                false,
+                parallel_diags,
+                ExitCode::Invalid,
+            ),
+            args.format,
+            args.output.as_deref(),
+            &protected,
+        );
+    }
+
     let opts = RunOptions {
         show_values: args.show_values,
         force_redact_values: args.redact_values,
         require_all_pass: false,
         capture_projections: true,
+        jobs: args.jobs,
         cancel_flag: spawn_ctrlc_listener(),
     };
 
