@@ -5,7 +5,9 @@ use crate::error::DiagnosticCode;
 use crate::model::{GraphqlErrorsPolicy, GraphqlRequestPlan, ResponseMode};
 use crate::parser::{MAX_NESTING_DEPTH, parse_json_strict};
 use crate::profile::ResolvedService;
-use crate::transport::{RawHttpRequest, RawHttpResponse, TransportError};
+use crate::transport::{
+    DecompressError, RawHttpRequest, RawHttpResponse, TransportError, decompress_response_body,
+};
 use crate::value::SpecValue;
 use std::collections::BTreeMap;
 
@@ -72,23 +74,27 @@ pub fn decode_graphql_response(
     errors_policy: GraphqlErrorsPolicy,
     max_response_bytes: usize,
 ) -> AdapterDecodeOutcome {
-    if let Some(encodings) = raw.headers.get("content-encoding") {
-        let non_identity = encodings.iter().any(|opt| match opt {
-            None => true,
-            Some(s) => !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("identity"),
-        });
-        if non_identity {
+    let body_bytes = match decompress_response_body(&raw.headers, raw.body, max_response_bytes) {
+        Ok(b) => b,
+        Err(DecompressError::ResponseTooLarge(message)) => {
+            return AdapterDecodeOutcome::ExecutionError {
+                http_status: raw.status,
+                duration: raw.duration,
+                code: DiagnosticCode::ResponseTooLarge,
+                message,
+            };
+        }
+        Err(DecompressError::InvalidEncoding(message)) => {
             return AdapterDecodeOutcome::ContractFailure {
                 http_status: raw.status,
                 duration: raw.duration,
                 code: DiagnosticCode::ResponseModeMismatch,
-                message: "non-identity Content-Encoding is not supported in Phase 1 (§6.2)"
-                    .to_string(),
+                message,
             };
         }
-    }
+    };
 
-    if raw.body.is_empty() || !has_graphql_media_type(&raw.headers) {
+    if body_bytes.is_empty() || !has_graphql_media_type(&raw.headers) {
         return AdapterDecodeOutcome::ContractFailure {
             http_status: raw.status,
             duration: raw.duration,
@@ -97,7 +103,7 @@ pub fn decode_graphql_response(
         };
     }
 
-    let parsed = match parse_json_strict(&raw.body, max_response_bytes, MAX_NESTING_DEPTH) {
+    let parsed = match parse_json_strict(&body_bytes, max_response_bytes, MAX_NESTING_DEPTH) {
         Ok(v) => v,
         Err(pe) => {
             return AdapterDecodeOutcome::ContractFailure {
