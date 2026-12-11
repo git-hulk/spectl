@@ -14,7 +14,10 @@ use crate::model::{
     StepOperation, StepPhase,
 };
 use crate::profile::{ResolvedProfile, ResolvedResetHook};
-use crate::script::{ScriptExecContext, execute_script_step};
+use crate::script::{
+    ScriptExecContext, execute_script_step, run_profile_setup, run_profile_teardown,
+    start_managed_services, stop_managed_services,
+};
 use crate::transport::{HttpTransport, RawHttpRequest};
 use crate::value::SpecValue;
 use chrono::Utc;
@@ -88,52 +91,102 @@ pub async fn run_suite(
     let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let suite_start = Instant::now();
     let mut scenario_reports = Vec::with_capacity(scenarios.len());
+    let mut diagnostics = Vec::new();
     let mut interrupted = false;
 
-    for (idx, scen) in scenarios.iter().enumerate() {
+    let mut setup_entered = false;
+    let mut service_guards = Vec::new();
+    let mut startup_failed = false;
+
+    if !scenarios.is_empty() {
         if options.cancel_flag.load(Ordering::SeqCst) {
             interrupted = true;
-            for rem in &scenarios[idx..] {
-                scenario_reports.push(not_run_scenario_report(rem));
+            startup_failed = true;
+        } else {
+            setup_entered = !profile.setup.is_empty() || !profile.teardown.is_empty();
+            if let Err(diag) = run_profile_setup(profile, defaults, &options.cancel_flag).await {
+                interrupted = options.cancel_flag.load(Ordering::SeqCst)
+                    || diag.code == DiagnosticCode::Cancelled;
+                diagnostics.push(diag);
+                startup_failed = true;
             }
-            break;
         }
 
-        let raw_exec = execute_scenario_raw(scen, profile, defaults, &run_id, options).await;
-        if options.cancel_flag.load(Ordering::SeqCst) {
-            interrupted = true;
-        }
-
-        let (gate_status, waiver) =
-            apply_known_failure_gate(scen, &profile.name, &raw_exec, ledger);
-
-        scenario_reports.push(ScenarioReport {
-            spec_id: scen.metadata.id.clone(),
-            spec_digest: scen.digest.clone(),
-            complexity: scen.metadata.complexity,
-            raw_status: Some(raw_exec.raw_status),
-            status: gate_status,
-            primary_status: Some(raw_exec.primary_status),
-            teardown_status: Some(raw_exec.teardown_status),
-            code: None,
-            duration_ms: raw_exec.duration_ms,
-            waiver,
-            steps: Some(raw_exec.steps),
-            reference: None,
-            candidate: None,
-            differences: None,
-        });
-
-        if interrupted {
-            for rem in &scenarios[idx + 1..] {
-                scenario_reports.push(not_run_scenario_report(rem));
+        if !startup_failed {
+            match start_managed_services(profile, defaults, &options.cancel_flag).await {
+                Ok(guards) => service_guards = guards,
+                Err((partial, diag)) => {
+                    service_guards = partial;
+                    interrupted = options.cancel_flag.load(Ordering::SeqCst)
+                        || diag.code == DiagnosticCode::Cancelled;
+                    diagnostics.push(diag);
+                    startup_failed = true;
+                }
             }
-            break;
         }
     }
 
+    if startup_failed {
+        for scen in scenarios {
+            scenario_reports.push(not_run_scenario_report(scen));
+        }
+    } else {
+        for (idx, scen) in scenarios.iter().enumerate() {
+            if options.cancel_flag.load(Ordering::SeqCst) {
+                interrupted = true;
+                for rem in &scenarios[idx..] {
+                    scenario_reports.push(not_run_scenario_report(rem));
+                }
+                break;
+            }
+
+            let raw_exec = execute_scenario_raw(scen, profile, defaults, &run_id, options).await;
+            if options.cancel_flag.load(Ordering::SeqCst) {
+                interrupted = true;
+            }
+
+            let (gate_status, waiver) =
+                apply_known_failure_gate(scen, &profile.name, &raw_exec, ledger);
+
+            scenario_reports.push(ScenarioReport {
+                spec_id: scen.metadata.id.clone(),
+                spec_digest: scen.digest.clone(),
+                complexity: scen.metadata.complexity,
+                raw_status: Some(raw_exec.raw_status),
+                status: gate_status,
+                primary_status: Some(raw_exec.primary_status),
+                teardown_status: Some(raw_exec.teardown_status),
+                code: None,
+                duration_ms: raw_exec.duration_ms,
+                waiver,
+                steps: Some(raw_exec.steps),
+                reference: None,
+                candidate: None,
+                differences: None,
+            });
+
+            if interrupted {
+                for rem in &scenarios[idx + 1..] {
+                    scenario_reports.push(not_run_scenario_report(rem));
+                }
+                break;
+            }
+        }
+    }
+
+    stop_managed_services(service_guards).await;
+    if setup_entered {
+        diagnostics.extend(run_profile_teardown(profile, defaults).await);
+    }
+
     let summary = compute_summary(scenarios.len(), &scenario_reports);
-    let exit_code = compute_run_exit_code(&summary, interrupted, options.require_all_pass);
+    let mut exit_code = compute_run_exit_code(&summary, interrupted, options.require_all_pass);
+    if !interrupted
+        && !diagnostics.is_empty()
+        && matches!(exit_code, ExitCode::Success | ExitCode::FailureGate)
+    {
+        exit_code = ExitCode::RuntimeError;
+    }
 
     Report {
         api_version: "spectl/v1alpha1".to_string(),
@@ -152,7 +205,7 @@ pub async fn run_suite(
         require_all_pass: options.require_all_pass,
         summary,
         scenarios: scenario_reports,
-        diagnostics: Vec::new(),
+        diagnostics,
         exit_code: exit_code.as_i32(),
     }
 }

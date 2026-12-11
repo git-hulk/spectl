@@ -22,7 +22,7 @@ Reusing the `env_clear()` process-group sandbox introduced in [setup-teardown-sc
 | --- | --- | --- |
 | Configuration attachment & single-process siblings | Attach daemon scripts to `services.<name>.script`; if a selected scenario binds to an unmanaged service (e.g., `order-graphql` at `http://127.0.0.1:18080/graphql`) whose `(scheme, host, port)` matches a sibling service in the same profile that declares `script` (e.g., `order-api` at `http://127.0.0.1:18080`), automatically start that sibling daemon; reject two `script` blocks on the same `(scheme, host, port)` within one profile | Keeps vocabulary minimal without inventing a separate `daemons` concept, while supporting servers that expose REST and GraphQL on a single port and catching port collisions statically. A standalone `daemons` section would only win if background processes had no corresponding `services.<name>` URL at all (which `profile.setup` / `teardown` already covers for external dependencies). |
 | Readiness probe & early-exit fast failure | Default to polling TCP connect on `baseUrl` `host:port` every `100ms` up to `30000ms`; optionally poll HTTP `GET` on `baseUrl + ready.path` expecting `ready.expectedStatus` (default `200`); abort polling immediately with `SERVICE_START_FAILED` if `child.try_wait()` observes premature process exit | `30000ms` accommodates cold incremental builds (`go run` / `cargo run`), TCP probing works for services without dedicated health routes, and checking `try_wait()` on every poll avoids wasting 30 seconds when a server crashes on startup. |
-| Port occupation (`reuseExisting`) | Default `reuseExisting: false`: probe readiness once before spawning `service.script`, and fail immediately with `SERVICE_START_FAILED` if the endpoint is already responding; when `reuseExisting: true`, skip spawning if already ready and leave the external process untouched on exit | Defaulting to `false` prevents CI gates and `spectl diff` runs from silently testing a forgotten background binary instead of the candidate build; opting into `true` on a `local` profile preserves fast IDE debugger workflows without killing the developer's server. |
+| Port occupation (`reuseExisting`) | Default `reuseExisting: false`: check TCP port occupation on `baseUrl` `host:port` before spawning `service.script`, and fail immediately with `SERVICE_START_FAILED` if a listener is already accepting connections; when `reuseExisting: true`, run the configured `ready` probe before spawning, skip spawning if already ready, and leave the external process untouched on exit | Defaulting to `false` prevents CI gates and `spectl diff` runs from silently testing a forgotten background binary instead of the candidate build; opting into `true` on a `local` profile preserves fast IDE debugger workflows without killing the developer's server. |
 | Reverse-order cleanup guarantee | Always stop spawned service process groups (`killpg(pgid, SIGKILL)`) before running `profile.teardown`, even when a later `service.script` fails readiness, scenarios fail, or `Ctrl-C` interrupts execution | Guarantees that temporary datastores or containers created in `profile.setup` are torn down only after the application servers connected to them have terminated, preventing locked resources and leaked ports. |
 | `spectl diff` lifecycle | Start `reference` and `candidate` profile setups and needed service daemons once before the scenario loop (validated non-overlapping `host:port`), run all selected scenarios, and tear down `candidate` then `reference` on completion | Starting daemons once per `diff` suite avoids restarting servers on every scenario while preserving host-level isolation enforced by `validate_diff_preflight`. |
 
@@ -39,10 +39,10 @@ sequenceDiagram
   CLI->>Hook: "Execute profile.setup[*] one-shot scripts sequentially (exitCode == 0)"
   loop "Each needed managed service (including same-origin siblings)"
     CLI->>Sup: "Acquire service(baseUrl, script, ready, reuseExisting)"
-    Sup->>Net: "Initial readiness probe (TCP or HTTP GET)"
+    Sup->>Net: "Pre-spawn check (ready probe if reuseExisting, else TCP port occupation)"
     alt "Already ready and reuseExisting == true"
       Sup-->>CLI: "Mark external (reused, do not kill on exit)"
-    else "Already ready and reuseExisting == false"
+    else "TCP port already occupied and reuseExisting == false"
       Sup-->>CLI: "Return SERVICE_START_FAILED (port already in use)"
     else "Not ready"
       Sup->>Svc: "env_clear(), inject base env + profile.env + script.env, spawn process_group(0)"
@@ -149,7 +149,7 @@ Field specifications and static/runtime constraints:
 #### 3.2 Diagnostics and Report Behavior
 
 - Add two `DiagnosticCode` variants:
-  - `PROFILE_HOOK_FAILED`: a `profile.setup` or `profile.teardown` script failed, timed out, or was cancelled.
+  - `PROFILE_HOOK_FAILED`: a `profile.setup` or `profile.teardown` script failed to spawn, exited non-zero, or timed out (user `Ctrl-C` cancellation emits `CANCELLED`).
   - `SERVICE_START_FAILED`: a managed `service.script` found its endpoint already occupied under `reuseExisting: false`, failed to spawn, exited before becoming ready, or exceeded `ready.timeoutMs` (including masked, 4 KiB-bounded `stderr`/`stdout` output).
 - Suite-level hook or service startup failures set `Report.exitCode = 3` (`130` if interrupted by `Ctrl-C`), append structured `Diagnostic` entries to `Report.diagnostics`, mark unexecuted selected scenarios as `NOT_RUN`, and still execute reverse-order service shutdown and `profile.teardown` (appending any `profile.teardown` failures to `Report.diagnostics` and upgrading an otherwise-`0`/`1` suite exit code to `3`).
 - `spectl validate` and `spectl lint` remain 100% offline and never spawn `profile.setup`, `service.script`, or `profile.teardown`. `spectl lint` treats a service `A` with `script` as used whenever a same-origin sibling service `B` is used by any scenario, avoiding false `UNUSED_SERVICE` warnings on single-binary REST+GraphQL configs.

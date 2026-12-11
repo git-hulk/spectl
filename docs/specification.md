@@ -69,3 +69,15 @@ Every decoded HTTP or GraphQL response separates transport metadata (`status`, `
   - Singular JSONPath queries unwrap the matched node; non-singular wildcard/slice/filter/descendant queries evaluate against the matched nodelist array.
   - Supported operators: `eq`, `neq`, `one_of`, `exists`, `not_exists`, `contains`, `length`, `gt`, `gte`, `lt`, `lte`.
   - GraphQL steps validate the GraphQL envelope (`data` / non-empty `errors`) and enforce `errors: none` (default), `errors: required` (requires a non-`exists` body assertion under `$.errors`), or `errors: allowed` (requires a body assertion under `$.data` or `$.errors`).
+
+## Profile Lifecycle Hooks & Managed Service Daemons (`Config`)
+
+Profiles in `spectl.config.yaml` (`kind: Config`) can optionally manage one-shot suite lifecycle hooks and target service daemons so `spectl run` and `spectl diff` operate as single-command hermetic loops:
+
+- **`profiles.<profile>.setup` and `profiles.<profile>.teardown`**: Ordered arrays of `{id, script, timeoutMs?}` one-shot scripts (`capture` is not used at profile scope; `timeoutMs` defaults to `defaults.stepTimeoutMs` and permits values up to `600000` ms for builds or schema migrations).
+- **`profiles.<profile>.services.<name>.script`**, **`ready`**, and **`reuseExisting`**:
+  - `script` (`{shell?, workingDir?, env?, run}`) runs a foreground service daemon in an isolated process group (`process_group(0)`).
+  - `ready` (`{path?, expectedStatus?, timeoutMs?, intervalMs?}`) polls TCP connect on `baseUrl` `host:port` by default (every `100` ms up to `30000` ms), or sends `HTTP GET` to `baseUrl + ready.path` expecting `expectedStatus` (default `[200]`). Premature daemon exit fails immediately with `SERVICE_START_FAILED` without waiting for `timeoutMs`.
+  - `reuseExisting` (boolean, default `false`): when `false`, pre-existing TCP listeners on `host:port` fail fast with `SERVICE_START_FAILED` (exit `3`); when `true`, an already-ready external server is reused and left running on exit.
+  - **Same-origin sibling activation**: When a selected scenario binds to an unmanaged service sharing `(scheme, host, port)` with a sibling service in the same profile that declares `script` (for example, a single binary serving REST at `http://127.0.0.1:18080` and GraphQL at `http://127.0.0.1:18080/graphql`), `spectl` automatically starts the sibling daemon. Declaring `script` on two services with the same `(scheme, host, port)` in one profile is rejected (`INVALID_PROFILE`).
+- **Stack execution order**: `profile.setup -> service.script start (+ ready) -> selected Scenarios -> service.script stop (killpg SIGKILL) -> profile.teardown` (symmetric across `reference` and `candidate` in `spectl diff`), with reverse cleanup guaranteed on failure or `Ctrl-C`. `spectl validate` and `spectl lint` remain strictly offline and never execute scripts.
