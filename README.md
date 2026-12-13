@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/git-hulk/spectl/actions/workflows/ci.yml/badge.svg)](https://github.com/git-hulk/spectl/actions/workflows/ci.yml)
 
+<img src="assets/logo.png" width="100">
+
 ----
 
 `spectl` is a local-first, language-agnostic external API specification engine and
