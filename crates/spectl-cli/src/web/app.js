@@ -236,6 +236,7 @@ function makeLanes() {
     rows.push({
       id: rows.length,
       stage,
+      stageLabel: esc(title(stage.name)),
       role: role.name,
       column,
       name: esc(name),
@@ -357,7 +358,7 @@ function timeline() {
       </button></div>`
   }
   function lane(l) {
-    const name = `<span class="name"><span><b>${esc(title(l.stage.name))}</b><small>${agent(l.stage, l.role, true) || esc(l.role)}</small></span></span>${badge(...l.status)}`
+    const name = `<span class="name"><span><b>${l.stageLabel}</b><small>${agent(l.stage, l.role, true) || esc(l.role)}</small></span></span>${badge(...l.status)}`
     const label = l.last
       ? button('pick-' + l.last.key, name, '', 'identity')
       : `<div class="identity">${name}</div>`
@@ -436,9 +437,9 @@ function graph() {
     const stage = active ? task.stages.find((s) => s.name === p.stage) : l.stage
     const role = active ? p.role : l.role
     const sub = l.shard && p ? `${small ? 'R' : 'Round '}${p.round} · ${status}` : status
-    const style = `style="--x:${l.x}%;--y:${l.y}%;width:${small ? 93 / wide : Math.min(19.6, 77 / count)}%" title="${l.name} · ${esc(role)} · ${sub}"`
+    const style = `style="--x:${l.x}%;--y:${l.y}%;width:${small ? 93 / wide : Math.min(19.6, 77 / count)}%" title="${l.stageLabel} · ${esc(role)} · ${sub}"`
     const classes = `vertex ${cls} ${l.shard ? 'shard' : ''}`
-    const content = `<span><b>${l.name}</b>${agent(stage, role, true)}
+    const content = `<span><b>${l.stageLabel}</b>${agent(stage, role, true)}
       <small>${icon(glyph)}${sub}</small></span>`
     return p
       ? button('pick-' + p.key, content, '', classes, `${style} aria-pressed="${focus === l}"`)
