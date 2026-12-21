@@ -3,6 +3,7 @@ pub mod init;
 pub mod inspect;
 pub mod next;
 pub mod run;
+pub mod workflow;
 
 use crate::cli::{Cli, Commands};
 use crate::reporter::ProtectedProjectPaths;
@@ -36,6 +37,7 @@ pub async fn dispatch(cli: Cli) -> i32 {
         Commands::Run(args) => run::execute_run(&cli.config, args).await,
         Commands::Diff(args) => diff::execute_diff(&cli.config, args).await,
         Commands::Next(args) => next::execute_next(args),
+        Commands::Workflow(args) => workflow::execute_workflow(&cli.config, args),
     }
 }
 
