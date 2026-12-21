@@ -232,7 +232,22 @@ pub(crate) async fn run_review_turn(
     req: &AgentTurnRequest<'_>,
 ) -> Result<ReviewVerdict, AgentCallError> {
     let val = invoke_agent_json(req).await?;
-    let json_val = val.to_serde_json();
+    let mut json_val = val.to_serde_json();
+    if req.role.spec.command.is_none() && req.role.spec.runtime == RuntimeKind::Claude {
+        if json_val["type"] != "result"
+            || json_val["is_error"] == true
+            || json_val["structured_output"].is_null()
+        {
+            return Err(AgentCallError::Diagnostic(vec![WorkflowDiagnostic::new(
+                WorkflowDiagnosticCode::AgentOutputInvalid,
+                format!(
+                    "role '{}' returned no structured review verdict",
+                    req.role.name
+                ),
+            )]));
+        }
+        json_val = json_val["structured_output"].take();
+    }
     validate_serde_workflow_schema(
         WorkflowSchemaKind::ReviewVerdict,
         &json_val,
@@ -526,7 +541,13 @@ fn prepare_builtin_runtime_command(
     let mut cmd = match runtime {
         RuntimeKind::Claude => {
             let mut c = Command::new("claude");
-            c.args(["-p", "--output-format", "text"]);
+            c.arg("-p");
+            if stage_kind == StageKind::Review {
+                c.args(["--output-format", "json", "--json-schema"])
+                    .arg(crate::schema::claude_review_schema());
+            } else {
+                c.args(["--output-format", "text"]);
+            }
             if stage_kind != StageKind::Implement {
                 c.args(["--permission-mode", "plan"]);
             }
@@ -594,9 +615,15 @@ fn build_stdin_payload(req: &AgentTurnRequest<'_>, skills: &[(String, String)]) 
     }
     prompt.push_str("\n\nContext JSON:\n");
     prompt.push_str(&serde_json::to_string_pretty(req.context).unwrap_or_default());
-    prompt.push_str(
-        "\n\nRespond ONLY with a single raw JSON object matching the required output schema.\n",
-    );
+    if req.role.spec.runtime == RuntimeKind::Claude && req.stage_kind == StageKind::Review {
+        prompt.push_str(
+            "\n\nReturn the ReviewVerdict via StructuredOutput, including rejected reviews.\n",
+        );
+    } else {
+        prompt.push_str(
+            "\n\nRespond ONLY with a single raw JSON object matching the required output schema.\n",
+        );
+    }
     prompt.into_bytes()
 }
 

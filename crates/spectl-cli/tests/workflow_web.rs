@@ -424,3 +424,82 @@ async fn guardrail_failure_rejects_the_active_shard() {
         workflow
     );
 }
+
+#[test]
+fn claude_review_uses_a_validated_structured_verdict() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let workflow = WORKFLOW
+        .replace(
+            "  reviewer:\n",
+            "  design: { runtime: claude }\n  reviewer:\n",
+        )
+        .replace("roles: [reviewer]", "roles: [design]")
+        .replace("defaults:\n", "defaults:\n  maxRounds: 1\n");
+    fs::write(root.join("workflows.yaml"), workflow).unwrap();
+    git(root, &["commit", "-am", "Use Claude for review"]);
+
+    let claude = temp.path().join("claude");
+    fs::write(
+        &claude,
+        r#"#!/bin/sh
+cat >/dev/null
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --json-schema ]; then
+    printf '%s' "$2" > "$0.schema"
+    cat "$0.json"
+    exit 0
+  fi
+  shift
+done
+echo '{"type":"result","result":"I finished the read-only review."}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |verdict: Value| {
+        let event = json!({
+            "type": "result", "result": "I've finished the read-only review.",
+            "structured_output": verdict
+        });
+        fs::write(claude.with_extension("json"), event.to_string()).unwrap();
+        cli(root)
+            .env("PATH", format!("{}:/usr/bin:/bin", temp.path().display()))
+            .args([
+                "run",
+                "--type",
+                "feature",
+                "--goal",
+                "Update data",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap()
+    };
+
+    let invalid = run(json!({"approved": true, "findings": []}));
+    let status: Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert_eq!(status["diagnostics"][0]["code"], "AGENT_OUTPUT_INVALID");
+    let rejected = run(json!({
+        "approved": false, "verificationNote": "Missing update",
+        "findings": [{"severity":"P1","file":"src/data","title":"Missing","detail":"Update data"}]
+    }));
+    let status: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(status["state"], "FAST_FAIL");
+    let verdict = json!({"approved": true, "findings": [], "verificationNote": "Checked"});
+    let valid = run(verdict.clone());
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stdout)
+    );
+    let schema: Value =
+        serde_json::from_slice(&fs::read(claude.with_extension("schema")).unwrap()).unwrap();
+    assert!(schema.get("$schema").is_none());
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    assert!(validator.is_valid(&verdict));
+    assert!(!validator.is_valid(&json!({"summary": "not a verdict"})));
+}

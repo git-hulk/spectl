@@ -20,7 +20,7 @@ roles:
     description: "Synthesize research evidence, define cross-module contracts, and decompose implementation shards"
   backend:
     runtime: codex
-    writablePaths: ["crates/**"]
+    writablePaths: ["crates/**", "docs/design/workflow-web.md"]
   design:
     description: "Review module orthogonality, minimal public surface area, and adherence to design contracts"
   correctness:

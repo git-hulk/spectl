@@ -19,6 +19,15 @@ pub(crate) enum WorkflowSchemaKind {
     WorkflowStatus,
 }
 
+pub(crate) fn claude_review_schema() -> String {
+    let mut schema: serde_json::Value = serde_json::from_str(FLOW_AGENT_IO_SCHEMA_RAW)
+        .expect("embedded agent schema must be valid JSON");
+    // Claude needs a standalone object, without the other agent types or the dialect URI.
+    let mut verdict = schema["$defs"]["reviewVerdict"].take();
+    verdict["properties"]["findings"]["items"] = schema["$defs"]["reviewFinding"].take();
+    verdict.to_string()
+}
+
 fn build_sub_validator(raw: &str, target_ref: Option<&str>) -> jsonschema::Validator {
     let mut schema_json: serde_json::Value =
         serde_json::from_str(raw).expect("embedded workflow JSON Schema must be valid JSON");
