@@ -10,6 +10,12 @@ pub enum WorkflowDiagnosticCode {
     UnknownWorkflow,
     UnknownRole,
     StageCycle,
+    PlanOverlap,
+    GuardrailViolation,
+    ScopeViolation,
+    WorktreeError,
+    ProfileHookFailed,
+    ServiceStartFailed,
 }
 
 impl WorkflowDiagnosticCode {
@@ -20,6 +26,12 @@ impl WorkflowDiagnosticCode {
             Self::UnknownWorkflow => "UNKNOWN_WORKFLOW",
             Self::UnknownRole => "UNKNOWN_ROLE",
             Self::StageCycle => "STAGE_CYCLE",
+            Self::PlanOverlap => "PLAN_OVERLAP",
+            Self::GuardrailViolation => "GUARDRAIL_VIOLATION",
+            Self::ScopeViolation => "SCOPE_VIOLATION",
+            Self::WorktreeError => "WORKTREE_ERROR",
+            Self::ProfileHookFailed => "PROFILE_HOOK_FAILED",
+            Self::ServiceStartFailed => "SERVICE_START_FAILED",
         }
     }
 }

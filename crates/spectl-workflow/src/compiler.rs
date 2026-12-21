@@ -3,7 +3,7 @@ use crate::model::{
     CompiledStage, CompiledWorkflow, CompiledWorkflows, ExecutionMode, RoleSpec, RuntimeKind,
     StageKind, StageRoleBinding, WorkflowDefaults,
 };
-use crate::schema::validate_workflows_schema;
+use crate::schema::{WorkflowSchemaKind, validate_workflow_schema};
 use spectl_core::compiler::sha256_prefixed;
 use spectl_core::loader::{MAX_DOCUMENT_BYTES, read_bounded_file};
 use spectl_core::model::{ConfigScriptConfig, ProfileHookConfig, ScriptShell, StringOrEnv};
@@ -75,7 +75,7 @@ pub(crate) fn compile_workflows_document(
     display_file: &str,
     raw_bytes: &[u8],
 ) -> Result<CompiledWorkflows, Vec<WorkflowDiagnostic>> {
-    validate_workflows_schema(val, display_file)?;
+    validate_workflow_schema(WorkflowSchemaKind::Workflows, val, display_file)?;
     let obj = val.as_object().expect("validated object");
     let mut diags = Vec::new();
 
@@ -832,7 +832,7 @@ fn parse_string_or_env(val: &SpecValue) -> StringOrEnv {
     }
 }
 
-fn validate_relative_glob(raw: &str, field_name: &str) -> Result<(), String> {
+pub(crate) fn validate_relative_glob(raw: &str, field_name: &str) -> Result<(), String> {
     let p = Path::new(raw);
     if p.is_absolute()
         || p.components().any(|c| {

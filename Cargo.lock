@@ -1650,10 +1650,15 @@ dependencies = [
 name = "spectl-workflow"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "jsonschema",
+ "libc",
  "serde",
  "serde_json",
+ "sha2",
  "spectl-core",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
