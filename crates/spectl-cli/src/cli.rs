@@ -199,6 +199,24 @@ pub enum WorkflowCommands {
     Run(WorkflowRunCliArgs),
     /// Inspect live stage, role, and round status of the active or latest workflow run
     Status(WorkflowStatusCliArgs),
+    /// Inspect available local agent runtimes and their authentication status
+    Runtime(WorkflowRuntimeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WorkflowRuntimeArgs {
+    #[command(subcommand)]
+    pub command: WorkflowRuntimeCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkflowRuntimeCommands {
+    /// Detect available agent runtimes, versions, and login status
+    List {
+        /// Output format
+        #[arg(long, value_enum, default_value_t = TextOrJsonFormat::Console)]
+        format: TextOrJsonFormat,
+    },
 }
 
 #[derive(Debug, Args)]
