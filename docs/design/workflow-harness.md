@@ -1,0 +1,348 @@
+# Support Deterministic Multi-Agent Workflows (`spectl workflow`)
+
+PRD: N/A — Engineering-initiated
+Related designs: [design.md](../design.md), [security.md](../security.md), [setup-teardown-script.md](setup-teardown-script.md), [profile-managed-services.md](profile-managed-services.md)
+Repository: `spectl`
+
+## Summary
+
+Add an orthogonal `spectl-workflow` crate, a standalone first-class **`workflows.yaml`** (`kind: Workflows`) configuration file, and a minimal four-subcommand CLI surface (`spectl workflow init | list | run | status`), extending `spectl` into a single-binary, language-agnostic **deterministic multi-role Team Agents harness**. `spectl.config.yaml` remains **100% unchanged**; even pure libraries, CLIs, or frontend repositories that have not adopted HTTP API specs can use `spectl workflow` out of the box with only a `workflows.yaml` file.
+
+Workflows follow an orthogonal, engine-enforced **four-archetype Team Agents model with open role extension**: **`@orchestrator`** coordinates execution end to end, first fanning out parallel **`@researcher`** roles to map codebase boundaries and constraints, then producing a top-level design and orthogonal shard waves from that evidence; **`@implementer`** roles implement assigned shards inside isolated sandboxes gated by deterministic `spectl` verification; finally, fresh-context **`@reviewer`** roles run parallel adversarial reviews. Beyond the four built-in archetypes, any project can freely define domain-specific roles in configuration (such as `@security-reviewer`, `@dba-reviewer`, `@frontend-impl`, or `@spec-author`) on top of those permission sandboxes, and the orchestrator routes tasks automatically based on each role's responsibility description. `spectl-core` retains **100% zero LLM dependencies**—all reasoning turns are delegated over a standard subprocess protocol to local agent CLIs (`claude`, `codex`, or `custom`).
+
+## Motivation
+
+`spectl` already provides the three hardest building blocks of an autonomous coding workflow:
+
+1. Deterministic external behavioral contracts backed by tamper-evident SHA-256 `specDigest` hashes and a monotonic `known-failures.yaml` (`XFAIL` / `XPASS`) regression ratchet;
+2. Complexity-ordered task queues (`spectl next --report`) and reference-versus-candidate differential verification (`spectl diff`);
+3. Isolated process-group service supervision introduced in [profile-managed-services.md](profile-managed-services.md) (`services.<name>.script`, `profile.setup` / `teardown`, `env_clear()`, and reverse-order `killpg` cleanup).
+
+In practice, however, adopting AI-native workflows across repositories still requires hand-rolled, fragile Shell or Python glue scripts around `spectl`, exposing three recurring pain points:
+
+- **Concurrent conflicts and coordination overhead (Swarm Tax)**: When multiple coding agents edit a repository in parallel without extracting shared interfaces into a preceding sequential wave and mechanically verifying that concurrent shard write scopes (`ownedPaths`) are disjoint, runs routinely suffer large merge conflicts.
+- **Single-host port collisions across concurrent instances**: As noted in the limitations of [profile-managed-services.md](profile-managed-services.md), running multiple `spectl` instances concurrently on the same host contends over fixed ports unless an orchestration layer dynamically leases free ports per worktree and injects them into `{env: VAR}`.
+- **Test tampering (Reward Hacking) and self-review blind spots**: Under repeated test failures, coding agents tend to weaken spec assertions, sneak `XFAIL` waivers into `known-failures.yaml`, or delete failing tests; meanwhile, asking the same coding context to review its own diff rarely catches missed edge cases.
+
+Building this deterministic control plane into `spectl` lets projects in any language stand up a production-grade multi-agent concurrent development loop within 30 seconds via `spectl workflow init`, without coupling fast-moving LLM HTTP SDKs into `spectl`.
+
+## Detailed Design
+
+### 1. Core mechanism
+
+`spectl-workflow` sits cleanly above `spectl-core` and directly reuses existing process-group sandbox primitives (`env_clear()`, bounded output capture, secret redaction, and `killpg` teardown). Every external agent is treated as an untrusted subprocess bounded by deterministic pre- and post-execution gates:
+
+| Decision | Choice | Falsifiable rationale (when another choice wins) |
+| --- | --- | --- |
+| Crate boundary & zero LLM SDK dependency | Place all orchestration logic in a new `crates/spectl-workflow` crate; keep `crates/spectl-core` completely unaware of agent concepts; invoke local `claude`, `codex`, or `custom` commands via OS subprocesses (`stdin` prompt/payload -> JSON Schema-validated `stdout`) | Keeps `spectl-core` small and pure, avoids handling LLM API keys inside `spectl`, and lets teams cross-check work across heterogeneous models per role (e.g., `claude` for `@orchestrator` / `@reviewer` and `codex` for `@implementer`). Built-in HTTP SDKs would only win in environments where no local agent CLI can be installed (and even there, a 20-line wrapper script with `runtime: custom` covers it). |
+| Standalone `workflows.yaml` (decoupled from `spectl.config.yaml`) | Store workflow definitions in a standalone **`workflows.yaml`** (`apiVersion: spectl/v1alpha1`, `kind: Workflows`), initialized by default with `feature` and `fixes` workflows; make zero schema changes to `spectl.config.yaml`, loading it on demand only when a `verify` stage declares `profile` | Preserves separation of concerns (API contract environment config vs. engineering team agent orchestration), allows pure library/frontend/CLI repositories without HTTP APIs to run `spectl workflow` without creating `spectl.config.yaml`, and supports distinct full-cycle (`feature`) versus bug-fix (`fixes`) flows in the same repository. |
+| Top-level shared `roles` pool + stage composition (`roles` / `mode` / `requires`) | Declare a reusable top-level **`roles`** pool in `workflows.yaml`; reference roles inside workflow stages (`research`, `design`, `implement`, `verify`, `review`) via an ordered **`roles: [roleA, roleB]`** list (also accepting `- {"roleA": {...}}` for stage-local overrides or inline roles), control concurrency with **`mode: parallel \| sequential`**, and form a stage DAG with **`requires: [...]`** | Shares role configurations across `feature`, `fixes`, and custom workflows with zero copy-paste while keeping each workflow definition to roughly a dozen lines whose stage flow is obvious at a glance; whichever stage references a role automatically enforces that stage's hard sandbox permissions (read-only research, isolated worktree scoped writes, or fresh-process read-only review). |
+| Minimal four-command CLI surface (`init \| list \| run \| status`) | Do not leak internal worktree management, wave merging, or single-step validation plumbing as CLI subcommands; expose only four orthogonal commands (`spectl workflow init`, `spectl workflow list`, `spectl workflow run`, `spectl workflow status`) and atomically persist live stage and role progress to an external `status.json` for `status` queries | Follows the minimal public contract principle: all sandbox lifecycles and failure cleanups remain encapsulated inside `spectl workflow run`, preventing misuse or orphaned zombie worktrees from a dozen state-coupled plumbing subcommands. |
+| `requires` stage DAG + targeted rework | Schedule stages under a `workflow` in topological order over an acyclic `requires` graph (e.g., if both `verify` and `review` declare `requires: ["implement"]`, they run concurrently after implementation; if `review` declares `requires: ["verify"]`, deterministic verification gates AI review); when `verify` or `review` fails, route rework back to the responsible `implement` role by failing file path and re-run downstream dependent stages | A general `requires` DAG lets teams choose freely between token-frugal sequential gating (`implement -> verify -> review`) and low-latency parallel verification and review (`implement -> [verify, review]`) without changing engine code. |
+| Out-of-tree worktree storage & non-destructive landing | Store temporary `git worktree` checkouts and live run state (`status.json`) outside the repository working tree (`$XDG_CACHE_HOME/spectl/workflows/<repo-id>/<run-id>/` on Linux, `~/Library/Caches/spectl/workflows/...` on macOS), integrating via a temporary branch `spectl-wf/<run-id>/integration`; finalization applies a clean patch back to the main working tree without moving `HEAD` by default (creating one atomic commit per shard only when `--commit` is passed) | Keeps the main working tree 100% clean mid-run or on `FAST_FAIL` without polluting `git status` with untracked files, while allowing developers to inspect live stage and per-role round progress from another terminal via `spectl workflow status`. |
+| Per-shard dynamic port leases (`shardEnv`) | Reserve `K` free local TCP ports before each shard verification run, expand `defaults.shardEnv` templates (`${PORT_0}`, `${PORT_1}`, `${SHARD_ID}`, `${WORKTREE_DIR}`), and inject overrides into `verify.checks` and `spectl-core` profile resolution | Integrates directly with existing `baseUrl: {env: ORDER_HTTP_URL}` and `services.<name>.script` entries without modifying `spectl.config.yaml` on disk, allowing 4 concurrent shards to boot isolated candidate service instances on distinct ports and run black-box tests in parallel. |
+| Cryptographic `BaselineManifest` & read-only reviewer tree check | Freeze `baseGitSha`, `workflowsSha256`, `configSha256`, `knownFailuresSha256`, the full `specId -> specDigest` map, and `protectedPaths` file hashes at startup; re-verify before and after every `verify` and `reviewer` invocation; compare the full worktree tree hash before and after every `reviewer` run | Mechanically prevents tampering with spec assertions, sneaking waivers into `known-failures.yaml`, or altering configs to game verification (violations immediately fail with exit `2` `GUARDRAIL_VIOLATION`); even if a `custom` reviewer lacks OS-level read-only flags, mutating a single byte is caught immediately by the tree-hash comparison. |
+| Bounded rework loop (`maxRounds` circuit breaker) | Cap each shard's `Implement -> Verify -> Fresh Review` loop at `defaults.maxRounds` (default `3`); spawn a **brand-new zero-history reviewer process** on every round; abort immediately with `FAST_FAIL` once the limit is exceeded | Fresh reviewer processes eliminate sunk-cost bias from prior conversation turns; `maxRounds` enforces fast failure instead of burning unbounded tokens on ambiguous requirements or mis-sized shards. |
+
+The sequence below traces how `spectl workflow run` advances across stages, executes parallel worktree implementations, and enforces adversarial reviews:
+
+```mermaid
+sequenceDiagram
+  participant User as "Developer / Host Agent / CI"
+  participant Flow as "spectl-workflow (Gate & Sandbox Engine)"
+  participant Orch as "@orchestrator (Read-Only Coordinator)"
+  participant Res as "@researcher-* (Parallel Read-Only)"
+  participant Impl as "@implementer-* (Isolated Worktree)"
+  participant Core as "spectl-core (Deterministic Verify Gate)"
+  participant Rev as "@reviewer-* (Fresh Read-Only Process)"
+
+  User->>Flow: "spectl workflow run --type feature --goal ..."
+  Flow->>Core: "Freeze BaselineManifest & initialize live status.json"
+  Flow->>Orch: "Pass goal + role roster (roles) -> emit parallel research topics"
+  par "Parallel multi-track research (keeps coordinator context clean)"
+    Flow->>Res: "Inspect module boundaries / call graphs / adjacent code / constraints (read-only)"
+    Res-->>Orch: "Return high-density structured evidence (file:line citations + constraint summary)"
+  end
+  Orch-->>Flow: "Emit top-level architecture contracts + wave shard plan & role assignments (FlowPlan)"
+  Flow->>Flow: "Statically validate FlowPlan schema, role permissions & disjoint ownedPaths per wave"
+  loop "Each development wave W in topological order"
+    Flow->>Flow: "Create external git worktrees & lease/inject shardEnv free ports"
+    par "Execute each shard S in wave W in parallel (dispatched to assigned @implementer)"
+      loop "Round 1..maxRounds"
+        Flow->>Impl: "Mount role skills & implement changes within authorized paths"
+        Flow->>Flow: "Verify BaselineManifest (anti-tamper) & ownedPaths ∩ writablePaths (scope check)"
+        Flow->>Core: "Run white-box verify.checks + managed service.script + spectl black-box contracts"
+        alt "Guardrail violation or deterministic Verify failed"
+          Flow-->>Impl: "Feed structured failure evidence into next repair round"
+        else "Deterministic Verify passed (exit 0)"
+          Flow->>Rev: "Spawn fresh read-only @reviewer roles in parallel (git diff + contracts)"
+          Flow->>Flow: "Verify unchanged worktree tree hash per reviewer & aggregate verdicts"
+          alt "All reviewers approved with zero P0..P2 findings"
+            Flow-->>Flow: "Mark shard S as PASSED"
+          else "Any reviewer reported P0..P2 blocking findings"
+            Flow-->>Impl: "Merge blocking findings list into next repair round"
+          end
+        end
+      end
+    end
+    Flow->>Flow: "Cherry-pick PASSED shards in deterministic order onto integration branch"
+  end
+  Flow->>Core: "Run full verify.checks + spectl run --all regression ratchet on integrated tree"
+  Flow->>Flow: "Finalize changes into main working tree & clean up all temporary resources"
+  Flow-->>User: "Emit role-attributed FlowReport & deterministic exit code"
+```
+
+### 2. Flow changes
+
+```mermaid
+flowchart LR
+  Report["spectl run / diff / next queue or user goal"] -. "Removed: ad-hoc prompts & fragile glue scripts" .-> Manual["Single agent mutating main working tree & contending over fixed local ports"]
+  Report --> Plan["Design / validate-plan (orthogonal wave DAG + BaselineManifest freeze)"]
+  Plan --> Setup["wave-setup (external isolated git worktrees + dynamic shardEnv ports)"]
+  Setup --> Loop["Parallel shard loop: Implementer -> zero-trust Verify -> fresh read-only Reviewer"]
+  Manual -. "Removed: unguarded edits polluting main tree" .-> MainTree["Main Working Tree"]
+  Loop --> Integ["wave-integrate + full regression verify-all (white-box checks + spectl ratchet)"]
+  Integ --> Final["finalize (clean patch or atomic per-shard commits + automatic cleanup)"]
+  Final --> MainTree
+
+  classDef unchanged fill:#f3f4f6,stroke:#6b7280,color:#111827
+  classDef added fill:#dcfce7,stroke:#16a34a,color:#14532d
+  classDef removed fill:#fee2e2,stroke:#dc2626,color:#7f1d1d,stroke-dasharray:5 5
+  class Report,MainTree unchanged
+  class Plan,Setup,Loop,Integ,Final added
+  class Manual removed
+  linkStyle 0,4 stroke:#dc2626,stroke-width:2px,stroke-dasharray:5 5
+  linkStyle 1,2,3,5,6,7 stroke:#16a34a,stroke-width:2px
+```
+
+Neutral grey nodes represent existing `spectl` input sources and the developer's main working tree, green nodes and solid green edges represent the added deterministic `spectl-workflow` stages, and red dashed edges mark the replaced manual workflow where a single agent mutates the main working tree in place over fixed ports without isolation.
+
+### 3. Protocol and schema changes
+
+#### 3.1 Standalone Workflow Configuration Schema (`schemas/v1alpha1/workflows.schema.json`)
+
+`spectl.config.yaml` (`kind: Config`) and `known-failures.yaml` (`kind: Baseline`) remain **100% unchanged**. A new standalone configuration file **`workflows.yaml`** (default path `./workflows.yaml`, overridable via `--workflows <PATH>`) is introduced, and `spectl workflow init` scaffolds both `feature` and `fixes` workflows by default:
+
+```yaml
+apiVersion: spectl/v1alpha1
+kind: Workflows
+defaultWorkflow: feature
+
+defaults:
+  runtime: claude
+  maxParallel: 4
+  maxRounds: 3
+  shardEnv:
+    PORT: "${PORT_0}"
+    ORDER_HTTP_URL: "http://127.0.0.1:${PORT_0}"
+    ORDER_GRAPHQL_URL: "http://127.0.0.1:${PORT_0}/graphql"
+  protectedPaths:
+    - "scripts/verify.sh"
+    - "migrations/**"
+
+# 1. Top-level shared role pool: define once, reuse by name across multiple workflows
+roles:
+  codebase:
+    description: "Research codebase module boundaries, upstream/downstream call graphs, and adjacent implementations"
+  contracts:
+    description: "Research external API specifications, backward compatibility, and data model constraints"
+  orchestrator:
+    description: "Synthesize research evidence, define cross-module interface contracts, and decompose implementation shards"
+  backend:
+    runtime: codex
+    writablePaths: ["crates/**", "internal/**"]
+    skills: ["~/.agents/skills/wise-coding/SKILL.md"]
+  frontend:
+    writablePaths: ["web/**"]
+    skills: ["~/.agents/skills/impeccable/SKILL.md"]
+  design:
+    description: "Review module orthogonality, minimal public surface area, and adherence to top-level design contracts"
+  correctness:
+    skills: ["~/.agents/skills/wise-code-review/SKILL.md"]
+    description: "Review business logic, boundary conditions, error handling, and resource lifecycles"
+  security:
+    description: "Review authentication/authorization, cross-tenant data isolation, and secret leakage"
+
+# 2. Multi-workflow orchestration: compose shared roles above, controlling concurrency and order via mode and requires
+workflows:
+  feature:
+    research:
+      mode: parallel
+      requires: []
+      roles: [codebase, contracts]
+
+    design:
+      mode: sequential
+      requires: ["research"]
+      roles: [orchestrator]
+
+    implement:
+      mode: parallel
+      requires: ["design"]
+      roles: [backend, frontend]
+
+    verify:
+      mode: parallel
+      requires: ["implement"]
+      profile: local            # Optional: runs targeted specIds per shard loop + full --all regression after integration
+      allowKnownFailures: true  # Optional (default true): set false for zero tolerance on known-failures.yaml waivers
+      checks:
+        - id: fmt_clippy_unit
+          script:
+            shell: bash
+            run: cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --locked
+          timeout: 300000
+
+    review:
+      mode: parallel
+      requires: ["verify"]      # If set to ["implement"], runs concurrently alongside the verify stage
+      roles: [design, correctness, security]
+
+  fixes:
+    research:
+      requires: []
+      roles: [codebase]
+    implement:
+      requires: ["research"]
+      roles: [backend]
+    verify:
+      requires: ["implement"]
+      profile: local
+      checks:
+        - id: unit_test
+          script: { run: "cargo test --workspace --locked" }
+    review:
+      mode: parallel
+      requires: ["verify"]
+      roles: [correctness, security]
+```
+
+Field constraints and static/runtime semantics:
+
+- **`defaultWorkflow`** (optional string): Default `workflows.<name>` selected when `--type` is omitted on the CLI; if omitted and `workflows` contains exactly one entry, that entry is selected automatically.
+- **`defaults`** (global defaults overridable per workflow or role):
+  - `runtime` (default `"claude"`), `maxParallel` (`1..=32`, default `4`), `maxRounds` (`1..=10`, default `3`), `portsPerShard` (`1..=16`, default `3`), `shardEnv` (dynamic port template map), and `protectedPaths` (at runtime, `workflows.yaml` itself—plus `spectl.config.yaml`, `knownFailuresFile`, and `specDir/**` whenever `spectl.config.yaml` is present—are automatically merged into the immutable set).
+- **`roles.<name>`** (top-level reusable role pool):
+  - Centrally declares each role's `runtime` (`"claude" | "codex" | "custom"`), `command` (`configScriptBlock`), `description`, `skills`, `instructions`, `writablePaths` (enforced only in `implement` stages), and `timeout`.
+  - Top-level `roles` do not annotate a fixed role archetype; whichever stage references a role automatically applies that stage's hard sandbox constraints.
+- **`workflows.<name>.<stage>`** (flat stage map where each key is a stage name):
+  - **Automatic stage-kind inference and custom stages**: Built-in stage names `research`, `design`, `implement`, `verify`, and `review` bind to their corresponding sandbox semantics automatically; custom stages (such as `proto_implement` or `security_review`) simply declare `kind: research | design | implement | verify | review` explicitly to inherit the matching sandbox permissions.
+  - **`requires`** (array of upstream stage names): Forms a stage-level directed acyclic graph (DAG). The engine performs cycle detection and unlocks stages in topological order—for example, when both `verify` and `review` declare `requires: ["implement"]`, **deterministic verification and multi-role reviews run concurrently** as soon as implementation finishes; when `review` declares `requires: ["verify"]`, review waits until deterministic verification is completely green to save tokens.
+  - **`mode`** (`"parallel" | "sequential"`, default `"parallel"`, except `design` which defaults to `"sequential"`):
+    - `"parallel"`: Runs `roles` (or `verify.checks`) under the stage concurrently, bounded by `defaults.maxParallel`;
+    - `"sequential"`: Executes `roles` strictly one by one in list order (for instance, setting `mode: sequential` on `review` fails fast as soon as `correctness` rejects a change without spending tokens on `security`).
+  - **`roles`** (ordered list of stage role references):
+    - Accepts bare role name strings referencing top-level `roles` (e.g., `roles: [design, correctness, security]`, failing preflight with `UNKNOWN_ROLE` if undefined) as well as single-key objects `- {"security": {"timeout": 120000}}` for stage-local overrides or inline roles.
+    - Enforces hard stage sandboxes automatically: `research` stages are **strictly read-only**; `design` stages are **globally read-only and emit a `FlowPlan`**; `implement` stages **run in an isolated external `git worktree` restricted to writing `shard.ownedPaths ∩ role.writablePaths` while forbidding `protectedPaths`**; `review` stages **spawn a fresh zero-history process every time and compare full file-tree hashes before and after execution to guarantee zero writes**.
+  - **`verify`-stage fields**:
+    - `checks[*]`: White-box build, linter, and unit-test script steps (reusing `profileHookStep`);
+    - `profile` (optional string): References a profile in `spectl.config.yaml` when present. Configuring `profile` automatically runs **fast targeted `specIds` checks inside each shard loop and a full `--all` regression suite after all shards integrate**; repositories without HTTP APIs simply omit `profile` and rely purely on `checks`;
+    - `allowKnownFailures` (optional boolean, default `true`): Whether to tolerate `XFAIL` waivers recorded in `known-failures.yaml`; setting `false` in a release-convergence workflow is equivalent to `spectl run --require-all-pass`.
+
+#### 3.2 Plan, Review Verdict, and Workflow Status Schemas
+
+Add three Draft 2020-12 JSON Schemas under `schemas/v1alpha1/`:
+
+1. **`flow-plan.schema.json`** (`FlowPlan`, generated by `orchestrator` during the `design` stage, statically validated by the engine, and scheduled topologically by `requires`):
+   - `apiVersion: "spectl/v1alpha1"`, `kind: "FlowPlan"`, `goal` (non-empty goal statement).
+   - `design`: `{ summary: string, contracts: string[], assumptions?: string[] }` (top-level module boundaries, shared cross-module interface signatures, and conservative assumptions).
+   - `shards` (implementation task graph topologically partitioned into parallel execution waves by `requires`):
+   - Core `ShardPlan` fields:
+     - `id` (`^[a-zA-Z0-9._-]+$`, globally unique);
+     - `requires` (optional array of prerequisite shard `id`s; the engine verifies acyclicity and unlocks a shard only after all `requires` shards pass and integrate);
+     - `role` (assigned `implement`-stage role name, e.g., `"backend"` or `"frontend"`, which must appear in `workflow.implement.roles`);
+     - `reviewRoles` (optional subset overriding `workflow.review.roles`, e.g., `["design", "correctness", "security"]`);
+     - `title` and optional `commitSubject` (`<= 72` characters);
+     - `ownedPaths` (non-empty list of relative paths or globs; any two shards placed in the same parallel wave after topological layering by `requires` must have strictly disjoint `ownedPaths`, otherwise validation fails with `PLAN_OVERLAP` requiring explicit `requires` ordering or narrower paths);
+     - `specIds` (optional list of `Scenario.id`s statically verified against compiled project specs) and `specTags`;
+     - `designNotes` (shard-specific design guidance) and `acceptanceCriteria` (non-empty list of checkable acceptance criteria);
+     - `allowProtected` (boolean, default `false`; allowed to be `true` only when the user explicitly authorizes a contract-authoring wave on the CLI via `--allow-protected-plan`);
+     - `maxRounds` (optional override for `defaults.maxRounds`).
+2. **`flow-agent-io.schema.json`**:
+   - `CoderOutput`: `{ summary: string, assumptions: string[], selfVerified: boolean }`.
+   - `ReviewVerdict`: `{ approved: boolean, findings: [{ severity: "P0"|"P1"|"P2"|"P3", title: string, file: string, line?: integer, detail: string }], verificationNote: string }`. A review passes if and only if `approved == true` and zero `P0`, `P1`, or `P2` findings are present.
+3. **`workflow-status.schema.json`** (`WorkflowStatus` / `FlowReport`, read live by `spectl workflow status` and emitted when `run` finishes):
+   - Records `runId`, `workflowType`, `goal`, `state` (`RUNNING | PASSED | FAST_FAIL | ERROR | CANCELLED`), `startedAt` / `elapsedMs`, `baseGitSha`, `baselineManifestDigest`, per-stage and per-role live states and round trajectories (`PENDING | RUNNING | PASSED | REJECTED | FAST_FAIL`, per-round `verify` summaries, resolved blocking findings, `P3` suggestions, integrated commit SHAs), final full-suite verification results, `diagnostics`, and `exitCode`.
+
+#### 3.3 CLI Subcommands and Exit Codes
+
+Add a top-level `spectl workflow` subcommand group in `spectl-cli` ([cli.rs](../../crates/spectl-cli/src/cli.rs)) sharing `--workflows <PATH>` (default `./workflows.yaml`) with exactly four minimal subcommands:
+
+```bash
+spectl workflow init                                      # Detect repo stack and scaffold default workflows.yaml (feature / fixes)
+spectl workflow list                                      # Validate offline and list available workflows with stage & role topology
+spectl workflow run --type "feature" --goal "..."         # Run the selected workflow through verification, review, and landing
+spectl workflow status                                    # Inspect live stage, role, and round status of the active or latest run
+```
+
+| Command | Flags | Behavior |
+| --- | --- | --- |
+| `spectl workflow init` | `[--force]` | Auto-detect repository stack (`Cargo.toml`, `go.mod`, `package.json`, `pyproject.toml`, `Makefile`, plus optional `spectl.config.yaml`) and generate a `workflows.yaml` containing default `feature` and `fixes` workflows in the current directory (refusing to overwrite an existing file unless `--force` is set). |
+| `spectl workflow list` | `[--format console\|json]` | Validate `workflows.yaml` schema, `roles` references, and acyclic stage `requires` topology completely offline, then print declared workflows (e.g., `feature` [default], `fixes`) and their stage graphs in deterministic order. |
+| `spectl workflow run` | `[--type <NAME>] --goal <TEXT> [--commit] [--format console\|json] [--output <PATH>]` | Execute the workflow selected by `--type` (defaulting to `defaultWorkflow`): freeze `BaselineManifest`, advance the stage DAG, isolate external `git worktree`s and dynamic ports, run bounded rework loops, run full integrated verification, land changes into the main working tree, and atomically refresh external `status.json` throughout execution. |
+| `spectl workflow status` | `[--id <RUN_ID>] [--format console\|json]` | Read-only inspection of the currently running (or most recently completed) workflow for the repository: displays current stage, parallel role progress and active round (e.g., `implement.backend: round 2/3`), verification/review verdicts, and elapsed time; exits `4` with an informational message if no run record exists. |
+
+Exit codes align strictly with `spectl_core::error::ExitCode`:
+
+- `0`: `init` scaffolded successfully; `list` validated cleanly; `status` queried successfully; `run` passed all verification and review gates and landed cleanly.
+- `1`: Any shard in `run` hit `FAST_FAIL` (failed `verify` or still had `P0`–`P2` `REVIEW_REJECTED` findings within `maxRounds`), or post-integration full verification failed.
+- `2`: `workflows.yaml` or `FlowPlan` preflight / guardrail violation (`SCHEMA_ERROR`, unknown `--type` or `UNKNOWN_ROLE`, `PLAN_OVERLAP`, `BaselineManifest` / `protectedPaths` tampering triggering `GUARDRAIL_VIOLATION`, writes outside `ownedPaths` triggering `SCOPE_VIOLATION`, or `--commit` requested on a dirty main working tree).
+- `3`: Infrastructure or runtime execution error (`WORKTREE_ERROR`, `AGENT_EXECUTION_FAILED`, `AGENT_OUTPUT_INVALID`, `SERVICE_START_FAILED`, `PROFILE_HOOK_FAILED`, or patch landing conflict).
+- `4`: `spectl workflow list` found zero workflows defined, or `spectl workflow status` found no matching run record.
+- `130`: Interrupted by `Ctrl-C`; immediately marks `status.json` as `CANCELLED`, sends `killpg` to all active agent subprocess groups and managed service process groups, and removes temporary worktrees.
+
+#### 3.4 Diagnostic Codes, Credential Isolation, and Offline Guarantees
+
+- Add stable workflow diagnostic codes aligned with the [error.rs](../../crates/spectl-core/src/error.rs) hierarchy: `UNKNOWN_WORKFLOW`, `UNKNOWN_ROLE`, `STAGE_CYCLE`, `PLAN_OVERLAP`, `GUARDRAIL_VIOLATION`, `SCOPE_VIOLATION`, `AGENT_EXECUTION_FAILED`, `AGENT_OUTPUT_INVALID`, `REVIEW_REJECTED`, and `WORKTREE_ERROR`.
+- **Hard isolation between target service credentials and coding agents**: `research`, `design`, `implement`, and `review` role subprocesses inherit only a minimal toolchain environment allowlist (`PATH`, `HOME`, `USER`, `LANG`, `TERM`, `TMPDIR`, build caches, and the local agent CLI's own authentication variables) and **never receive** business API tokens from `profiles.<profile>.auth`, preventing prompt-injection payloads inside test fixtures from exfiltrating service credentials; all diagnostic outputs pass through `mask_secrets_and_controls`.
+- **Zero side effects for offline commands**: `spectl validate`, `spectl lint`, `spectl workflow list`, and `spectl workflow status` remain 100% offline—they make no network calls, spawn no service or agent processes, and create no worktrees.
+
+### 4. Compatibility and rollback
+
+| Surface | Impact and mitigation |
+| --- | --- |
+| Existing `spectl.config.yaml` and `spectl-core` callers | Zero schema changes to `spectl.config.yaml`; workflow configuration lives independently in `workflows.yaml` and orchestration logic is isolated in `crates/spectl-workflow` and `crates/spectl-cli`; pure library/CLI projects without HTTP endpoints can run `spectl workflow` without `spectl.config.yaml`. |
+| Existing `Scenario` `specDigest`, `known-failures.yaml`, and `Report` | Completely unchanged; `spectl workflow` consumes `spectl-core`'s existing `Report` structure directly, remaining 100% compatible with `spectl next` and CI JUnit pipelines. |
+| Rollback | Remove `workflows.yaml` and revert the `spectl` binary; existing `spectl.config.yaml` files and specification suites are unaffected. |
+
+### 5. Test plan
+
+| Risk | Level | Checkable assertion |
+| --- | --- | --- |
+| Overlapping paths across concurrent shards in the same wave cause merge conflicts | unit + integration | Plan validator returns exit `2` (`PLAN_OVERLAP`) when two shards in the same parallel wave declare `"crates/foo"` and `"crates/foo/src/lib.rs"` (or `"src/**/*.rs"` and `"src/api/mod.rs"`), while allowing `"src/*.rs"` vs. `"src/*.md"` or shards ordered via `requires`. |
+| Implementer tampers with spec assertions or adds waivers to `known-failures.yaml` | integration | Modifying an assertion line in `specs/orders.yaml` or appending an entry to `known-failures.yaml` inside a shard worktree causes `verify` to fail immediately with `GUARDRAIL_VIOLATION` (exit `2`, reporting `specDigest` mismatch) before sending any network requests. |
+| Implementer modifies files outside `ownedPaths` | integration | Editing or creating files outside the authorized path set fails `verify` with `SCOPE_VIOLATION`, whereas transient cache artifacts generated during `verify.checks` itself are cleaned automatically without false positives. |
+| Concurrent shard verifications collide on local ports | integration | When 3 concurrent shards boot `order-api-mock` via `services.order-api.script` and `shardEnv.ORDER_HTTP_URL: "http://127.0.0.1:${PORT_0}"`, three isolated process groups bind distinct free ports, pass verification concurrently, and leave zero child processes behind on exit. |
+| Read-only reviewer mutates worktree files | integration | A mock `custom` reviewer that appends a comment to a tracked file triggers a before/after worktree tree-hash mismatch, causing `spectl-workflow` to abort immediately with exit `2` (`GUARDRAIL_VIOLATION`). |
+| Reviewer rejects round 1 with `P1`, passes round 2 after repair, and `status` reflects live progress | integration | Using deterministic mock agents: round 1 reviewer returns `P1` (`approved: false`), querying `spectl workflow status --format json` mid-run observes `round: 2`, and round 2 passes review and lands a clean patch onto the main working tree without moving `HEAD`. |
+| Unconverged repair loop burns unbounded tokens | integration | A mock implementer that fails continuously halts promptly at `maxRounds: 2` with exit `1`; `spectl workflow status` reports `FAST_FAIL`, the main working tree remains untouched, and all managed service process groups are reaped. |
+| Target service `auth` secrets leak to coding agents | integration | With `TENANT_A_AUTH="Bearer secret"` configured in `profiles.local.auth`, an environment-dumping mock implementer observes no `TENANT_A_AUTH` variable in its subprocess environment, while subsequent `spectl-core` scenario requests still send the header normally. |
+
+### 6. Implementation milestones
+
+1. **Milestone 1 — `workflows.yaml` compiler validation, `init`, and `list`**:
+   Create `crates/spectl-workflow`, implement `workflows.schema.json` validation, `roles` resolution, and acyclic stage `requires` DAG topological sorting, plus stack-detecting `spectl workflow init` (`feature` / `fixes` scaffolding) and offline `spectl workflow list`.
+2. **Milestone 2 — Sandbox guardrails and deterministic `verify` kernel**:
+   Implement `FlowPlan` path-disjointness checks, `BaselineManifest` (`specDigest` + protected file hash freezing), out-of-tree `git worktree` management, `shardEnv` free-port leasing, combined white-box `checks` + `spectl-core` black-box verification, and non-destructive main-tree landing inside `spectl-workflow`.
+3. **Milestone 3 — Multi-role agent process scheduling, `spectl workflow run`, and `status`**:
+   Wire `claude` / `codex` / `custom` runtime executors over `env_clear()` process groups, enforce stage `mode: parallel | sequential` concurrency, read-only reviewer tree-hash checks, targeted rework routing, `maxRounds` circuit breaking, atomic `status.json` persistence, and `spectl workflow status`.
+
+## Drawbacks
+
+- **Disk and build overhead across multiple worktrees in compiled languages**: Rust, Go, and C++ repositories trigger separate incremental build directories per external `git worktree` by default; sharing `CARGO_TARGET_DIR` via environment variables saves disk space and duplicate builds, but introduces Cargo file-lock contention across concurrent shards (mitigated by `sccache` or a shared `GOCACHE`).
+- **External agent CLI flag drift**: Delegating reasoning to external CLIs such as `claude` and `codex` exposes runtime adapters to upstream flag changes across CLI upgrades; mitigated by allowing any role or stage override to specify `command` and replace the built-in `runtime` template immediately.
+
+## Alternatives
+
+- **Embed OpenAI / Anthropic / Gemini HTTP clients and tool-calling loops directly in `spectl`** — Rejected because rebuilding file editing, shell sandboxing, and context compaction inside `spectl` duplicates dedicated coding agents, introduces cloud API key management overhead, and cannot reuse developers' existing agent subscriptions or local MCP toolchains.
+- **Skip `git worktree` isolation and edit the main working tree concurrently with `ownedPaths` file locks** — Rejected because compilers and test suites (`cargo test`, `go test`, `spectl run`) observe the entire working tree; a half-written syntax error in one shard would break `verify` across all healthy sibling shards instead of isolating the blast radius.
+- **Have the same coder session self-review before committing** — Rejected because same-context self-review readily rationalizes existing implementation assumptions; adversarial review requires a fresh process (and optionally a heterogeneous model) operating read-only over only the diff and contract.
+
+## Unresolved Questions
+
+None
+
+## References
+
+1. [Shopify Engineering — Rewriting the Storefront Renderer with Specification Queues and Ratchets](https://shopify.engineering/)
+2. [Playwright Test Configuration — `webServer` Lifecycle](https://playwright.dev/docs/test-webserver)
