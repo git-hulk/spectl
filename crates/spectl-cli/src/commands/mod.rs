@@ -37,7 +37,7 @@ pub async fn dispatch(cli: Cli) -> i32 {
         Commands::Run(args) => run::execute_run(&cli.config, args).await,
         Commands::Diff(args) => diff::execute_diff(&cli.config, args).await,
         Commands::Next(args) => next::execute_next(args),
-        Commands::Workflow(args) => workflow::execute_workflow(&cli.config, args),
+        Commands::Workflow(args) => workflow::execute_workflow(&cli.config, args).await,
     }
 }
 

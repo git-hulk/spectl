@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spectl.local/schemas/v1alpha1/workflow-status.schema.json",
+  "title": "spectl WorkflowStatus and FlowReport",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "runId",
+    "workflowType",
+    "goal",
+    "state",
+    "startedAt",
+    "elapsedMs",
+    "baseGitSha",
+    "baselineManifestDigest",
+    "stages",
+    "shards",
+    "diagnostics",
+    "exitCode"
+  ],
+  "properties": {
+    "apiVersion": { "const": "spectl/v1alpha1" },
+    "kind": { "const": "WorkflowStatus" },
+    "runId": { "type": "string", "minLength": 1 },
+    "workflowType": { "type": "string", "minLength": 1 },
+    "goal": { "type": "string", "minLength": 1 },
+    "state": {
+      "enum": ["RUNNING", "PASSED", "FAST_FAIL", "ERROR", "CANCELLED"]
+    },
+    "startedAt": { "type": "string", "minLength": 1 },
+    "elapsedMs": { "type": "integer", "minimum": 0 },
+    "baseGitSha": { "type": "string", "minLength": 1 },
+    "baselineManifestDigest": { "type": "string", "minLength": 1 },
+    "currentStage": { "type": "string", "minLength": 1 },
+    "stages": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/stageProgress" }
+    },
+    "shards": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/shardProgress" }
+    },
+    "integratedVerify": { "$ref": "#/$defs/verifySummary" },
+    "diagnostics": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/diagnostic" }
+    },
+    "exitCode": { "type": "integer" }
+  },
+  "$defs": {
+    "itemState": {
+      "enum": ["PENDING", "RUNNING", "PASSED", "REJECTED", "FAST_FAIL"]
+    },
+    "roleProgress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "runtime", "state", "round", "maxRounds"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "runtime": { "type": "string", "minLength": 1 },
+        "state": { "$ref": "#/$defs/itemState" },
+        "round": { "type": "integer", "minimum": 0 },
+        "maxRounds": { "type": "integer", "minimum": 1 },
+        "note": { "type": "string" }
+      }
+    },
+    "stageProgress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind", "state", "roles"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "minLength": 1 },
+        "state": { "$ref": "#/$defs/itemState" },
+        "roles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/roleProgress" }
+        }
+      }
+    },
+    "roundRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["round", "state"],
+      "properties": {
+        "round": { "type": "integer", "minimum": 1 },
+        "state": { "$ref": "#/$defs/itemState" },
+        "implementSummary": { "type": "string" },
+        "verifySummary": { "type": "string" },
+        "blockingFindings": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "advisoryFindings": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "shardProgress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "wave", "role", "state", "round", "maxRounds", "rounds"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "wave": { "type": "integer", "minimum": 1 },
+        "role": { "type": "string", "minLength": 1 },
+        "state": { "$ref": "#/$defs/itemState" },
+        "round": { "type": "integer", "minimum": 0 },
+        "maxRounds": { "type": "integer", "minimum": 1 },
+        "rounds": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/roundRecord" }
+        },
+        "integratedCommitSha": { "type": "string" }
+      }
+    },
+    "verifySummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["passed", "summary"],
+      "properties": {
+        "passed": { "type": "boolean" },
+        "summary": { "type": "string" }
+      }
+    },
+    "diagnostic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string", "minLength": 1 },
+        "message": { "type": "string" },
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 },
+        "column": { "type": "integer", "minimum": 1 },
+        "path": { "type": "string" }
+      }
+    }
+  }
+}

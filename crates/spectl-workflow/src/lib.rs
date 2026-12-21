@@ -6,9 +6,12 @@ mod glob;
 pub mod guardrail;
 pub mod init;
 pub mod model;
+pub mod orchestrator;
 pub mod plan;
+pub mod runtime;
 pub mod sandbox;
 mod schema;
+pub mod status;
 pub mod verify;
 
 pub use compiler::compile_workflows;
@@ -21,6 +24,12 @@ pub use model::{
     CompiledStage, CompiledWorkflow, CompiledWorkflows, ExecutionMode, RoleSpec, RuntimeKind,
     StageKind, StageRoleBinding, WorkflowDefaults,
 };
+pub use orchestrator::{WorkflowRunOptions, run_workflow};
 pub use plan::{CompiledFlowPlan, FlowDesign, PlanValidationContext, ShardPlan, compile_flow_plan};
+pub use runtime::{CoderOutput, ResearchOutput, ReviewFinding, ReviewSeverity, ReviewVerdict};
 pub use sandbox::{PortLease, WorktreeSandbox, expand_shard_env, lease_ports, workflow_cache_root};
+pub use status::{
+    ItemState, RoleProgress, RoundRecord, ShardProgress, StageProgress, VerifySummary,
+    WorkflowRunState, WorkflowStatus, load_workflow_status,
+};
 pub use verify::{VerifyOutcome, VerifyRequest, VerifyTarget, run_verify_stage};

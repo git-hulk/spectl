@@ -1,19 +1,33 @@
-use crate::cli::{TextOrJsonFormat, WorkflowArgs, WorkflowCommands};
+use crate::cli::{
+    TextOrJsonFormat, WorkflowArgs, WorkflowCommands, WorkflowRunCliArgs, WorkflowStatusCliArgs,
+};
+use crate::commands::{build_protected_paths, spawn_ctrlc_listener};
 use crate::reporter::writer::write_file_atomically;
 use serde::Serialize;
+use spectl_core::compiler::load_and_compile_project;
 use spectl_core::error::ExitCode;
 use spectl_core::evidence::mask_secrets_and_controls;
-use spectl_workflow::{StageKind, WorkflowDiagnostic, compile_workflows, scaffold_workflows_yaml};
+use spectl_workflow::{
+    StageKind, WorkflowDiagnostic, WorkflowRunOptions, WorkflowStatus, compile_workflows,
+    load_workflow_status, run_workflow, scaffold_workflows_yaml,
+};
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::Write as IoWrite;
 use std::path::Path;
 
-pub fn execute_workflow(config_path: &Path, args: WorkflowArgs) -> i32 {
+pub async fn execute_workflow(config_path: &Path, args: WorkflowArgs) -> i32 {
     match args.command {
         WorkflowCommands::Init { force } => {
             execute_workflow_init(&args.workflows, config_path, force)
         }
         WorkflowCommands::List { format } => execute_workflow_list(&args.workflows, format),
+        WorkflowCommands::Run(run_args) => {
+            execute_workflow_run(&args.workflows, config_path, run_args).await
+        }
+        WorkflowCommands::Status(status_args) => {
+            execute_workflow_status(&args.workflows, status_args)
+        }
     }
 }
 
@@ -212,6 +226,190 @@ fn execute_workflow_list(workflows_path: &Path, format: TextOrJsonFormat) -> i32
     }
 
     ExitCode::Success.as_i32()
+}
+
+async fn execute_workflow_run(
+    workflows_path: &Path,
+    config_path: &Path,
+    args: WorkflowRunCliArgs,
+) -> i32 {
+    let repo_root = resolve_repo_root(workflows_path);
+
+    if let Some(ref out_path) = args.output {
+        let proj = load_and_compile_project(config_path).ok();
+        let protected = build_protected_paths(config_path, proj.as_ref());
+        if let Err(msg) = protected.check_output_allowed(out_path) {
+            eprintln!("[REPORT_ERROR] {msg}");
+            return ExitCode::RuntimeError.as_i32();
+        }
+        if let (Ok(canon_wf), Ok(canon_out)) = (
+            fs::canonicalize(workflows_path),
+            crate::reporter::writer::resolve_candidate_output_path(out_path),
+        ) && canon_wf == canon_out
+        {
+            eprintln!(
+                "[REPORT_ERROR] refusing to overwrite workflows configuration '{}'",
+                out_path.display()
+            );
+            return ExitCode::RuntimeError.as_i32();
+        }
+    }
+
+    let report = run_workflow(WorkflowRunOptions {
+        workflows_path: workflows_path.to_path_buf(),
+        config_path: config_path.to_path_buf(),
+        repo_root,
+        workflow_type: args.workflow_type,
+        goal: args.goal,
+        commit: args.commit,
+        allow_protected_plan: args.allow_protected_plan,
+        cancel_flag: spawn_ctrlc_listener(),
+    })
+    .await;
+
+    if !report.diagnostics.is_empty() {
+        print_workflow_diagnostics_stderr(&report.diagnostics);
+    }
+
+    let rendered = match args.format {
+        TextOrJsonFormat::Json => {
+            let mut s = serde_json::to_string_pretty(&report).unwrap();
+            s.push('\n');
+            s
+        }
+        TextOrJsonFormat::Console => render_workflow_status_console(&report),
+    };
+
+    if let Some(ref out_path) = args.output {
+        if let Err(msg) = write_file_atomically(out_path, rendered.as_bytes()) {
+            eprintln!("[REPORT_ERROR] {msg}");
+            return ExitCode::RuntimeError.as_i32();
+        }
+    } else {
+        print!("{rendered}");
+        let _ = std::io::stdout().flush();
+    }
+
+    report.exit_code
+}
+
+fn execute_workflow_status(workflows_path: &Path, args: WorkflowStatusCliArgs) -> i32 {
+    let repo_root = resolve_repo_root(workflows_path);
+    let status_opt = match load_workflow_status(&repo_root, args.id.as_deref()) {
+        Ok(s) => s,
+        Err(diags) => {
+            print_workflow_diagnostics_stderr(&diags);
+            return ExitCode::Invalid.as_i32();
+        }
+    };
+
+    let Some(status) = status_opt else {
+        match args.id {
+            Some(ref id) => eprintln!("[NO_MATCH] workflow run '{id}' not found"),
+            None => eprintln!("[NO_MATCH] no workflow run record found for repository"),
+        }
+        return ExitCode::NoMatch.as_i32();
+    };
+
+    match args.format {
+        TextOrJsonFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&status).unwrap());
+        }
+        TextOrJsonFormat::Console => {
+            print!("{}", render_workflow_status_console(&status));
+        }
+    }
+
+    ExitCode::Success.as_i32()
+}
+
+fn resolve_repo_root(workflows_path: &Path) -> std::path::PathBuf {
+    workflows_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf()))
+}
+
+fn render_workflow_status_console(status: &WorkflowStatus) -> String {
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(
+        out,
+        "runId:       {}  state: {}  workflow: {}  elapsed: {}ms",
+        status.run_id,
+        status.state.as_str(),
+        status.workflow_type,
+        status.elapsed_ms
+    );
+    let _ = writeln!(out, "goal:        {}", status.goal);
+    let _ = writeln!(
+        out,
+        "baseGitSha:  {}  manifest: {}",
+        status.base_git_sha, status.baseline_manifest_digest
+    );
+    if let Some(ref cur) = status.current_stage {
+        let _ = writeln!(out, "activeStage: {cur}");
+    }
+
+    if !status.stages.is_empty() {
+        let _ = writeln!(out, "stages:");
+        for st in &status.stages {
+            let roles_str: Vec<String> = st
+                .roles
+                .iter()
+                .map(|r| {
+                    if r.max_rounds > 1 && r.round > 0 {
+                        format!(
+                            "{}.{}={} (round {}/{})",
+                            st.name,
+                            r.name,
+                            r.state.as_str(),
+                            r.round,
+                            r.max_rounds
+                        )
+                    } else {
+                        format!("{}={}", r.name, r.state.as_str())
+                    }
+                })
+                .collect();
+            let _ = writeln!(
+                out,
+                "  {:<12} {:<10} [{}]",
+                st.name,
+                st.state.as_str(),
+                roles_str.join(", ")
+            );
+        }
+    }
+
+    if !status.shards.is_empty() {
+        let _ = writeln!(out, "shards:");
+        for sh in &status.shards {
+            let sha_note = sh
+                .integrated_commit_sha
+                .as_deref()
+                .map(|s| format!(" commit={}", &s[..8.min(s.len())]))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  wave {} {:<16} role={:<12} state={:<10} round {}/{}{}",
+                sh.wave,
+                sh.id,
+                sh.role,
+                sh.state.as_str(),
+                sh.round,
+                sh.max_rounds,
+                sha_note
+            );
+        }
+    }
+
+    if let Some(ref iv) = status.integrated_verify {
+        let label = if iv.passed { "PASSED" } else { "FAILED" };
+        let _ = writeln!(out, "integratedVerify: {label} ({})", iv.summary);
+    }
+
+    out
 }
 
 pub fn print_workflow_diagnostics_stderr(diags: &[WorkflowDiagnostic]) {
