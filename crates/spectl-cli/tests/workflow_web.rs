@@ -167,6 +167,7 @@ async fn web_bundles_colored_runtime_icons_and_markdown() {
         ("/claude.svg", "#D97757"),
         ("/codex.svg", "#3941FF"),
         ("/", r#"src="/marked.umd.js""#),
+        ("/", r#"<aside id="tasks" aria-label="Tasks">"#),
         ("/marked.umd.js", "marked v"),
         ("/licenses.txt", "MarkedJS"),
     ] {

@@ -338,14 +338,18 @@ function timeline() {
       'No recorded intervals',
       running(task) ? 'Waiting for the first activity.' : 'This task has no timing data.',
     )
-  const width = window.innerWidth
-  const target = width <= 600 ? 3 : width < 900 ? 5 : 8
+  const main = $('#main')
+  const style = getComputedStyle(main)
+  const px = (name) => parseFloat(style.getPropertyValue(name))
+  const width = main.clientWidth - px('--left') - px('--side') - px('--right')
+  const tickWidth = 80
+  const target = Math.max(2, Math.min(8, Math.floor(width / tickWidth)))
   const step =
     [1, 2, 5, 10, 15, 20, 30, 60, 90, 120, 180].find((n) => n * target >= task.at * 0.9) ||
     Math.ceil(task.at / target)
   let ticks = '',
     grid = ''
-  for (let s = 0; s < task.at - step * (width >= 1200 ? 0.55 : 0.76); s += step) {
+  for (let s = 0; s < task.at * (1 - tickWidth / width); s += step) {
     const left = atPercent(s)
     ticks += `<time style="left:${left}">${time(s)}</time>`
     grid += `<i class="gridline" style="left:${left}"></i>`
@@ -382,7 +386,7 @@ function graph() {
   if (!lanes.length)
     return empty('No execution graph', running(task) ? 'Preparing the workflow.' : 'No stages were started.')
   const [focus, part] = current()
-  const small = window.innerWidth <= 730
+  const small = $('#main').getBoundingClientRect().width <= 730
   const rows = lanes.filter((l) => l.shard)
   const ready = rows.filter((l) => l.shard.state === 'PASSED').length
   const columns = Array.from({ length: lanes.at(-1).column + 1 }, (_, i) => lanes.filter((l) => l.column === i))
@@ -765,6 +769,26 @@ function showError(e) {
   alert.textContent = e.message
   alert.hidden = false
 }
+function taskRow(t) {
+  return button(
+    'task-' + esc(t.runId),
+    `<span><b>${esc(t.goal)}</b><small>${esc(source(t))} · ${esc(t.workflowType)} · ${esc(new Date(t.startedAt).toLocaleString('en'))}</small></span>${badge(...state(t))}`,
+    '',
+    'taskRow',
+    `aria-current="${task?.runId === t.runId}"`,
+  )
+}
+function taskRows(list) {
+  return list.map(taskRow).join('') || '<div class="empty">No tasks yet.</div>'
+}
+function renderSidebar() {
+  const sidebar = $('#tasks')
+  const scroll = sidebar.scrollTop
+  const focus = sidebar.contains(document.activeElement) && document.activeElement.dataset.action
+  sidebar.innerHTML = '<h2>Tasks</h2>' + taskRows(tasks)
+  sidebar.scrollTop = scroll
+  if (focus) sidebar.querySelector(`[data-action="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true })
+}
 function setTask(data) {
   const now = Date.now() - Date.parse(data.status.startedAt)
   task = {
@@ -773,6 +797,7 @@ function setTask(data) {
     diagnostics: runDiagnostics(data.status),
     at: Math.max(1, data.status.elapsedMs / 1000, running(data) ? now / 1000 : 0),
   }
+  renderSidebar()
 }
 async function selectTask(id) {
   const currentEpoch = ++epoch
@@ -791,6 +816,7 @@ async function refresh() {
   const list = await api('runs')
   if (currentEpoch !== epoch) return
   tasks = list
+  renderSidebar()
   if (!task) {
     if (dialog.open) return
     const active =
@@ -832,21 +858,7 @@ async function poll() {
 }
 async function act(action) {
   if (action === 'history') {
-    tasks = await api('runs')
-    popup(
-      'All tasks',
-      tasks
-        .map((t) =>
-          button(
-            'task-' + t.runId,
-            `<span><b>${esc(t.goal)}</b><small>${source(t)} · ${esc(t.workflowType)} · ${esc(new Date(t.startedAt).toLocaleString('en'))}</small></span>${badge(...state(t))}`,
-            '',
-            'taskRow',
-            task?.runId === t.runId ? 'aria-current="true"' : '',
-          ),
-        )
-        .join('') || '<div class="empty">No tasks yet.</div>',
-    )
+    popup('All tasks', taskRows(await api('runs')))
   } else if (action === 'new' || action === 'retry') await newTask(action === 'retry')
   else if (action === 'close') dialog.close()
   else if (action.startsWith('task-')) await selectTask(action.slice(5))

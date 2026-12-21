@@ -10,7 +10,9 @@ The browser exchanges the fragment for a tab-local bearer token, then clears the
 
 ## Interface
 
-Use English labels on white (#fff), dark graphite type and hairline separators. Reserve the warm accent for active work or rework. Pair every status with a word or icon. The header exposes **All tasks** and **New task**. Show the selected goal, workflow, branch, baseline, elapsed time and state above four connected views. Default to a running task, then a pending review, then the latest task. Never switch an open task during polling.
+Use English labels on white (#fff), dark graphite type and hairline separators. Reserve the warm accent for active work or rework. Pair every status with a word or icon. The header exposes **All tasks** and **New task**. The **Tasks** sidebar lists recent runs newest first and marks the open task with `aria-current="true"`. At 780px and below, the sidebar is hidden. Use **All tasks** to choose a run from the same list in a dialog.
+
+Restore the task saved in the tab's session storage if it is still listed. Otherwise, open a running task, then a task pending review, then the latest task, in that order of preference. Polling updates the list without switching an open task or resetting the sidebar's scroll position. Show the selected goal, workflow, branch, baseline, elapsed time and state above four connected views.
 
 - **Graph** opens first. Draw the configured research and design steps, planned shard dependencies by wave and the final verification. Label nodes by stage and show the selected shard title in the inspector. Identify the active role, round and rework. Keep one inspector for the selected node or time segment.
 - **Timeline** aligns real activity intervals on one elapsed time axis. Label each row with its stage name and show the selected shard title in the inspector. Keep parallel agents on separate rows and distinguish attempts. Keep the selected shard and round when switching views. Do not synthesize times for imported tasks.
