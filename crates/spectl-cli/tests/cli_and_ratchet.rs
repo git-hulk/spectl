@@ -18,7 +18,7 @@ use tokio::net::TcpListener;
 fn run_spectl(args: &[&str], envs: &[(&str, &str)], cwd: &Path) -> Output {
     let bin = env!("CARGO_BIN_EXE_spectl");
     let mut cmd = Command::new(bin);
-    cmd.current_dir(cwd).args(args);
+    cmd.current_dir(cwd).args(args).env_remove("APP_BASE_URL");
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -54,6 +54,7 @@ fn init_version_a37_no_match_and_a44_offline_validate() {
 
     let run_no_env = run_spectl(&["run", "--profile", "local", "--all"], &[], tmp.path());
     assert_eq!(run_no_env.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&run_no_env.stderr).contains("MISSING_ENV"));
 
     let list_miss = run_spectl(&["list", "--tag", "no_such_tag"], &[], tmp.path());
     assert_eq!(list_miss.status.code(), Some(4));

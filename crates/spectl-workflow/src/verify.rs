@@ -366,8 +366,8 @@ async fn run_single_check(
     let pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let out_task = tokio::spawn(async move { drain_bounded(stdout_pipe).await });
-    let err_task = tokio::spawn(async move { drain_bounded(stderr_pipe).await });
+    let out_task = tokio::spawn(drain_check_tail(stdout_pipe));
+    let err_task = tokio::spawn(drain_check_tail(stderr_pipe));
 
     let timeout_ms = hook.timeout.unwrap_or(300_000);
     let wait_res = tokio::select! {
@@ -614,12 +614,30 @@ pub(crate) async fn wait_until_cancelled(cancel_flag: &AtomicBool) {
     }
 }
 
+async fn drain_check_tail(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> Vec<u8> {
+    let Some(mut reader) = pipe else {
+        return Vec::new();
+    };
+    let mut tail = Vec::new();
+    let mut chunk = [0; MAX_EVIDENCE_VALUE_BYTES];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        tail.extend_from_slice(&chunk[..n]);
+        tail.drain(..tail.len().saturating_sub(MAX_EVIDENCE_VALUE_BYTES));
+    }
+    tail
+}
+
 fn summarize_streams(stdout_bytes: &[u8], stderr_bytes: &[u8]) -> String {
-    let err_txt = String::from_utf8_lossy(stderr_bytes);
-    if !err_txt.trim().is_empty() {
-        err_txt.trim().to_string()
-    } else {
-        String::from_utf8_lossy(stdout_bytes).trim().to_string()
+    // Cargo writes test assertions to stdout and build diagnostics to stderr.
+    let stdout = String::from_utf8_lossy(stdout_bytes);
+    let stderr = String::from_utf8_lossy(stderr_bytes);
+    match (stdout.trim(), stderr.trim()) {
+        ("", err) => err.to_string(),
+        (out, "") => out.to_string(),
+        (out, err) => format!("stdout:\n{out}\nstderr:\n{err}"),
     }
 }
 
@@ -630,5 +648,38 @@ fn clean_transient_untracked(worktree_root: &Path, pre_untracked: &BTreeSet<Stri
     for rel in post_untracked.difference(pre_untracked) {
         let full = worktree_root.join(rel);
         let _ = fs::remove_file(&full);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use spectl_core::model::ConfigScriptConfig;
+
+    #[tokio::test]
+    async fn failed_check_keeps_both_output_tails() {
+        let root = tempfile::tempdir().unwrap();
+        let hook = ProfileHookConfig {
+            id: "unit".into(),
+            script: ConfigScriptConfig {
+                shell: ScriptShell::Sh,
+                working_dir: None,
+                env: BTreeMap::new(),
+                run: r#"printf 'early stdout%10000sassertion failed\n' x
+                        printf 'early stderr%10000stest failed\n' x >&2
+                        exit 101"#
+                    .into(),
+            },
+            timeout: None,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = run_single_check(&hook, root.path(), &BTreeMap::new(), &cancel).await;
+        let CheckExecResult::Failed(message) = result else {
+            panic!("expected a failed check");
+        };
+        assert!(message.contains("exited with code 101"));
+        assert!(message.contains("assertion failed"));
+        assert!(message.contains("test failed"));
+        assert!(!message.contains("early"));
     }
 }
