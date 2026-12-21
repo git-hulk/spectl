@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spectl.local/schemas/v1alpha1/flow-agent-io.schema.json",
+  "title": "spectl Workflow Agent I/O Payloads",
+  "oneOf": [
+    { "$ref": "#/$defs/researchOutput" },
+    { "$ref": "#/$defs/coderOutput" },
+    { "$ref": "#/$defs/reviewVerdict" }
+  ],
+  "$defs": {
+    "researchOutput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["summary"],
+      "properties": {
+        "summary": { "type": "string", "minLength": 1 },
+        "citations": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "constraints": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "coderOutput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["summary", "assumptions", "selfVerified"],
+      "properties": {
+        "summary": { "type": "string", "minLength": 1 },
+        "assumptions": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "selfVerified": { "type": "boolean" }
+      }
+    },
+    "reviewFinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["severity", "title", "file", "detail"],
+      "properties": {
+        "severity": { "enum": ["P0", "P1", "P2", "P3"] },
+        "title": { "type": "string", "minLength": 1 },
+        "file": { "type": "string", "minLength": 1 },
+        "line": { "type": "integer", "minimum": 1 },
+        "detail": { "type": "string", "minLength": 1 }
+      }
+    },
+    "reviewVerdict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approved", "findings", "verificationNote"],
+      "properties": {
+        "approved": { "type": "boolean" },
+        "findings": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/reviewFinding" }
+        },
+        "verificationNote": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

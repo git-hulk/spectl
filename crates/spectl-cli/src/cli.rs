@@ -195,4 +195,46 @@ pub enum WorkflowCommands {
         #[arg(long, value_enum, default_value_t = TextOrJsonFormat::Console)]
         format: TextOrJsonFormat,
     },
+    /// Execute a multi-agent workflow through verification, review, and landing
+    Run(WorkflowRunCliArgs),
+    /// Inspect live stage, role, and round status of the active or latest workflow run
+    Status(WorkflowStatusCliArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WorkflowRunCliArgs {
+    /// Workflow name declared under workflows.<name> (defaults to defaultWorkflow)
+    #[arg(long = "type")]
+    pub workflow_type: Option<String>,
+
+    /// Target engineering goal or defect description
+    #[arg(long)]
+    pub goal: String,
+
+    /// Land one atomic commit per passed shard onto HEAD (requires clean working tree)
+    #[arg(long)]
+    pub commit: bool,
+
+    /// Explicitly authorize FlowPlan shards with allowProtected: true
+    #[arg(long)]
+    pub allow_protected_plan: bool,
+
+    /// Output format
+    #[arg(long, value_enum, default_value_t = TextOrJsonFormat::Console)]
+    pub format: TextOrJsonFormat,
+
+    /// Optional file path for atomic report output
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkflowStatusCliArgs {
+    /// Optional specific workflow run ID (defaults to active or most recent run)
+    #[arg(long)]
+    pub id: Option<String>,
+
+    /// Output format
+    #[arg(long, value_enum, default_value_t = TextOrJsonFormat::Console)]
+    pub format: TextOrJsonFormat,
 }

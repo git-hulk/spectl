@@ -16,6 +16,10 @@ pub enum WorkflowDiagnosticCode {
     WorktreeError,
     ProfileHookFailed,
     ServiceStartFailed,
+    AgentExecutionFailed,
+    AgentOutputInvalid,
+    ReviewRejected,
+    Cancelled,
 }
 
 impl WorkflowDiagnosticCode {
@@ -32,6 +36,10 @@ impl WorkflowDiagnosticCode {
             Self::WorktreeError => "WORKTREE_ERROR",
             Self::ProfileHookFailed => "PROFILE_HOOK_FAILED",
             Self::ServiceStartFailed => "SERVICE_START_FAILED",
+            Self::AgentExecutionFailed => "AGENT_EXECUTION_FAILED",
+            Self::AgentOutputInvalid => "AGENT_OUTPUT_INVALID",
+            Self::ReviewRejected => "REVIEW_REJECTED",
+            Self::Cancelled => "CANCELLED",
         }
     }
 }

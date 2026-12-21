@@ -1,0 +1,1830 @@
+use crate::compiler::compile_workflows;
+use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
+use crate::guardrail::{BaselineManifest, compute_worktree_state_hash, verify_readonly_unchanged};
+use crate::model::{
+    CompiledStage, CompiledWorkflow, ExecutionMode, StageKind, StageRoleBinding, WorkflowDefaults,
+};
+use crate::plan::{
+    CompiledFlowPlan, FlowDesign, PlanValidationContext, ShardPlan, compile_flow_plan,
+};
+use crate::runtime::{
+    AgentCallError, AgentTurnRequest, ResearchOutput, ReviewVerdict, run_design_turn,
+    run_implement_turn, run_research_turn, run_review_turn,
+};
+use crate::sandbox::{WorktreeSandbox, expand_shard_env, lease_ports, workflow_cache_root};
+use crate::status::{
+    ItemState, RoundRecord, StatusStore, VerifySummary, WorkflowRunState, WorkflowStatus,
+    next_workflow_run_id,
+};
+use crate::verify::{VerifyOutcome, VerifyRequest, VerifyTarget, run_verify_stage};
+use chrono::Utc;
+use spectl_core::compiler::load_and_compile_project;
+use spectl_core::error::ExitCode;
+use spectl_core::model::StringOrEnv;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Semaphore;
+
+pub struct WorkflowRunOptions {
+    pub workflows_path: PathBuf,
+    pub config_path: PathBuf,
+    pub repo_root: PathBuf,
+    pub workflow_type: Option<String>,
+    pub goal: String,
+    pub commit: bool,
+    pub allow_protected_plan: bool,
+    pub cancel_flag: Arc<AtomicBool>,
+}
+
+struct SharedRunEnv {
+    repo_root: PathBuf,
+    defaults: WorkflowDefaults,
+    manifest: BaselineManifest,
+    forbidden_env_vars: BTreeSet<String>,
+    secret_values: Vec<String>,
+    known_spec_ids: Option<BTreeSet<String>>,
+    allow_protected_plan: bool,
+    status: Arc<StatusStore>,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+struct DesignStageInput<'a> {
+    stage: &'a CompiledStage,
+    workflow: &'a CompiledWorkflow,
+    worktree_dir: &'a Path,
+    goal: &'a str,
+    research_notes: &'a [(String, ResearchOutput)],
+}
+
+struct ReviewBatchInput<'a> {
+    review_stage: &'a CompiledStage,
+    shard: &'a ShardPlan,
+    design: &'a FlowDesign,
+    shard_dir: &'a Path,
+    wave_base_sha: &'a str,
+    round: usize,
+    enforce_per_role_hash: bool,
+}
+
+struct SingleReviewerInput<'a> {
+    stage_name: &'a str,
+    role: &'a StageRoleBinding,
+    shard: &'a ShardPlan,
+    design: &'a FlowDesign,
+    diff_text: &'a str,
+    shard_dir: &'a Path,
+    round: usize,
+}
+
+struct RoleProgressUpdate<'a> {
+    stage_name: &'a str,
+    role_name: &'a str,
+    state: ItemState,
+    round: usize,
+    note: Option<String>,
+}
+
+struct ShardRoundStart<'a> {
+    stage_name: &'a str,
+    role_name: &'a str,
+    shard_id: &'a str,
+    round: usize,
+    max_rounds: usize,
+}
+
+struct PreflightFailure<'a> {
+    run_id: &'a str,
+    wf_type: &'a str,
+    goal: &'a str,
+    started_at: &'a str,
+}
+enum ShardLoopResult {
+    Passed,
+    FastFail(Vec<WorkflowDiagnostic>),
+    GuardrailViolation(Vec<WorkflowDiagnostic>),
+    RuntimeError(Vec<WorkflowDiagnostic>),
+    Cancelled,
+}
+
+/// Execute a deterministic multi-agent workflow end to end with live `status.json` updates.
+pub async fn run_workflow(opts: WorkflowRunOptions) -> WorkflowStatus {
+    let run_id = next_workflow_run_id();
+    let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    let compiled_wfs = match compile_workflows(&opts.workflows_path) {
+        Ok(c) => c,
+        Err(diags) => {
+            return preflight_failed_status(
+                PreflightFailure {
+                    run_id: &run_id,
+                    wf_type: opts.workflow_type.as_deref().unwrap_or("unknown"),
+                    goal: &opts.goal,
+                    started_at: &started_at,
+                },
+                diags,
+                ExitCode::Invalid.as_i32(),
+            );
+        }
+    };
+
+    let selected_name = match opts
+        .workflow_type
+        .as_deref()
+        .or(compiled_wfs.default_workflow.as_deref())
+    {
+        Some(name) => name.to_string(),
+        None => {
+            return preflight_failed_status(
+                PreflightFailure {
+                    run_id: &run_id,
+                    wf_type: "unspecified",
+                    goal: &opts.goal,
+                    started_at: &started_at,
+                },
+                vec![WorkflowDiagnostic::new(
+                    WorkflowDiagnosticCode::UnknownWorkflow,
+                    "multiple workflows exist and no defaultWorkflow is set; pass --type <NAME>",
+                )],
+                ExitCode::Invalid.as_i32(),
+            );
+        }
+    };
+
+    let Some(workflow) = compiled_wfs.workflows.get(&selected_name).cloned() else {
+        return preflight_failed_status(
+            PreflightFailure {
+                run_id: &run_id,
+                wf_type: &selected_name,
+                goal: &opts.goal,
+                started_at: &started_at,
+            },
+            vec![WorkflowDiagnostic::new(
+                WorkflowDiagnosticCode::UnknownWorkflow,
+                format!("workflow '{selected_name}' is not defined in workflows configuration"),
+            )],
+            ExitCode::Invalid.as_i32(),
+        );
+    };
+
+    let uses_profile = workflow
+        .stages
+        .iter()
+        .any(|st| st.kind == StageKind::Verify && st.profile.is_some());
+    let cfg_opt = if uses_profile || opts.config_path.is_file() {
+        if uses_profile && !opts.config_path.is_file() {
+            return preflight_failed_status(
+                PreflightFailure {
+                    run_id: &run_id,
+                    wf_type: &selected_name,
+                    goal: &opts.goal,
+                    started_at: &started_at,
+                },
+                vec![WorkflowDiagnostic::new(
+                    WorkflowDiagnosticCode::SchemaError,
+                    format!(
+                        "verify stage declares a spectl profile, but '{}' does not exist",
+                        opts.config_path.display()
+                    ),
+                )],
+                ExitCode::Invalid.as_i32(),
+            );
+        }
+        Some(opts.config_path.as_path())
+    } else {
+        None
+    };
+
+    let (forbidden_env_vars, secret_values, known_spec_ids) =
+        inspect_project_auth_and_specs(cfg_opt);
+
+    let manifest = match BaselineManifest::capture(
+        &opts.repo_root,
+        &opts.workflows_path,
+        cfg_opt,
+        &compiled_wfs.defaults.protected_paths,
+    ) {
+        Ok(m) => m,
+        Err(diags) => {
+            return preflight_failed_status(
+                PreflightFailure {
+                    run_id: &run_id,
+                    wf_type: &selected_name,
+                    goal: &opts.goal,
+                    started_at: &started_at,
+                },
+                diags,
+                ExitCode::Invalid.as_i32(),
+            );
+        }
+    };
+
+    let cache_root = match workflow_cache_root(&opts.repo_root) {
+        Ok(r) => r,
+        Err(d) => {
+            return preflight_failed_status(
+                PreflightFailure {
+                    run_id: &run_id,
+                    wf_type: &selected_name,
+                    goal: &opts.goal,
+                    started_at: &started_at,
+                },
+                vec![d],
+                ExitCode::RuntimeError.as_i32(),
+            );
+        }
+    };
+
+    let initial_status = WorkflowStatus {
+        api_version: "spectl/v1alpha1".to_string(),
+        kind: "WorkflowStatus".to_string(),
+        run_id: run_id.clone(),
+        workflow_type: selected_name.clone(),
+        goal: opts.goal.clone(),
+        state: WorkflowRunState::Running,
+        started_at: started_at.clone(),
+        elapsed_ms: 0,
+        base_git_sha: manifest.base_git_sha.clone(),
+        baseline_manifest_digest: manifest.manifest_digest.clone(),
+        current_stage: None,
+        stages: Vec::new(),
+        shards: Vec::new(),
+        integrated_verify: None,
+        diagnostics: Vec::new(),
+        exit_code: 0,
+    };
+
+    let status = match StatusStore::initialize(
+        cache_root,
+        &workflow,
+        compiled_wfs.defaults.max_rounds,
+        initial_status,
+    ) {
+        Ok(s) => Arc::new(s),
+        Err(d) => {
+            return preflight_failed_status(
+                PreflightFailure {
+                    run_id: &run_id,
+                    wf_type: &selected_name,
+                    goal: &opts.goal,
+                    started_at: &started_at,
+                },
+                vec![d],
+                ExitCode::RuntimeError.as_i32(),
+            );
+        }
+    };
+
+    let mut sandbox = match WorktreeSandbox::create(&opts.repo_root, &run_id, opts.commit) {
+        Ok(sb) => sb,
+        Err(d) => {
+            let code = if d.code == WorkflowDiagnosticCode::GuardrailViolation {
+                ExitCode::Invalid.as_i32()
+            } else {
+                ExitCode::RuntimeError.as_i32()
+            };
+            return status.finish(WorkflowRunState::Error, code, vec![d]);
+        }
+    };
+
+    let env = Arc::new(SharedRunEnv {
+        repo_root: opts.repo_root.clone(),
+        defaults: compiled_wfs.defaults,
+        manifest,
+        forbidden_env_vars,
+        secret_values,
+        known_spec_ids,
+        allow_protected_plan: opts.allow_protected_plan,
+        status: Arc::clone(&status),
+        cancel_flag: Arc::clone(&opts.cancel_flag),
+    });
+
+    let mut research_notes: Vec<(String, ResearchOutput)> = Vec::new();
+    let mut flow_plan: Option<CompiledFlowPlan> = None;
+
+    for stage in &workflow.stages {
+        if env.cancel_flag.load(Ordering::SeqCst) {
+            sandbox.cleanup();
+            return status.finish(
+                WorkflowRunState::Cancelled,
+                ExitCode::Interrupted.as_i32(),
+                vec![WorkflowDiagnostic::new(
+                    WorkflowDiagnosticCode::Cancelled,
+                    "workflow interrupted by signal",
+                )],
+            );
+        }
+
+        match stage.kind {
+            StageKind::Research => {
+                match execute_research_stage(stage, sandbox.integration_dir(), &opts.goal, &env)
+                    .await
+                {
+                    Ok(notes) => research_notes.extend(notes),
+                    Err((state, code, diags)) => {
+                        sandbox.cleanup();
+                        return status.finish(state, code, diags);
+                    }
+                }
+            }
+            StageKind::Design => {
+                match execute_design_stage(
+                    DesignStageInput {
+                        stage,
+                        workflow: &workflow,
+                        worktree_dir: sandbox.integration_dir(),
+                        goal: &opts.goal,
+                        research_notes: &research_notes,
+                    },
+                    &env,
+                )
+                .await
+                {
+                    Ok(plan) => {
+                        status.register_plan(&plan, env.defaults.max_rounds);
+                        flow_plan = Some(plan);
+                    }
+                    Err((state, code, diags)) => {
+                        sandbox.cleanup();
+                        return status.finish(state, code, diags);
+                    }
+                }
+            }
+            StageKind::Implement | StageKind::Verify | StageKind::Review => {}
+        }
+    }
+
+    let implement_stage = workflow
+        .stages
+        .iter()
+        .find(|s| s.kind == StageKind::Implement)
+        .cloned();
+    let verify_stage = workflow
+        .stages
+        .iter()
+        .find(|s| s.kind == StageKind::Verify)
+        .cloned();
+    let review_stage = workflow
+        .stages
+        .iter()
+        .find(|s| s.kind == StageKind::Review)
+        .cloned();
+
+    if let Some(ref impl_st) = implement_stage {
+        let plan = match flow_plan {
+            Some(p) => p,
+            None => {
+                let synth = synthesize_default_plan(&opts.goal, impl_st);
+                status.register_plan(&synth, env.defaults.max_rounds);
+                synth
+            }
+        };
+
+        let review_waits_for_verify = match (&verify_stage, &review_stage) {
+            (Some(vs), Some(rs)) => stage_depends_on(&workflow, &rs.name, &vs.name),
+            _ => true,
+        };
+
+        mark_stage_state(&status, &impl_st.name, ItemState::Running);
+
+        for (wave_idx, wave) in plan.waves.iter().enumerate() {
+            let mut shard_dirs: Vec<(ShardPlan, PathBuf)> = Vec::with_capacity(wave.len());
+            for shard in wave {
+                match sandbox.create_shard_worktree(&shard.id) {
+                    Ok(dir) => shard_dirs.push((shard.clone(), dir)),
+                    Err(d) => {
+                        sandbox.cleanup();
+                        return status.finish(
+                            WorkflowRunState::Error,
+                            ExitCode::RuntimeError.as_i32(),
+                            vec![d],
+                        );
+                    }
+                }
+            }
+
+            let wave_base_sha = match sandbox.current_integration_sha() {
+                Ok(sha) => sha,
+                Err(d) => {
+                    sandbox.cleanup();
+                    return status.finish(
+                        WorkflowRunState::Error,
+                        ExitCode::RuntimeError.as_i32(),
+                        vec![d],
+                    );
+                }
+            };
+
+            let wave_outcomes = execute_wave_shards(
+                WaveExecInput {
+                    wave_number: wave_idx + 1,
+                    wave_base_sha: &wave_base_sha,
+                    shards: &shard_dirs,
+                    plan_design: &plan.design,
+                    research_notes: &research_notes,
+                    impl_stage: impl_st,
+                    verify_stage: verify_stage.as_ref(),
+                    review_stage: review_stage.as_ref(),
+                    review_waits_for_verify,
+                },
+                &env,
+            )
+            .await;
+
+            for outcome in wave_outcomes {
+                match outcome {
+                    ShardLoopResult::Passed => {}
+                    ShardLoopResult::Cancelled => {
+                        sandbox.cleanup();
+                        return status.finish(
+                            WorkflowRunState::Cancelled,
+                            ExitCode::Interrupted.as_i32(),
+                            vec![WorkflowDiagnostic::new(
+                                WorkflowDiagnosticCode::Cancelled,
+                                "workflow interrupted by signal",
+                            )],
+                        );
+                    }
+                    ShardLoopResult::GuardrailViolation(diags) => {
+                        mark_stage_state(&status, &impl_st.name, ItemState::Rejected);
+                        sandbox.cleanup();
+                        return status.finish(
+                            WorkflowRunState::Error,
+                            ExitCode::Invalid.as_i32(),
+                            diags,
+                        );
+                    }
+                    ShardLoopResult::RuntimeError(diags) => {
+                        mark_stage_state(&status, &impl_st.name, ItemState::Rejected);
+                        sandbox.cleanup();
+                        return status.finish(
+                            WorkflowRunState::Error,
+                            ExitCode::RuntimeError.as_i32(),
+                            diags,
+                        );
+                    }
+                    ShardLoopResult::FastFail(diags) => {
+                        mark_stage_state(&status, &impl_st.name, ItemState::FastFail);
+                        sandbox.cleanup();
+                        return status.finish(
+                            WorkflowRunState::FastFail,
+                            ExitCode::FailureGate.as_i32(),
+                            diags,
+                        );
+                    }
+                }
+            }
+
+            for (shard, shard_dir) in &shard_dirs {
+                let subject = shard.commit_subject.as_deref().unwrap_or(&shard.title);
+                match sandbox.commit_shard_changes(shard_dir, &shard.id, subject) {
+                    Ok(Some(commit_sha)) => match sandbox.integrate_shard(&commit_sha, &shard.id) {
+                        Ok(integrated_sha) => {
+                            status.mutate(|st| {
+                                if let Some(sp) = st.shards.iter_mut().find(|s| s.id == shard.id) {
+                                    sp.integrated_commit_sha = Some(integrated_sha);
+                                }
+                            });
+                        }
+                        Err(d) => {
+                            sandbox.cleanup();
+                            return status.finish(
+                                WorkflowRunState::Error,
+                                ExitCode::RuntimeError.as_i32(),
+                                vec![d],
+                            );
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(d) => {
+                        sandbox.cleanup();
+                        return status.finish(
+                            WorkflowRunState::Error,
+                            ExitCode::RuntimeError.as_i32(),
+                            vec![d],
+                        );
+                    }
+                }
+            }
+        }
+
+        mark_stage_state(&status, &impl_st.name, ItemState::Passed);
+        if let Some(ref rs) = review_stage {
+            mark_stage_state(&status, &rs.name, ItemState::Passed);
+        }
+    }
+
+    if let Some(ref vs) = verify_stage {
+        mark_stage_state(&status, &vs.name, ItemState::Running);
+        let any_protected = env.allow_protected_plan;
+        let lease = match lease_ports(env.defaults.ports_per_shard) {
+            Ok(l) => l,
+            Err(d) => {
+                sandbox.cleanup();
+                return status.finish(
+                    WorkflowRunState::Error,
+                    ExitCode::RuntimeError.as_i32(),
+                    vec![d],
+                );
+            }
+        };
+        let ports = lease.release();
+        let shard_env = expand_shard_env(
+            &env.defaults.shard_env,
+            &ports,
+            "integrated",
+            sandbox.integration_dir(),
+        );
+        let v_req = VerifyRequest {
+            worktree_root: sandbox.integration_dir(),
+            base_git_sha: sandbox.base_git_sha(),
+            stage: vs,
+            manifest: &env.manifest,
+            shard_env: &shard_env,
+            max_parallel: env.defaults.max_parallel,
+            target: VerifyTarget::IntegratedAll {
+                allow_protected: any_protected,
+            },
+            cancel_flag: &env.cancel_flag,
+        };
+
+        match run_verify_stage(&v_req).await {
+            VerifyOutcome::Passed { summary } => {
+                status.mutate(|st| {
+                    st.integrated_verify = Some(VerifySummary {
+                        passed: true,
+                        summary,
+                    });
+                });
+                mark_stage_state(&status, &vs.name, ItemState::Passed);
+            }
+            VerifyOutcome::Failed { failures } => {
+                let summary = failures.join("; ");
+                status.mutate(|st| {
+                    st.integrated_verify = Some(VerifySummary {
+                        passed: false,
+                        summary: summary.clone(),
+                    });
+                });
+                mark_stage_state(&status, &vs.name, ItemState::FastFail);
+                sandbox.cleanup();
+                return status.finish(
+                    WorkflowRunState::FastFail,
+                    ExitCode::FailureGate.as_i32(),
+                    vec![WorkflowDiagnostic::new(
+                        WorkflowDiagnosticCode::ProfileHookFailed,
+                        format!("post-integration verification failed: {summary}"),
+                    )],
+                );
+            }
+            VerifyOutcome::GuardrailOrScopeViolation(diags) => {
+                mark_stage_state(&status, &vs.name, ItemState::Rejected);
+                sandbox.cleanup();
+                return status.finish(WorkflowRunState::Error, ExitCode::Invalid.as_i32(), diags);
+            }
+            VerifyOutcome::RuntimeError(diags) => {
+                mark_stage_state(&status, &vs.name, ItemState::Rejected);
+                sandbox.cleanup();
+                return status.finish(
+                    WorkflowRunState::Error,
+                    ExitCode::RuntimeError.as_i32(),
+                    diags,
+                );
+            }
+            VerifyOutcome::Cancelled => {
+                sandbox.cleanup();
+                return status.finish(
+                    WorkflowRunState::Cancelled,
+                    ExitCode::Interrupted.as_i32(),
+                    vec![WorkflowDiagnostic::new(
+                        WorkflowDiagnosticCode::Cancelled,
+                        "workflow interrupted during integrated verification",
+                    )],
+                );
+            }
+        }
+    }
+
+    if let Err(d) = sandbox.land_into_main(opts.commit) {
+        sandbox.cleanup();
+        return status.finish(
+            WorkflowRunState::Error,
+            ExitCode::RuntimeError.as_i32(),
+            vec![d],
+        );
+    }
+
+    sandbox.cleanup();
+    status.finish(
+        WorkflowRunState::Passed,
+        ExitCode::Success.as_i32(),
+        Vec::new(),
+    )
+}
+
+async fn execute_research_stage(
+    stage: &CompiledStage,
+    worktree_dir: &Path,
+    goal: &str,
+    env: &Arc<SharedRunEnv>,
+) -> Result<Vec<(String, ResearchOutput)>, (WorkflowRunState, i32, Vec<WorkflowDiagnostic>)> {
+    mark_stage_state(&env.status, &stage.name, ItemState::Running);
+    let before_hash = compute_worktree_state_hash(worktree_dir).map_err(|d| {
+        (
+            WorkflowRunState::Error,
+            ExitCode::RuntimeError.as_i32(),
+            vec![d],
+        )
+    })?;
+
+    let mut collected = Vec::with_capacity(stage.roles.len());
+
+    if stage.mode == ExecutionMode::Sequential || stage.roles.len() == 1 {
+        for role in &stage.roles {
+            update_role_progress(
+                &env.status,
+                RoleProgressUpdate {
+                    stage_name: &stage.name,
+                    role_name: &role.name,
+                    state: ItemState::Running,
+                    round: 1,
+                    note: None,
+                },
+            );
+            let ctx_json = serde_json::json!({ "goal": goal });
+            let prompt = "Research the repository in read-only mode for the given goal and emit JSON { \"summary\": string, \"citations\"?: string[], \"constraints\"?: string[] }.";
+            let req = AgentTurnRequest {
+                stage_name: &stage.name,
+                stage_kind: StageKind::Research,
+                role,
+                worktree_dir,
+                repo_root: &env.repo_root,
+                shard_id: None,
+                round: 1,
+                prompt,
+                context: &ctx_json,
+                forbidden_env_vars: &env.forbidden_env_vars,
+                secret_values: &env.secret_values,
+                cancel_flag: &env.cancel_flag,
+            };
+
+            let out = match run_research_turn(&req).await {
+                Ok(o) => o,
+                Err(AgentCallError::Cancelled) => {
+                    return Err((
+                        WorkflowRunState::Cancelled,
+                        ExitCode::Interrupted.as_i32(),
+                        vec![WorkflowDiagnostic::new(
+                            WorkflowDiagnosticCode::Cancelled,
+                            "workflow interrupted during research",
+                        )],
+                    ));
+                }
+                Err(AgentCallError::Diagnostic(diags)) => {
+                    update_role_progress(
+                        &env.status,
+                        RoleProgressUpdate {
+                            stage_name: &stage.name,
+                            role_name: &role.name,
+                            state: ItemState::Rejected,
+                            round: 1,
+                            note: None,
+                        },
+                    );
+                    mark_stage_state(&env.status, &stage.name, ItemState::Rejected);
+                    return Err((
+                        WorkflowRunState::Error,
+                        ExitCode::RuntimeError.as_i32(),
+                        diags,
+                    ));
+                }
+            };
+
+            if let Err(d) = verify_readonly_unchanged(&before_hash, worktree_dir, &role.name) {
+                update_role_progress(
+                    &env.status,
+                    RoleProgressUpdate {
+                        stage_name: &stage.name,
+                        role_name: &role.name,
+                        state: ItemState::Rejected,
+                        round: 1,
+                        note: None,
+                    },
+                );
+                mark_stage_state(&env.status, &stage.name, ItemState::Rejected);
+                return Err((WorkflowRunState::Error, ExitCode::Invalid.as_i32(), vec![d]));
+            }
+            update_role_progress(
+                &env.status,
+                RoleProgressUpdate {
+                    stage_name: &stage.name,
+                    role_name: &role.name,
+                    state: ItemState::Passed,
+                    round: 1,
+                    note: Some(out.summary.clone()),
+                },
+            );
+            collected.push((role.name.clone(), out));
+        }
+    } else {
+        let sem = Arc::new(Semaphore::new(env.defaults.max_parallel.max(1)));
+        let mut handles = Vec::with_capacity(stage.roles.len());
+        for role in stage.roles.clone() {
+            update_role_progress(
+                &env.status,
+                RoleProgressUpdate {
+                    stage_name: &stage.name,
+                    role_name: &role.name,
+                    state: ItemState::Running,
+                    round: 1,
+                    note: None,
+                },
+            );
+            let sem_cl = Arc::clone(&sem);
+            let env_cl = Arc::clone(env);
+            let wt = worktree_dir.to_path_buf();
+            let stage_name = stage.name.clone();
+            let goal_cl = goal.to_string();
+            handles.push(tokio::spawn(async move {
+                let _permit = sem_cl.acquire_owned().await.ok();
+                let ctx_json = serde_json::json!({ "goal": goal_cl });
+                let prompt = "Research the repository in read-only mode for the given goal and emit JSON { \"summary\": string, \"citations\"?: string[], \"constraints\"?: string[] }.";
+                let req = AgentTurnRequest {
+                    stage_name: &stage_name,
+                    stage_kind: StageKind::Research,
+                    role: &role,
+                    worktree_dir: &wt,
+                    repo_root: &env_cl.repo_root,
+                    shard_id: None,
+                    round: 1,
+                    prompt,
+                    context: &ctx_json,
+                    forbidden_env_vars: &env_cl.forbidden_env_vars,
+                    secret_values: &env_cl.secret_values,
+                    cancel_flag: &env_cl.cancel_flag,
+                };
+                let res = run_research_turn(&req).await;
+                (role.name, res)
+            }));
+        }
+
+        for h in handles {
+            let (role_name, res) = h.await.map_err(|e| {
+                (
+                    WorkflowRunState::Error,
+                    ExitCode::RuntimeError.as_i32(),
+                    vec![WorkflowDiagnostic::new(
+                        WorkflowDiagnosticCode::AgentExecutionFailed,
+                        format!("research task panicked: {e}"),
+                    )],
+                )
+            })?;
+            match res {
+                Ok(out) => {
+                    update_role_progress(
+                        &env.status,
+                        RoleProgressUpdate {
+                            stage_name: &stage.name,
+                            role_name: &role_name,
+                            state: ItemState::Passed,
+                            round: 1,
+                            note: Some(out.summary.clone()),
+                        },
+                    );
+                    collected.push((role_name, out));
+                }
+                Err(AgentCallError::Cancelled) => {
+                    return Err((
+                        WorkflowRunState::Cancelled,
+                        ExitCode::Interrupted.as_i32(),
+                        vec![WorkflowDiagnostic::new(
+                            WorkflowDiagnosticCode::Cancelled,
+                            "workflow interrupted during research",
+                        )],
+                    ));
+                }
+                Err(AgentCallError::Diagnostic(diags)) => {
+                    update_role_progress(
+                        &env.status,
+                        RoleProgressUpdate {
+                            stage_name: &stage.name,
+                            role_name: &role_name,
+                            state: ItemState::Rejected,
+                            round: 1,
+                            note: None,
+                        },
+                    );
+                    mark_stage_state(&env.status, &stage.name, ItemState::Rejected);
+                    return Err((
+                        WorkflowRunState::Error,
+                        ExitCode::RuntimeError.as_i32(),
+                        diags,
+                    ));
+                }
+            }
+        }
+
+        if let Err(d) = verify_readonly_unchanged(&before_hash, worktree_dir, &stage.name) {
+            mark_stage_state(&env.status, &stage.name, ItemState::Rejected);
+            return Err((WorkflowRunState::Error, ExitCode::Invalid.as_i32(), vec![d]));
+        }
+    }
+
+    mark_stage_state(&env.status, &stage.name, ItemState::Passed);
+    Ok(collected)
+}
+
+async fn execute_design_stage(
+    input: DesignStageInput<'_>,
+    env: &Arc<SharedRunEnv>,
+) -> Result<CompiledFlowPlan, (WorkflowRunState, i32, Vec<WorkflowDiagnostic>)> {
+    mark_stage_state(&env.status, &input.stage.name, ItemState::Running);
+    let before_hash = compute_worktree_state_hash(input.worktree_dir).map_err(|d| {
+        (
+            WorkflowRunState::Error,
+            ExitCode::RuntimeError.as_i32(),
+            vec![d],
+        )
+    })?;
+
+    let mut latest_plan: Option<CompiledFlowPlan> = None;
+    let implement_roles: Vec<&str> = input
+        .workflow
+        .stages
+        .iter()
+        .filter(|s| s.kind == StageKind::Implement)
+        .flat_map(|s| s.roles.iter().map(|r| r.name.as_str()))
+        .collect();
+    let review_roles: Vec<&str> = input
+        .workflow
+        .stages
+        .iter()
+        .filter(|s| s.kind == StageKind::Review)
+        .flat_map(|s| s.roles.iter().map(|r| r.name.as_str()))
+        .collect();
+
+    for role in &input.stage.roles {
+        update_role_progress(
+            &env.status,
+            RoleProgressUpdate {
+                stage_name: &input.stage.name,
+                role_name: &role.name,
+                state: ItemState::Running,
+                round: 1,
+                note: None,
+            },
+        );
+        let ctx_json = serde_json::json!({
+            "goal": input.goal,
+            "implementRoles": implement_roles,
+            "reviewRoles": review_roles,
+            "knownSpecIds": env.known_spec_ids,
+            "research": input.research_notes.iter().map(|(r, o)| serde_json::json!({"role": r, "output": o})).collect::<Vec<_>>(),
+        });
+        let prompt = "Synthesize research findings in read-only mode and emit a valid spectl/v1alpha1 FlowPlan JSON object with disjoint ownedPaths per parallel wave.";
+        let req = AgentTurnRequest {
+            stage_name: &input.stage.name,
+            stage_kind: StageKind::Design,
+            role,
+            worktree_dir: input.worktree_dir,
+            repo_root: &env.repo_root,
+            shard_id: None,
+            round: 1,
+            prompt,
+            context: &ctx_json,
+            forbidden_env_vars: &env.forbidden_env_vars,
+            secret_values: &env.secret_values,
+            cancel_flag: &env.cancel_flag,
+        };
+
+        let raw_val = match run_design_turn(&req).await {
+            Ok(v) => v,
+            Err(AgentCallError::Cancelled) => {
+                return Err((
+                    WorkflowRunState::Cancelled,
+                    ExitCode::Interrupted.as_i32(),
+                    vec![WorkflowDiagnostic::new(
+                        WorkflowDiagnosticCode::Cancelled,
+                        "workflow interrupted during design",
+                    )],
+                ));
+            }
+            Err(AgentCallError::Diagnostic(diags)) => {
+                update_role_progress(
+                    &env.status,
+                    RoleProgressUpdate {
+                        stage_name: &input.stage.name,
+                        role_name: &role.name,
+                        state: ItemState::Rejected,
+                        round: 1,
+                        note: None,
+                    },
+                );
+                mark_stage_state(&env.status, &input.stage.name, ItemState::Rejected);
+                return Err((
+                    WorkflowRunState::Error,
+                    ExitCode::RuntimeError.as_i32(),
+                    diags,
+                ));
+            }
+        };
+
+        if let Err(d) = verify_readonly_unchanged(&before_hash, input.worktree_dir, &role.name) {
+            update_role_progress(
+                &env.status,
+                RoleProgressUpdate {
+                    stage_name: &input.stage.name,
+                    role_name: &role.name,
+                    state: ItemState::Rejected,
+                    round: 1,
+                    note: None,
+                },
+            );
+            mark_stage_state(&env.status, &input.stage.name, ItemState::Rejected);
+            return Err((WorkflowRunState::Error, ExitCode::Invalid.as_i32(), vec![d]));
+        }
+
+        let plan_ctx = PlanValidationContext {
+            workflow: input.workflow,
+            known_spec_ids: env.known_spec_ids.as_ref(),
+            allow_protected_plan: env.allow_protected_plan,
+            display_source: &role.name,
+        };
+        let compiled_plan = compile_flow_plan(&raw_val, &plan_ctx).map_err(|diags| {
+            update_role_progress(
+                &env.status,
+                RoleProgressUpdate {
+                    stage_name: &input.stage.name,
+                    role_name: &role.name,
+                    state: ItemState::Rejected,
+                    round: 1,
+                    note: None,
+                },
+            );
+            mark_stage_state(&env.status, &input.stage.name, ItemState::Rejected);
+            (WorkflowRunState::Error, ExitCode::Invalid.as_i32(), diags)
+        })?;
+
+        update_role_progress(
+            &env.status,
+            RoleProgressUpdate {
+                stage_name: &input.stage.name,
+                role_name: &role.name,
+                state: ItemState::Passed,
+                round: 1,
+                note: Some(compiled_plan.design.summary.clone()),
+            },
+        );
+        latest_plan = Some(compiled_plan);
+    }
+
+    mark_stage_state(&env.status, &input.stage.name, ItemState::Passed);
+    Ok(latest_plan.expect("design stage has at least one role"))
+}
+
+struct WaveExecInput<'a> {
+    wave_number: usize,
+    wave_base_sha: &'a str,
+    shards: &'a [(ShardPlan, PathBuf)],
+    plan_design: &'a FlowDesign,
+    research_notes: &'a [(String, ResearchOutput)],
+    impl_stage: &'a CompiledStage,
+    verify_stage: Option<&'a CompiledStage>,
+    review_stage: Option<&'a CompiledStage>,
+    review_waits_for_verify: bool,
+}
+
+#[derive(Clone)]
+struct ShardTaskCtx {
+    wave_number: usize,
+    wave_base_sha: String,
+    shard: ShardPlan,
+    shard_dir: PathBuf,
+    plan_design: FlowDesign,
+    research_notes: Vec<(String, ResearchOutput)>,
+    impl_stage: CompiledStage,
+    verify_stage: Option<CompiledStage>,
+    review_stage: Option<CompiledStage>,
+    review_waits_for_verify: bool,
+}
+
+async fn execute_wave_shards(
+    input: WaveExecInput<'_>,
+    env: &Arc<SharedRunEnv>,
+) -> Vec<ShardLoopResult> {
+    if input.impl_stage.mode == ExecutionMode::Sequential || input.shards.len() == 1 {
+        let mut results = Vec::with_capacity(input.shards.len());
+        for (shard, shard_dir) in input.shards {
+            let ctx = ShardTaskCtx {
+                wave_number: input.wave_number,
+                wave_base_sha: input.wave_base_sha.to_string(),
+                shard: shard.clone(),
+                shard_dir: shard_dir.clone(),
+                plan_design: input.plan_design.clone(),
+                research_notes: input.research_notes.to_vec(),
+                impl_stage: input.impl_stage.clone(),
+                verify_stage: input.verify_stage.cloned(),
+                review_stage: input.review_stage.cloned(),
+                review_waits_for_verify: input.review_waits_for_verify,
+            };
+            let res = run_single_shard_loop(ctx, env).await;
+            let should_stop = !matches!(res, ShardLoopResult::Passed);
+            results.push(res);
+            if should_stop {
+                break;
+            }
+        }
+        return results;
+    }
+
+    let sem = Arc::new(Semaphore::new(env.defaults.max_parallel.max(1)));
+    let mut handles = Vec::with_capacity(input.shards.len());
+    for (shard, shard_dir) in input.shards {
+        let sem_cl = Arc::clone(&sem);
+        let env_cl = Arc::clone(env);
+        let ctx = ShardTaskCtx {
+            wave_number: input.wave_number,
+            wave_base_sha: input.wave_base_sha.to_string(),
+            shard: shard.clone(),
+            shard_dir: shard_dir.clone(),
+            plan_design: input.plan_design.clone(),
+            research_notes: input.research_notes.to_vec(),
+            impl_stage: input.impl_stage.clone(),
+            verify_stage: input.verify_stage.cloned(),
+            review_stage: input.review_stage.cloned(),
+            review_waits_for_verify: input.review_waits_for_verify,
+        };
+        handles.push(tokio::spawn(async move {
+            let _permit = sem_cl.acquire_owned().await.ok();
+            run_single_shard_loop(ctx, &env_cl).await
+        }));
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        match h.await {
+            Ok(r) => results.push(r),
+            Err(e) => results.push(ShardLoopResult::RuntimeError(vec![
+                WorkflowDiagnostic::new(
+                    WorkflowDiagnosticCode::AgentExecutionFailed,
+                    format!("shard execution task panicked: {e}"),
+                ),
+            ])),
+        }
+    }
+    results
+}
+
+async fn run_single_shard_loop(ctx: ShardTaskCtx, env: &Arc<SharedRunEnv>) -> ShardLoopResult {
+    let Some(impl_role) = ctx
+        .impl_stage
+        .roles
+        .iter()
+        .find(|r| r.name == ctx.shard.role)
+        .cloned()
+    else {
+        return ShardLoopResult::GuardrailViolation(vec![WorkflowDiagnostic::new(
+            WorkflowDiagnosticCode::UnknownRole,
+            format!("implement role '{}' not found", ctx.shard.role),
+        )]);
+    };
+
+    let max_rounds = ctx.shard.max_rounds.unwrap_or(env.defaults.max_rounds);
+    let mut rework_feedback: Vec<String> = Vec::new();
+
+    for round in 1..=max_rounds {
+        if env.cancel_flag.load(Ordering::SeqCst) {
+            return ShardLoopResult::Cancelled;
+        }
+
+        update_shard_round_start(
+            &env.status,
+            ShardRoundStart {
+                stage_name: &ctx.impl_stage.name,
+                role_name: &impl_role.name,
+                shard_id: &ctx.shard.id,
+                round,
+                max_rounds,
+            },
+        );
+
+        let impl_context = serde_json::json!({
+            "wave": ctx.wave_number,
+            "round": round,
+            "maxRounds": max_rounds,
+            "design": ctx.plan_design,
+            "shard": ctx.shard,
+            "research": ctx.research_notes.iter().map(|(r, o)| serde_json::json!({"role": r, "output": o})).collect::<Vec<_>>(),
+            "reworkFeedback": rework_feedback,
+        });
+        let impl_prompt = "Implement the assigned shard inside the current isolated worktree, staying strictly within shard.ownedPaths ∩ role.writablePaths without touching protected files, and emit JSON { \"summary\": string, \"assumptions\": string[], \"selfVerified\": boolean }.";
+        let impl_req = AgentTurnRequest {
+            stage_name: &ctx.impl_stage.name,
+            stage_kind: StageKind::Implement,
+            role: &impl_role,
+            worktree_dir: &ctx.shard_dir,
+            repo_root: &env.repo_root,
+            shard_id: Some(&ctx.shard.id),
+            round,
+            prompt: impl_prompt,
+            context: &impl_context,
+            forbidden_env_vars: &env.forbidden_env_vars,
+            secret_values: &env.secret_values,
+            cancel_flag: &env.cancel_flag,
+        };
+
+        let coder_out = match run_implement_turn(&impl_req).await {
+            Ok(o) => o,
+            Err(AgentCallError::Cancelled) => return ShardLoopResult::Cancelled,
+            Err(AgentCallError::Diagnostic(diags)) => return ShardLoopResult::RuntimeError(diags),
+        };
+
+        if let Err(diags) = env
+            .manifest
+            .verify_worktree(&ctx.shard_dir, ctx.shard.allow_protected)
+        {
+            return ShardLoopResult::GuardrailViolation(diags);
+        }
+        if let Err(diags) = crate::guardrail::verify_write_scope(
+            &ctx.shard_dir,
+            &ctx.wave_base_sha,
+            &ctx.shard.owned_paths,
+            &impl_role.spec.writable_paths,
+        ) {
+            return ShardLoopResult::GuardrailViolation(diags);
+        }
+
+        let mut verify_summary: Option<String> = None;
+        let mut blocking_findings: Vec<String> = Vec::new();
+        let mut advisory_findings: Vec<String> = Vec::new();
+
+        match (
+            &ctx.verify_stage,
+            &ctx.review_stage,
+            ctx.review_waits_for_verify,
+        ) {
+            (Some(vs), Some(rs), false) => {
+                let pre_gate_hash = match compute_worktree_state_hash(&ctx.shard_dir) {
+                    Ok(h) => h,
+                    Err(d) => return ShardLoopResult::RuntimeError(vec![d]),
+                };
+                let lease = match lease_ports(env.defaults.ports_per_shard) {
+                    Ok(l) => l,
+                    Err(d) => return ShardLoopResult::RuntimeError(vec![d]),
+                };
+                let ports = lease.release();
+                let shard_env = expand_shard_env(
+                    &env.defaults.shard_env,
+                    &ports,
+                    &ctx.shard.id,
+                    &ctx.shard_dir,
+                );
+                let v_req = VerifyRequest {
+                    worktree_root: &ctx.shard_dir,
+                    base_git_sha: &ctx.wave_base_sha,
+                    stage: vs,
+                    manifest: &env.manifest,
+                    shard_env: &shard_env,
+                    max_parallel: env.defaults.max_parallel,
+                    target: VerifyTarget::Shard {
+                        shard_id: &ctx.shard.id,
+                        owned_paths: &ctx.shard.owned_paths,
+                        writable_paths: &impl_role.spec.writable_paths,
+                        spec_ids: &ctx.shard.spec_ids,
+                        spec_tags: &ctx.shard.spec_tags,
+                        allow_protected: ctx.shard.allow_protected,
+                    },
+                    cancel_flag: &env.cancel_flag,
+                };
+                let r_in = ReviewBatchInput {
+                    review_stage: rs,
+                    shard: &ctx.shard,
+                    design: &ctx.plan_design,
+                    shard_dir: &ctx.shard_dir,
+                    wave_base_sha: &ctx.wave_base_sha,
+                    round,
+                    enforce_per_role_hash: false,
+                };
+
+                let (v_out, r_out) =
+                    tokio::join!(run_verify_stage(&v_req), execute_fresh_reviews(r_in, env));
+
+                match v_out {
+                    VerifyOutcome::Passed { summary } => verify_summary = Some(summary),
+                    VerifyOutcome::Failed { failures } => {
+                        verify_summary = Some(format!("FAILED ({} issue(s))", failures.len()));
+                        blocking_findings.extend(failures);
+                    }
+                    VerifyOutcome::GuardrailOrScopeViolation(diags) => {
+                        return ShardLoopResult::GuardrailViolation(diags);
+                    }
+                    VerifyOutcome::RuntimeError(diags) => {
+                        return ShardLoopResult::RuntimeError(diags);
+                    }
+                    VerifyOutcome::Cancelled => return ShardLoopResult::Cancelled,
+                }
+                match r_out {
+                    Ok((blocking, advisory)) => {
+                        blocking_findings.extend(blocking);
+                        advisory_findings.extend(advisory);
+                    }
+                    Err(other) => return other,
+                }
+                if let Err(d) = verify_readonly_unchanged(&pre_gate_hash, &ctx.shard_dir, &rs.name)
+                {
+                    mark_shard_aborted(
+                        &env.status,
+                        &ctx.impl_stage.name,
+                        &impl_role.name,
+                        &ctx.shard.id,
+                    );
+                    return ShardLoopResult::GuardrailViolation(vec![d]);
+                }
+            }
+            _ => {
+                if let Some(ref vs) = ctx.verify_stage {
+                    let lease = match lease_ports(env.defaults.ports_per_shard) {
+                        Ok(l) => l,
+                        Err(d) => return ShardLoopResult::RuntimeError(vec![d]),
+                    };
+                    let ports = lease.release();
+                    let shard_env = expand_shard_env(
+                        &env.defaults.shard_env,
+                        &ports,
+                        &ctx.shard.id,
+                        &ctx.shard_dir,
+                    );
+                    let v_req = VerifyRequest {
+                        worktree_root: &ctx.shard_dir,
+                        base_git_sha: &ctx.wave_base_sha,
+                        stage: vs,
+                        manifest: &env.manifest,
+                        shard_env: &shard_env,
+                        max_parallel: env.defaults.max_parallel,
+                        target: VerifyTarget::Shard {
+                            shard_id: &ctx.shard.id,
+                            owned_paths: &ctx.shard.owned_paths,
+                            writable_paths: &impl_role.spec.writable_paths,
+                            spec_ids: &ctx.shard.spec_ids,
+                            spec_tags: &ctx.shard.spec_tags,
+                            allow_protected: ctx.shard.allow_protected,
+                        },
+                        cancel_flag: &env.cancel_flag,
+                    };
+
+                    match run_verify_stage(&v_req).await {
+                        VerifyOutcome::Passed { summary } => verify_summary = Some(summary),
+                        VerifyOutcome::Failed { failures } => {
+                            verify_summary = Some(format!("FAILED ({} issue(s))", failures.len()));
+                            blocking_findings.extend(failures);
+                        }
+                        VerifyOutcome::GuardrailOrScopeViolation(diags) => {
+                            return ShardLoopResult::GuardrailViolation(diags);
+                        }
+                        VerifyOutcome::RuntimeError(diags) => {
+                            return ShardLoopResult::RuntimeError(diags);
+                        }
+                        VerifyOutcome::Cancelled => return ShardLoopResult::Cancelled,
+                    }
+                }
+
+                if blocking_findings.is_empty()
+                    && let Some(ref rs) = ctx.review_stage
+                {
+                    let r_in = ReviewBatchInput {
+                        review_stage: rs,
+                        shard: &ctx.shard,
+                        design: &ctx.plan_design,
+                        shard_dir: &ctx.shard_dir,
+                        wave_base_sha: &ctx.wave_base_sha,
+                        round,
+                        enforce_per_role_hash: true,
+                    };
+                    match execute_fresh_reviews(r_in, env).await {
+                        Ok((blocking, advisory)) => {
+                            blocking_findings.extend(blocking);
+                            advisory_findings.extend(advisory);
+                        }
+                        Err(other) => {
+                            mark_shard_aborted(
+                                &env.status,
+                                &ctx.impl_stage.name,
+                                &impl_role.name,
+                                &ctx.shard.id,
+                            );
+                            return other;
+                        }
+                    }
+                }
+            }
+        }
+
+        if blocking_findings.is_empty() {
+            record_shard_round(
+                &env.status,
+                &ctx.shard.id,
+                RoundRecord {
+                    round,
+                    state: ItemState::Passed,
+                    implement_summary: Some(coder_out.summary),
+                    verify_summary,
+                    blocking_findings: Vec::new(),
+                    advisory_findings,
+                },
+                ItemState::Passed,
+            );
+            update_role_progress(
+                &env.status,
+                RoleProgressUpdate {
+                    stage_name: &ctx.impl_stage.name,
+                    role_name: &impl_role.name,
+                    state: ItemState::Passed,
+                    round,
+                    note: None,
+                },
+            );
+            return ShardLoopResult::Passed;
+        }
+
+        let is_last_round = round == max_rounds;
+        let round_state = if is_last_round {
+            ItemState::FastFail
+        } else {
+            ItemState::Rejected
+        };
+
+        record_shard_round(
+            &env.status,
+            &ctx.shard.id,
+            RoundRecord {
+                round,
+                state: round_state,
+                implement_summary: Some(coder_out.summary),
+                verify_summary,
+                blocking_findings: blocking_findings.clone(),
+                advisory_findings,
+            },
+            round_state,
+        );
+
+        if is_last_round {
+            update_role_progress(
+                &env.status,
+                RoleProgressUpdate {
+                    stage_name: &ctx.impl_stage.name,
+                    role_name: &impl_role.name,
+                    state: ItemState::FastFail,
+                    round,
+                    note: None,
+                },
+            );
+            return ShardLoopResult::FastFail(vec![WorkflowDiagnostic::new(
+                WorkflowDiagnosticCode::ReviewRejected,
+                format!(
+                    "shard '{}' exhausted maxRounds ({max_rounds}) without passing verification and review: {}",
+                    ctx.shard.id,
+                    blocking_findings.join("; ")
+                ),
+            )]);
+        }
+
+        rework_feedback = blocking_findings;
+    }
+
+    ShardLoopResult::FastFail(vec![WorkflowDiagnostic::new(
+        WorkflowDiagnosticCode::ReviewRejected,
+        format!("shard '{}' failed to converge", ctx.shard.id),
+    )])
+}
+
+async fn execute_fresh_reviews(
+    input: ReviewBatchInput<'_>,
+    env: &Arc<SharedRunEnv>,
+) -> Result<(Vec<String>, Vec<String>), ShardLoopResult> {
+    let selected_roles: Vec<StageRoleBinding> = if input.shard.review_roles.is_empty() {
+        input.review_stage.roles.clone()
+    } else {
+        input
+            .review_stage
+            .roles
+            .iter()
+            .filter(|r| input.shard.review_roles.iter().any(|name| name == &r.name))
+            .cloned()
+            .collect()
+    };
+
+    if selected_roles.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let diff_text = capture_shard_diff(input.shard_dir, input.wave_base_sha)
+        .map_err(|d| ShardLoopResult::RuntimeError(vec![d]))?;
+    let before_hash = if input.enforce_per_role_hash {
+        Some(
+            compute_worktree_state_hash(input.shard_dir)
+                .map_err(|d| ShardLoopResult::RuntimeError(vec![d]))?,
+        )
+    } else {
+        None
+    };
+
+    let mut blocking = Vec::new();
+    let mut advisory = Vec::new();
+
+    if input.review_stage.mode == ExecutionMode::Sequential || selected_roles.len() == 1 {
+        for role in &selected_roles {
+            update_role_progress(
+                &env.status,
+                RoleProgressUpdate {
+                    stage_name: &input.review_stage.name,
+                    role_name: &role.name,
+                    state: ItemState::Running,
+                    round: input.round,
+                    note: None,
+                },
+            );
+            let verdict = invoke_single_reviewer(
+                SingleReviewerInput {
+                    stage_name: &input.review_stage.name,
+                    role,
+                    shard: input.shard,
+                    design: input.design,
+                    diff_text: &diff_text,
+                    shard_dir: input.shard_dir,
+                    round: input.round,
+                },
+                env,
+            )
+            .await?;
+
+            if let Some(ref bh) = before_hash
+                && let Err(d) = verify_readonly_unchanged(bh, input.shard_dir, &role.name)
+            {
+                return Err(ShardLoopResult::GuardrailViolation(vec![d]));
+            }
+
+            collect_verdict_findings(&role.name, &verdict, &mut blocking, &mut advisory);
+            let approved = verdict.is_approved();
+            let role_state = if approved {
+                ItemState::Passed
+            } else {
+                ItemState::Rejected
+            };
+            update_role_progress(
+                &env.status,
+                RoleProgressUpdate {
+                    stage_name: &input.review_stage.name,
+                    role_name: &role.name,
+                    state: role_state,
+                    round: input.round,
+                    note: Some(verdict.verification_note),
+                },
+            );
+
+            if !approved {
+                break;
+            }
+        }
+    } else {
+        let sem = Arc::new(Semaphore::new(env.defaults.max_parallel.max(1)));
+        let mut handles = Vec::with_capacity(selected_roles.len());
+        for role in selected_roles {
+            update_role_progress(
+                &env.status,
+                RoleProgressUpdate {
+                    stage_name: &input.review_stage.name,
+                    role_name: &role.name,
+                    state: ItemState::Running,
+                    round: input.round,
+                    note: None,
+                },
+            );
+            let sem_cl = Arc::clone(&sem);
+            let env_cl = Arc::clone(env);
+            let st_name = input.review_stage.name.clone();
+            let shard_cl = input.shard.clone();
+            let design_cl = input.design.clone();
+            let diff_cl = diff_text.clone();
+            let wt_cl = input.shard_dir.to_path_buf();
+            let round = input.round;
+            handles.push(tokio::spawn(async move {
+                let _permit = sem_cl.acquire_owned().await.ok();
+                let res = invoke_single_reviewer(
+                    SingleReviewerInput {
+                        stage_name: &st_name,
+                        role: &role,
+                        shard: &shard_cl,
+                        design: &design_cl,
+                        diff_text: &diff_cl,
+                        shard_dir: &wt_cl,
+                        round,
+                    },
+                    &env_cl,
+                )
+                .await;
+                (role.name, res)
+            }));
+        }
+
+        for h in handles {
+            let (role_name, res) = h.await.map_err(|e| {
+                ShardLoopResult::RuntimeError(vec![WorkflowDiagnostic::new(
+                    WorkflowDiagnosticCode::AgentExecutionFailed,
+                    format!("reviewer task panicked: {e}"),
+                )])
+            })?;
+            let verdict = res?;
+            collect_verdict_findings(&role_name, &verdict, &mut blocking, &mut advisory);
+            let role_state = if verdict.is_approved() {
+                ItemState::Passed
+            } else {
+                ItemState::Rejected
+            };
+            update_role_progress(
+                &env.status,
+                RoleProgressUpdate {
+                    stage_name: &input.review_stage.name,
+                    role_name: &role_name,
+                    state: role_state,
+                    round: input.round,
+                    note: Some(verdict.verification_note),
+                },
+            );
+        }
+
+        if let Some(ref bh) = before_hash
+            && let Err(d) = verify_readonly_unchanged(bh, input.shard_dir, &input.review_stage.name)
+        {
+            return Err(ShardLoopResult::GuardrailViolation(vec![d]));
+        }
+    }
+
+    Ok((blocking, advisory))
+}
+
+async fn invoke_single_reviewer(
+    input: SingleReviewerInput<'_>,
+    env: &Arc<SharedRunEnv>,
+) -> Result<ReviewVerdict, ShardLoopResult> {
+    let ctx_json = serde_json::json!({
+        "round": input.round,
+        "design": input.design,
+        "shard": input.shard,
+        "gitDiff": input.diff_text,
+    });
+    let prompt = "Conduct a fresh, read-only adversarial code review of gitDiff against shard acceptanceCriteria and design contracts. Do NOT modify any files. Emit JSON { \"approved\": boolean, \"findings\": [{ \"severity\": \"P0\"|\"P1\"|\"P2\"|\"P3\", \"title\": string, \"file\": string, \"line\"?: integer, \"detail\": string }], \"verificationNote\": string }.";
+    let req = AgentTurnRequest {
+        stage_name: input.stage_name,
+        stage_kind: StageKind::Review,
+        role: input.role,
+        worktree_dir: input.shard_dir,
+        repo_root: &env.repo_root,
+        shard_id: Some(&input.shard.id),
+        round: input.round,
+        prompt,
+        context: &ctx_json,
+        forbidden_env_vars: &env.forbidden_env_vars,
+        secret_values: &env.secret_values,
+        cancel_flag: &env.cancel_flag,
+    };
+
+    match run_review_turn(&req).await {
+        Ok(v) => Ok(v),
+        Err(AgentCallError::Cancelled) => Err(ShardLoopResult::Cancelled),
+        Err(AgentCallError::Diagnostic(diags)) => Err(ShardLoopResult::RuntimeError(diags)),
+    }
+}
+
+fn collect_verdict_findings(
+    role_name: &str,
+    verdict: &ReviewVerdict,
+    blocking: &mut Vec<String>,
+    advisory: &mut Vec<String>,
+) {
+    let mut had_blocking = false;
+    for f in &verdict.findings {
+        let formatted = f.format_summary(role_name);
+        if f.severity.is_blocking() {
+            had_blocking = true;
+            blocking.push(formatted);
+        } else {
+            advisory.push(formatted);
+        }
+    }
+    if !verdict.approved && !had_blocking {
+        blocking.push(format!(
+            "[REVIEW_REJECTED][{role_name}] reviewer rejected shard: {}",
+            verdict.verification_note
+        ));
+    }
+}
+
+fn capture_shard_diff(shard_dir: &Path, base_sha: &str) -> Result<String, WorkflowDiagnostic> {
+    let out = Command::new("git")
+        .args(["diff", base_sha])
+        .current_dir(shard_dir)
+        .output()
+        .map_err(|e| {
+            WorkflowDiagnostic::new(
+                WorkflowDiagnosticCode::WorktreeError,
+                format!("failed to capture shard git diff: {e}"),
+            )
+        })?;
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn synthesize_default_plan(goal: &str, impl_stage: &CompiledStage) -> CompiledFlowPlan {
+    let first_role = &impl_stage.roles[0];
+    let owned_paths = if first_role.spec.writable_paths.is_empty() {
+        vec!["**".to_string()]
+    } else {
+        first_role.spec.writable_paths.clone()
+    };
+    let title: String = goal.chars().take(72).collect();
+
+    CompiledFlowPlan {
+        goal: goal.to_string(),
+        design: FlowDesign {
+            summary: goal.to_string(),
+            contracts: Vec::new(),
+            assumptions: Vec::new(),
+        },
+        waves: vec![vec![ShardPlan {
+            id: "main".to_string(),
+            requires: Vec::new(),
+            role: first_role.name.clone(),
+            review_roles: Vec::new(),
+            title,
+            commit_subject: None,
+            owned_paths,
+            spec_ids: Vec::new(),
+            spec_tags: Vec::new(),
+            design_notes: goal.to_string(),
+            acceptance_criteria: vec![goal.to_string()],
+            allow_protected: false,
+            max_rounds: None,
+        }]],
+    }
+}
+
+fn stage_depends_on(workflow: &CompiledWorkflow, stage_name: &str, target_dep: &str) -> bool {
+    let by_name: BTreeMap<&str, &CompiledStage> = workflow
+        .stages
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![stage_name];
+
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if let Some(st) = by_name.get(cur) {
+            for req in &st.requires {
+                if req == target_dep {
+                    return true;
+                }
+                stack.push(req.as_str());
+            }
+        }
+    }
+    false
+}
+
+fn inspect_project_auth_and_specs(
+    config_path: Option<&Path>,
+) -> (BTreeSet<String>, Vec<String>, Option<BTreeSet<String>>) {
+    let mut forbidden = BTreeSet::new();
+    let mut secrets = Vec::new();
+    let Some(cfg_path) = config_path else {
+        return (forbidden, secrets, None);
+    };
+    let Ok(proj) = load_and_compile_project(cfg_path) else {
+        return (forbidden, secrets, None);
+    };
+
+    for prof in proj.config.profiles.values() {
+        for preset in prof.auth.values() {
+            for val in preset.headers.values() {
+                if let StringOrEnv::Env(var) = val {
+                    forbidden.insert(var.clone());
+                    if let Ok(secret) = std::env::var(var)
+                        && !secret.is_empty()
+                    {
+                        secrets.push(secret);
+                    }
+                }
+            }
+        }
+    }
+
+    let spec_ids: BTreeSet<String> = proj
+        .scenarios
+        .iter()
+        .map(|s| s.metadata.id.clone())
+        .collect();
+    (forbidden, secrets, Some(spec_ids))
+}
+
+fn mark_stage_state(status: &StatusStore, stage_name: &str, state: ItemState) {
+    status.mutate(|st| {
+        if state == ItemState::Running {
+            st.current_stage = Some(stage_name.to_string());
+        }
+        if let Some(sp) = st.stages.iter_mut().find(|s| s.name == stage_name) {
+            sp.state = state;
+            if sp.kind == "verify" {
+                for rp in &mut sp.roles {
+                    rp.state = state;
+                }
+            }
+        }
+    });
+}
+
+fn mark_shard_aborted(status: &StatusStore, stage_name: &str, role_name: &str, shard_id: &str) {
+    status.mutate(|st| {
+        if let Some(sp) = st.stages.iter_mut().find(|s| s.name == stage_name)
+            && let Some(rp) = sp.roles.iter_mut().find(|r| r.name == role_name)
+        {
+            rp.state = ItemState::Rejected;
+        }
+        if let Some(sh) = st.shards.iter_mut().find(|s| s.id == shard_id) {
+            sh.state = ItemState::Rejected;
+        }
+    });
+}
+
+fn update_role_progress(status: &StatusStore, upd: RoleProgressUpdate<'_>) {
+    status.mutate(|st| {
+        if let Some(sp) = st.stages.iter_mut().find(|s| s.name == upd.stage_name)
+            && let Some(rp) = sp.roles.iter_mut().find(|r| r.name == upd.role_name)
+        {
+            rp.state = upd.state;
+            rp.round = upd.round;
+            if upd.note.is_some() {
+                rp.note = upd.note;
+            }
+        }
+    });
+}
+
+fn update_shard_round_start(status: &StatusStore, start: ShardRoundStart<'_>) {
+    status.mutate(|st| {
+        st.current_stage = Some(start.stage_name.to_string());
+        if let Some(sp) = st.stages.iter_mut().find(|s| s.name == start.stage_name)
+            && let Some(rp) = sp.roles.iter_mut().find(|r| r.name == start.role_name)
+        {
+            rp.state = ItemState::Running;
+            rp.round = start.round;
+            rp.max_rounds = start.max_rounds;
+        }
+        if let Some(sh) = st.shards.iter_mut().find(|s| s.id == start.shard_id) {
+            sh.state = ItemState::Running;
+            sh.round = start.round;
+            sh.max_rounds = start.max_rounds;
+        }
+    });
+}
+
+fn record_shard_round(
+    status: &StatusStore,
+    shard_id: &str,
+    record: RoundRecord,
+    shard_state: ItemState,
+) {
+    status.mutate(|st| {
+        if let Some(sh) = st.shards.iter_mut().find(|s| s.id == shard_id) {
+            sh.state = shard_state;
+            sh.rounds.push(record);
+        }
+    });
+}
+
+fn preflight_failed_status(
+    info: PreflightFailure<'_>,
+    diagnostics: Vec<WorkflowDiagnostic>,
+    exit_code: i32,
+) -> WorkflowStatus {
+    WorkflowStatus {
+        api_version: "spectl/v1alpha1".to_string(),
+        kind: "WorkflowStatus".to_string(),
+        run_id: info.run_id.to_string(),
+        workflow_type: info.wf_type.to_string(),
+        goal: info.goal.to_string(),
+        state: WorkflowRunState::Error,
+        started_at: info.started_at.to_string(),
+        elapsed_ms: 0,
+        base_git_sha: "uninitialized".to_string(),
+        baseline_manifest_digest: "uninitialized".to_string(),
+        current_stage: None,
+        stages: Vec::new(),
+        shards: Vec::new(),
+        integrated_verify: None,
+        diagnostics,
+        exit_code,
+    }
+}
