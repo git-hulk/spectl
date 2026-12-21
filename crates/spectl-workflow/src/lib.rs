@@ -2,14 +2,25 @@
 
 pub mod compiler;
 pub mod error;
+mod glob;
+pub mod guardrail;
 pub mod init;
 pub mod model;
+pub mod plan;
+pub mod sandbox;
 mod schema;
+pub mod verify;
 
 pub use compiler::compile_workflows;
 pub use error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
+pub use guardrail::{
+    BaselineManifest, compute_worktree_state_hash, verify_readonly_unchanged, verify_write_scope,
+};
 pub use init::scaffold_workflows_yaml;
 pub use model::{
     CompiledStage, CompiledWorkflow, CompiledWorkflows, ExecutionMode, RoleSpec, RuntimeKind,
     StageKind, StageRoleBinding, WorkflowDefaults,
 };
+pub use plan::{CompiledFlowPlan, FlowDesign, PlanValidationContext, ShardPlan, compile_flow_plan};
+pub use sandbox::{PortLease, WorktreeSandbox, expand_shard_env, lease_ports, workflow_cache_root};
+pub use verify::{VerifyOutcome, VerifyRequest, VerifyTarget, run_verify_stage};
