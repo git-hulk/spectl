@@ -24,11 +24,45 @@ const AGENT_CLI_AUTH_ALLOWLIST: &[&str] = &[
     "CLAUDE_CODE_USE_VERTEX",
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
+    "CODEX_HOME",
     "XDG_CONFIG_HOME",
     "XDG_CACHE_HOME",
 ];
 
 const MAX_SKILL_FILE_BYTES: usize = 65_536;
+const RUNTIME_PROBE_TIMEOUT_MS: u64 = 5_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RuntimeAvailability {
+    Ready,
+    Unauthenticated,
+    Missing,
+}
+
+impl RuntimeAvailability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "READY",
+            Self::Unauthenticated => "UNAUTHENTICATED",
+            Self::Missing => "MISSING",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeInspection {
+    pub runtime: RuntimeKind,
+    pub status: RuntimeAvailability,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<String>,
+    pub detail: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -612,4 +646,335 @@ fn strip_markdown_json_fence(raw: &[u8]) -> &[u8] {
         return body.trim().as_bytes();
     }
     s.as_bytes()
+}
+
+/// Probe local `claude`, `codex`, and `custom` runtimes concurrently under `spectl-workflow`'s
+/// isolated agent environment and return their availability, version, and authentication status.
+pub async fn inspect_runtimes() -> Vec<RuntimeInspection> {
+    let probe_env = build_probe_agent_env();
+    let (claude, codex, custom) = tokio::join!(
+        inspect_claude_runtime(&probe_env),
+        inspect_codex_runtime(&probe_env),
+        inspect_custom_runtime(&probe_env),
+    );
+    vec![claude, codex, custom]
+}
+
+fn build_probe_agent_env() -> BTreeMap<String, String> {
+    let mut env = build_toolchain_env();
+    for key in AGENT_CLI_AUTH_ALLOWLIST {
+        if let Ok(val) = std::env::var(key)
+            && !val.is_empty()
+            && !val.contains('\0')
+        {
+            env.insert((*key).to_string(), val);
+        }
+    }
+    env
+}
+
+fn find_executable_in_path(bin_name: &str, path_var: Option<&str>) -> Option<PathBuf> {
+    let raw_path = path_var?;
+    for dir in std::env::split_paths(raw_path) {
+        let candidate = dir.join(bin_name);
+        if let Ok(meta) = fs::metadata(&candidate)
+            && meta.is_file()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+async fn run_probe_command(
+    bin: &Path,
+    args: &[&str],
+    child_env: &BTreeMap<String, String>,
+) -> Option<(bool, String, String)> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .env_clear()
+        .envs(child_env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_task = tokio::spawn(async move { drain_bounded(out_pipe).await });
+    let err_task = tokio::spawn(async move { drain_bounded(err_pipe).await });
+
+    let status = match tokio::time::timeout(
+        Duration::from_millis(RUNTIME_PROBE_TIMEOUT_MS),
+        child.wait(),
+    )
+    .await
+    {
+        Ok(Ok(st)) => st,
+        _ => {
+            kill_pg(pid);
+            let _ = child.wait().await;
+            return None;
+        }
+    };
+
+    let stdout_bytes = out_task.await.unwrap_or_default();
+    let stderr_bytes = err_task.await.unwrap_or_default();
+    let stdout_str = mask_secrets_and_controls(&String::from_utf8_lossy(&stdout_bytes), &[]);
+    let stderr_str = mask_secrets_and_controls(&String::from_utf8_lossy(&stderr_bytes), &[]);
+    Some((status.success(), stdout_str, stderr_str))
+}
+
+fn first_non_empty_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_string)
+}
+
+async fn inspect_claude_runtime(env: &BTreeMap<String, String>) -> RuntimeInspection {
+    let Some(bin_path) = find_executable_in_path("claude", env.get("PATH").map(String::as_str))
+    else {
+        return RuntimeInspection {
+            runtime: RuntimeKind::Claude,
+            status: RuntimeAvailability::Missing,
+            binary: None,
+            version: None,
+            auth_mode: None,
+            detail: "claude executable not found in PATH".to_string(),
+        };
+    };
+
+    let binary = Some(bin_path.to_string_lossy().to_string());
+    let version = run_probe_command(&bin_path, &["--version"], env)
+        .await
+        .and_then(|(ok, out, err)| {
+            ok.then(|| first_non_empty_line(&out).or_else(|| first_non_empty_line(&err)))
+                .flatten()
+        });
+
+    let has_api_key_env = env.contains_key("ANTHROPIC_API_KEY");
+    let has_cloud_env =
+        env.contains_key("CLAUDE_CODE_USE_BEDROCK") || env.contains_key("CLAUDE_CODE_USE_VERTEX");
+
+    if let Some((_, out, _)) = run_probe_command(&bin_path, &["auth", "status"], env).await
+        && let Some((start, end)) = out.find('{').zip(out.rfind('}'))
+        && start < end
+        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&out[start..=end])
+    {
+        let logged_in = json
+            .get("loggedIn")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let auth_method = json.get("authMethod").and_then(serde_json::Value::as_str);
+        let sub_type = json
+            .get("subscriptionType")
+            .and_then(serde_json::Value::as_str);
+        let api_key_src = json.get("apiKeySource").and_then(serde_json::Value::as_str);
+
+        if logged_in {
+            let (auth_mode, detail) = if auth_method == Some("claude.ai") {
+                let mode = match sub_type {
+                    Some(st) if !st.is_empty() => format!("subscription (claude.ai/{st})"),
+                    _ => "subscription (claude.ai)".to_string(),
+                };
+                let note = match api_key_src {
+                    Some(src) if !src.is_empty() => {
+                        format!("Logged in via claude.ai; {src} also set in environment")
+                    }
+                    _ => "Logged in via claude.ai subscription".to_string(),
+                };
+                (mode, note)
+            } else if let Some(src) = api_key_src.filter(|s| !s.is_empty()) {
+                (
+                    format!("api_key ({src})"),
+                    format!("Authenticated via {src}"),
+                )
+            } else if let Some(m) = auth_method.filter(|s| !s.is_empty()) {
+                (m.to_string(), format!("Authenticated via {m}"))
+            } else {
+                ("authenticated".to_string(), "Authenticated".to_string())
+            };
+
+            return RuntimeInspection {
+                runtime: RuntimeKind::Claude,
+                status: RuntimeAvailability::Ready,
+                binary,
+                version,
+                auth_mode: Some(auth_mode),
+                detail,
+            };
+        }
+    }
+
+    if has_api_key_env {
+        return RuntimeInspection {
+            runtime: RuntimeKind::Claude,
+            status: RuntimeAvailability::Ready,
+            binary,
+            version,
+            auth_mode: Some("api_key (ANTHROPIC_API_KEY)".to_string()),
+            detail: "Authenticated via ANTHROPIC_API_KEY".to_string(),
+        };
+    }
+    if has_cloud_env {
+        return RuntimeInspection {
+            runtime: RuntimeKind::Claude,
+            status: RuntimeAvailability::Ready,
+            binary,
+            version,
+            auth_mode: Some("cloud_provider".to_string()),
+            detail: "Configured via Bedrock/Vertex environment".to_string(),
+        };
+    }
+
+    RuntimeInspection {
+        runtime: RuntimeKind::Claude,
+        status: RuntimeAvailability::Unauthenticated,
+        binary,
+        version,
+        auth_mode: None,
+        detail: "Not logged in (run 'claude auth login' or set ANTHROPIC_API_KEY)".to_string(),
+    }
+}
+
+async fn inspect_codex_runtime(env: &BTreeMap<String, String>) -> RuntimeInspection {
+    let Some(bin_path) = find_executable_in_path("codex", env.get("PATH").map(String::as_str))
+    else {
+        return RuntimeInspection {
+            runtime: RuntimeKind::Codex,
+            status: RuntimeAvailability::Missing,
+            binary: None,
+            version: None,
+            auth_mode: None,
+            detail: "codex executable not found in PATH".to_string(),
+        };
+    };
+
+    let binary = Some(bin_path.to_string_lossy().to_string());
+    let version = run_probe_command(&bin_path, &["--version"], env)
+        .await
+        .and_then(|(ok, out, err)| {
+            ok.then(|| first_non_empty_line(&out).or_else(|| first_non_empty_line(&err)))
+                .flatten()
+        });
+
+    let has_codex_key = env.contains_key("CODEX_API_KEY");
+    let has_openai_key = env.contains_key("OPENAI_API_KEY");
+
+    if let Some((ok, out, err)) = run_probe_command(&bin_path, &["login", "status"], env).await {
+        let msg = first_non_empty_line(&out)
+            .or_else(|| first_non_empty_line(&err))
+            .unwrap_or_default();
+        if ok {
+            let lower = msg.to_ascii_lowercase();
+            let (auth_mode, detail) = if has_codex_key {
+                (
+                    "api_key (CODEX_API_KEY)".to_string(),
+                    "CODEX_API_KEY overrides local login".to_string(),
+                )
+            } else if lower.contains("chatgpt") {
+                ("subscription (ChatGPT)".to_string(), msg)
+            } else if lower.contains("api key") {
+                ("api_key".to_string(), msg)
+            } else {
+                (
+                    "authenticated".to_string(),
+                    if msg.is_empty() {
+                        "Authenticated".to_string()
+                    } else {
+                        msg
+                    },
+                )
+            };
+            return RuntimeInspection {
+                runtime: RuntimeKind::Codex,
+                status: RuntimeAvailability::Ready,
+                binary,
+                version,
+                auth_mode: Some(auth_mode),
+                detail,
+            };
+        }
+    }
+
+    if has_codex_key {
+        return RuntimeInspection {
+            runtime: RuntimeKind::Codex,
+            status: RuntimeAvailability::Ready,
+            binary,
+            version,
+            auth_mode: Some("api_key (CODEX_API_KEY)".to_string()),
+            detail: "Authenticated via CODEX_API_KEY".to_string(),
+        };
+    }
+    if has_openai_key {
+        return RuntimeInspection {
+            runtime: RuntimeKind::Codex,
+            status: RuntimeAvailability::Ready,
+            binary,
+            version,
+            auth_mode: Some("api_key (OPENAI_API_KEY)".to_string()),
+            detail: "Authenticated via OPENAI_API_KEY".to_string(),
+        };
+    }
+
+    RuntimeInspection {
+        runtime: RuntimeKind::Codex,
+        status: RuntimeAvailability::Unauthenticated,
+        binary,
+        version,
+        auth_mode: None,
+        detail: "Not logged in (run 'codex login' or set CODEX_API_KEY)".to_string(),
+    }
+}
+
+async fn inspect_custom_runtime(env: &BTreeMap<String, String>) -> RuntimeInspection {
+    let path_var = env.get("PATH").map(String::as_str);
+    let mut available_shells = Vec::new();
+    let mut primary_bin = None;
+
+    for shell_name in ["bash", "sh", "python3"] {
+        if let Some(p) = find_executable_in_path(shell_name, path_var) {
+            if primary_bin.is_none() {
+                primary_bin = Some(p.to_string_lossy().to_string());
+            }
+            available_shells.push(shell_name);
+        }
+    }
+
+    if available_shells.is_empty() {
+        RuntimeInspection {
+            runtime: RuntimeKind::Custom,
+            status: RuntimeAvailability::Missing,
+            binary: None,
+            version: None,
+            auth_mode: None,
+            detail: "No supported script shell (bash, sh, python3) found in PATH".to_string(),
+        }
+    } else {
+        RuntimeInspection {
+            runtime: RuntimeKind::Custom,
+            status: RuntimeAvailability::Ready,
+            binary: primary_bin,
+            version: None,
+            auth_mode: Some("command".to_string()),
+            detail: format!(
+                "Per-role command script adapter (shells: {})",
+                available_shells.join(", ")
+            ),
+        }
+    }
 }

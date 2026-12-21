@@ -26,7 +26,10 @@ pub use model::{
 };
 pub use orchestrator::{WorkflowRunOptions, run_workflow};
 pub use plan::{CompiledFlowPlan, FlowDesign, PlanValidationContext, ShardPlan, compile_flow_plan};
-pub use runtime::{CoderOutput, ResearchOutput, ReviewFinding, ReviewSeverity, ReviewVerdict};
+pub use runtime::{
+    CoderOutput, ResearchOutput, ReviewFinding, ReviewSeverity, ReviewVerdict, RuntimeAvailability,
+    RuntimeInspection, inspect_runtimes,
+};
 pub use sandbox::{PortLease, WorktreeSandbox, expand_shard_env, lease_ports, workflow_cache_root};
 pub use status::{
     ItemState, RoleProgress, RoundRecord, ShardProgress, StageProgress, VerifySummary,

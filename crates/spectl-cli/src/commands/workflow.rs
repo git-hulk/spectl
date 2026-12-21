@@ -1,5 +1,6 @@
 use crate::cli::{
-    TextOrJsonFormat, WorkflowArgs, WorkflowCommands, WorkflowRunCliArgs, WorkflowStatusCliArgs,
+    TextOrJsonFormat, WorkflowArgs, WorkflowCommands, WorkflowRunCliArgs, WorkflowRuntimeArgs,
+    WorkflowRuntimeCommands, WorkflowStatusCliArgs,
 };
 use crate::commands::{build_protected_paths, spawn_ctrlc_listener};
 use crate::reporter::writer::write_file_atomically;
@@ -9,7 +10,7 @@ use spectl_core::error::ExitCode;
 use spectl_core::evidence::mask_secrets_and_controls;
 use spectl_workflow::{
     StageKind, WorkflowDiagnostic, WorkflowRunOptions, WorkflowStatus, compile_workflows,
-    load_workflow_status, run_workflow, scaffold_workflows_yaml,
+    inspect_runtimes, load_workflow_status, run_workflow, scaffold_workflows_yaml,
 };
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -27,6 +28,37 @@ pub async fn execute_workflow(config_path: &Path, args: WorkflowArgs) -> i32 {
         }
         WorkflowCommands::Status(status_args) => {
             execute_workflow_status(&args.workflows, status_args)
+        }
+        WorkflowCommands::Runtime(rt_args) => execute_workflow_runtime(rt_args).await,
+    }
+}
+
+async fn execute_workflow_runtime(args: WorkflowRuntimeArgs) -> i32 {
+    match args.command {
+        WorkflowRuntimeCommands::List { format } => {
+            let runtimes = inspect_runtimes().await;
+            match format {
+                TextOrJsonFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&runtimes).unwrap());
+                }
+                TextOrJsonFormat::Console => {
+                    for item in &runtimes {
+                        let auth = item.auth_mode.as_deref().unwrap_or("-");
+                        let ver = item.version.as_deref().unwrap_or("-");
+                        let bin = item.binary.as_deref().unwrap_or("-");
+                        println!(
+                            "{:<8} {:<16} auth={:<28} version={:<24} bin={}",
+                            item.runtime.as_str(),
+                            item.status.as_str(),
+                            auth,
+                            ver,
+                            bin
+                        );
+                        println!("         {}", item.detail);
+                    }
+                }
+            }
+            ExitCode::Success.as_i32()
         }
     }
 }
