@@ -1,4 +1,5 @@
 use crate::compiler::compile_workflows;
+use crate::delivery;
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
 use crate::guardrail::{BaselineManifest, compute_worktree_state_hash, verify_readonly_unchanged};
 use crate::model::{
@@ -9,14 +10,16 @@ use crate::plan::{
 };
 use crate::runtime::{
     AgentCallError, AgentTurnRequest, ResearchOutput, ReviewVerdict, run_design_turn,
-    run_implement_turn, run_research_turn, run_review_turn,
+    run_implement_turn, run_research_turn,
 };
-use crate::sandbox::{WorktreeSandbox, expand_shard_env, lease_ports, workflow_cache_root};
+use crate::sandbox::{WorktreeSandbox, expand_shard_env, lease_ports};
 use crate::status::{
     ItemState, RoundRecord, StatusStore, VerifySummary, WorkflowRunState, WorkflowStatus,
     next_workflow_run_id,
 };
-use crate::verify::{VerifyOutcome, VerifyRequest, VerifyTarget, run_verify_stage};
+use crate::tasks::{Reservation, RunOwner, diagnostic};
+use crate::verify::{VerifyOutcome, VerifyRequest, VerifyTarget};
+use anyhow::{Result as AnyResult, ensure};
 use chrono::Utc;
 use spectl_core::compiler::load_and_compile_project;
 use spectl_core::error::ExitCode;
@@ -109,10 +112,132 @@ enum ShardLoopResult {
     Cancelled,
 }
 
-/// Execute a deterministic multi-agent workflow end to end with live `status.json` updates.
+fn reserve(opts: &WorkflowRunOptions, request: Option<(&str, &str)>) -> AnyResult<Reservation> {
+    let id = next_workflow_run_id();
+    let started = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut initial = preflight_failed_status(
+        PreflightFailure {
+            run_id: &id,
+            wf_type: opts.workflow_type.as_deref().unwrap_or("default"),
+            goal: &opts.goal,
+            started_at: &started,
+        },
+        Vec::new(),
+        0,
+    );
+    initial.state = WorkflowRunState::Running;
+    let secrets = project_secrets(&opts.config_path);
+    let branch = delivery::branch(&opts.repo_root).unwrap_or_default();
+    RunOwner::reserve(&opts.repo_root, &initial, branch, request, secrets)
+}
+
+pub fn project_secrets(config: &Path) -> Vec<String> {
+    inspect_project_auth_and_specs(config.is_file().then_some(config)).1
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Launch {
+    pub workflow: String,
+    pub goal: String,
+    pub branch: String,
+    pub base_sha: String,
+    pub workflow_digest: String,
+}
+
+pub fn start_web_run(
+    repo_root: PathBuf,
+    workflows_path: PathBuf,
+    config_path: PathBuf,
+    cancel_flag: Arc<AtomicBool>,
+    launch: Launch,
+    key: &str,
+) -> AnyResult<(String, Option<tokio::task::JoinHandle<WorkflowStatus>>)> {
+    ensure!(
+        !launch.goal.trim().is_empty() && launch.goal.len() <= 8192,
+        "Provide a goal of up to 8192 bytes."
+    );
+    ensure!(
+        delivery::branch(&repo_root)? == launch.branch
+            && delivery::head(&repo_root)? == launch.base_sha,
+        "The target branch changed. Reopen the task dialog."
+    );
+    let hash = spectl_core::compiler::sha256_prefixed(&serde_json::to_vec(&launch)?);
+    let opts = WorkflowRunOptions {
+        repo_root,
+        workflows_path,
+        config_path,
+        cancel_flag,
+        workflow_type: Some(launch.workflow.clone()),
+        goal: launch.goal.trim().to_string(),
+        commit: false,
+        allow_protected_plan: false,
+    };
+    match reserve(&opts, Some((key, &hash)))? {
+        Reservation::Existing(id) => Ok((id, None)),
+        Reservation::New(owner) => {
+            let id = owner.id.clone();
+            let handle = tokio::spawn(run_owned(opts, owner, Some(launch)));
+            Ok((id, Some(handle)))
+        }
+    }
+}
+
 pub async fn run_workflow(opts: WorkflowRunOptions) -> WorkflowStatus {
-    let run_id = next_workflow_run_id();
-    let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    match reserve(&opts, None) {
+        Ok(Reservation::New(owner)) => run_owned(opts, owner, None).await,
+        Ok(Reservation::Existing(_)) => unreachable!(),
+        Err(e) => preflight_failed_status(
+            PreflightFailure {
+                run_id: &next_workflow_run_id(),
+                wf_type: opts.workflow_type.as_deref().unwrap_or("default"),
+                goal: &opts.goal,
+                started_at: &Utc::now().to_rfc3339(),
+            },
+            vec![diagnostic(e)],
+            ExitCode::RuntimeError.as_i32(),
+        ),
+    }
+}
+
+async fn run_owned(
+    opts: WorkflowRunOptions,
+    owner: Arc<RunOwner>,
+    launch: Option<Launch>,
+) -> WorkflowStatus {
+    let flag = opts.cancel_flag.clone();
+    let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+    let execution = execute(opts, owner.clone(), launch);
+    tokio::pin!(execution);
+    let mut status = loop {
+        tokio::select! {
+            outcome=&mut execution=>break outcome,
+            _=interval.tick()=>if owner.stopping().unwrap_or(true) {
+                flag.store(true,Ordering::SeqCst);
+            }
+        }
+    };
+    if status.state != WorkflowRunState::Passed {
+        if owner.stopping().unwrap_or(false) {
+            status.state = WorkflowRunState::Cancelled;
+            status.exit_code = ExitCode::Interrupted.as_i32();
+        }
+        if let Err(err) = owner.complete(&status, "unavailable", None) {
+            status.state = WorkflowRunState::Error;
+            status.exit_code = ExitCode::RuntimeError.as_i32();
+            status.diagnostics.push(diagnostic(err));
+        }
+    }
+    status
+}
+
+async fn execute(
+    opts: WorkflowRunOptions,
+    owner: Arc<RunOwner>,
+    launch: Option<Launch>,
+) -> WorkflowStatus {
+    let run_id = owner.id.clone();
+    let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
     let compiled_wfs = match compile_workflows(&opts.workflows_path) {
         Ok(c) => c,
@@ -221,22 +346,6 @@ pub async fn run_workflow(opts: WorkflowRunOptions) -> WorkflowStatus {
         }
     };
 
-    let cache_root = match workflow_cache_root(&opts.repo_root) {
-        Ok(r) => r,
-        Err(d) => {
-            return preflight_failed_status(
-                PreflightFailure {
-                    run_id: &run_id,
-                    wf_type: &selected_name,
-                    goal: &opts.goal,
-                    started_at: &started_at,
-                },
-                vec![d],
-                ExitCode::RuntimeError.as_i32(),
-            );
-        }
-    };
-
     let initial_status = WorkflowStatus {
         api_version: "spectl/v1alpha1".to_string(),
         kind: "WorkflowStatus".to_string(),
@@ -257,7 +366,7 @@ pub async fn run_workflow(opts: WorkflowRunOptions) -> WorkflowStatus {
     };
 
     let status = match StatusStore::initialize(
-        cache_root,
+        owner.clone(),
         &workflow,
         compiled_wfs.defaults.max_rounds,
         initial_status,
@@ -288,6 +397,31 @@ pub async fn run_workflow(opts: WorkflowRunOptions) -> WorkflowStatus {
             return status.finish(WorkflowRunState::Error, code, vec![d]);
         }
     };
+
+    if sandbox.base_git_sha() != manifest.base_git_sha
+        || launch.as_ref().is_some_and(|input| {
+            input.base_sha != manifest.base_git_sha
+                || input.branch != owner.branch
+                || input.workflow_digest != compiled_wfs.digest
+                || input.workflow_digest != manifest.workflows_sha256
+        })
+    {
+        return status.finish(
+            WorkflowRunState::Error,
+            ExitCode::Invalid.as_i32(),
+            vec![diagnostic(
+                "The branch, commit or workflow configuration changed during launch.",
+            )],
+        );
+    }
+
+    if let Err(mut d) = manifest.verify_workflow_file(sandbox.integration_dir()) {
+        d.message.push_str(&format!(
+            " No agents ran. Ensure the workflow file is committed and matches the base commit ({:.9}) before retrying.",
+            manifest.base_git_sha
+        ));
+        return status.finish(WorkflowRunState::Error, ExitCode::Invalid.as_i32(), vec![d]);
+    }
 
     let env = Arc::new(SharedRunEnv {
         repo_root: opts.repo_root.clone(),
@@ -550,7 +684,7 @@ pub async fn run_workflow(opts: WorkflowRunOptions) -> WorkflowStatus {
             cancel_flag: &env.cancel_flag,
         };
 
-        match run_verify_stage(&v_req).await {
+        match env.status.verify(&v_req, 1).await {
             VerifyOutcome::Passed { summary } => {
                 status.mutate(|st| {
                     st.integrated_verify = Some(VerifySummary {
@@ -607,21 +741,70 @@ pub async fn run_workflow(opts: WorkflowRunOptions) -> WorkflowStatus {
         }
     }
 
-    if let Err(d) = sandbox.land_into_main(opts.commit) {
-        sandbox.cleanup();
+    if let Some(d) = status.failure() {
         return status.finish(
             WorkflowRunState::Error,
             ExitCode::RuntimeError.as_i32(),
             vec![d],
         );
     }
+    match owner.finalize() {
+        Ok(true) if !env.cancel_flag.load(Ordering::SeqCst) => (),
+        Ok(_) => {
+            return status.finish(
+                WorkflowRunState::Cancelled,
+                ExitCode::Interrupted.as_i32(),
+                Vec::new(),
+            );
+        }
+        Err(e) => {
+            return status.finish(
+                WorkflowRunState::Error,
+                ExitCode::RuntimeError.as_i32(),
+                vec![diagnostic(e)],
+            );
+        }
+    }
 
-    sandbox.cleanup();
-    status.finish(
+    let passed = status.finish(
         WorkflowRunState::Passed,
         ExitCode::Success.as_i32(),
         Vec::new(),
-    )
+    );
+    let delivered = (|| -> AnyResult<()> {
+        let _lock = owner.db.delivery_lock()?;
+        let (delivery, candidate) = if owner.web {
+            delivery::publish(&opts.repo_root, &sandbox, &run_id)?
+        } else {
+            let unchanged = sandbox
+                .current_integration_sha()
+                .map_err(|e| anyhow::anyhow!(e.message))?
+                == sandbox.base_git_sha();
+            sandbox
+                .land_into_main(opts.commit)
+                .map_err(|e| anyhow::anyhow!(e.message))?;
+            (
+                if unchanged {
+                    "no_changes"
+                } else if opts.commit {
+                    "landed"
+                } else {
+                    "applied"
+                },
+                None,
+            )
+        };
+        owner.complete(&passed, delivery, candidate.as_deref())
+    })();
+    sandbox.cleanup();
+    match delivered {
+        Ok(()) => passed,
+        Err(e) => status.finish(
+            WorkflowRunState::Error,
+            ExitCode::RuntimeError.as_i32(),
+            vec![diagnostic(e)],
+        ),
+    }
 }
 
 async fn execute_research_stage(
@@ -670,7 +853,7 @@ async fn execute_research_stage(
                 cancel_flag: &env.cancel_flag,
             };
 
-            let out = match run_research_turn(&req).await {
+            let out = match env.status.turn(&req, run_research_turn(&req)).await {
                 Ok(o) => o,
                 Err(AgentCallError::Cancelled) => {
                     return Err((
@@ -765,7 +948,7 @@ async fn execute_research_stage(
                     secret_values: &env_cl.secret_values,
                     cancel_flag: &env_cl.cancel_flag,
                 };
-                let res = run_research_turn(&req).await;
+                let res = env_cl.status.turn(&req,run_research_turn(&req)).await;
                 (role.name, res)
             }));
         }
@@ -899,7 +1082,7 @@ async fn execute_design_stage(
             cancel_flag: &env.cancel_flag,
         };
 
-        let raw_val = match run_design_turn(&req).await {
+        let raw_val = match env.status.turn(&req, run_design_turn(&req)).await {
             Ok(v) => v,
             Err(AgentCallError::Cancelled) => {
                 return Err((
@@ -1029,7 +1212,7 @@ async fn execute_wave_shards(
                 review_stage: input.review_stage.cloned(),
                 review_waits_for_verify: input.review_waits_for_verify,
             };
-            let res = run_single_shard_loop(ctx, env).await;
+            let res = run_single_shard(ctx, env).await;
             let should_stop = !matches!(res, ShardLoopResult::Passed);
             results.push(res);
             if should_stop {
@@ -1058,7 +1241,7 @@ async fn execute_wave_shards(
         };
         handles.push(tokio::spawn(async move {
             let _permit = sem_cl.acquire_owned().await.ok();
-            run_single_shard_loop(ctx, &env_cl).await
+            run_single_shard(ctx, &env_cl).await
         }));
     }
 
@@ -1077,7 +1260,23 @@ async fn execute_wave_shards(
     results
 }
 
-async fn run_single_shard_loop(ctx: ShardTaskCtx, env: &Arc<SharedRunEnv>) -> ShardLoopResult {
+async fn run_single_shard(ctx: ShardTaskCtx, env: &Arc<SharedRunEnv>) -> ShardLoopResult {
+    let result = run_single_shard_loop(&ctx, env).await;
+    if matches!(
+        result,
+        ShardLoopResult::GuardrailViolation(_) | ShardLoopResult::RuntimeError(_)
+    ) {
+        mark_shard_aborted(
+            &env.status,
+            &ctx.impl_stage.name,
+            &ctx.shard.role,
+            &ctx.shard.id,
+        );
+    }
+    result
+}
+
+async fn run_single_shard_loop(ctx: &ShardTaskCtx, env: &Arc<SharedRunEnv>) -> ShardLoopResult {
     let Some(impl_role) = ctx
         .impl_stage
         .roles
@@ -1135,7 +1334,11 @@ async fn run_single_shard_loop(ctx: ShardTaskCtx, env: &Arc<SharedRunEnv>) -> Sh
             cancel_flag: &env.cancel_flag,
         };
 
-        let coder_out = match run_implement_turn(&impl_req).await {
+        let coder_out = match env
+            .status
+            .turn(&impl_req, run_implement_turn(&impl_req))
+            .await
+        {
             Ok(o) => o,
             Err(AgentCallError::Cancelled) => return ShardLoopResult::Cancelled,
             Err(AgentCallError::Diagnostic(diags)) => return ShardLoopResult::RuntimeError(diags),
@@ -1208,8 +1411,10 @@ async fn run_single_shard_loop(ctx: ShardTaskCtx, env: &Arc<SharedRunEnv>) -> Sh
                     enforce_per_role_hash: false,
                 };
 
-                let (v_out, r_out) =
-                    tokio::join!(run_verify_stage(&v_req), execute_fresh_reviews(r_in, env));
+                let (v_out, r_out) = tokio::join!(
+                    env.status.verify(&v_req, round),
+                    execute_fresh_reviews(r_in, env)
+                );
 
                 match v_out {
                     VerifyOutcome::Passed { summary } => verify_summary = Some(summary),
@@ -1234,12 +1439,6 @@ async fn run_single_shard_loop(ctx: ShardTaskCtx, env: &Arc<SharedRunEnv>) -> Sh
                 }
                 if let Err(d) = verify_readonly_unchanged(&pre_gate_hash, &ctx.shard_dir, &rs.name)
                 {
-                    mark_shard_aborted(
-                        &env.status,
-                        &ctx.impl_stage.name,
-                        &impl_role.name,
-                        &ctx.shard.id,
-                    );
                     return ShardLoopResult::GuardrailViolation(vec![d]);
                 }
             }
@@ -1274,7 +1473,7 @@ async fn run_single_shard_loop(ctx: ShardTaskCtx, env: &Arc<SharedRunEnv>) -> Sh
                         cancel_flag: &env.cancel_flag,
                     };
 
-                    match run_verify_stage(&v_req).await {
+                    match env.status.verify(&v_req, round).await {
                         VerifyOutcome::Passed { summary } => verify_summary = Some(summary),
                         VerifyOutcome::Failed { failures } => {
                             verify_summary = Some(format!("FAILED ({} issue(s))", failures.len()));
@@ -1307,15 +1506,7 @@ async fn run_single_shard_loop(ctx: ShardTaskCtx, env: &Arc<SharedRunEnv>) -> Sh
                             blocking_findings.extend(blocking);
                             advisory_findings.extend(advisory);
                         }
-                        Err(other) => {
-                            mark_shard_aborted(
-                                &env.status,
-                                &ctx.impl_stage.name,
-                                &impl_role.name,
-                                &ctx.shard.id,
-                            );
-                            return other;
-                        }
+                        Err(other) => return other,
                     }
                 }
             }
@@ -1590,7 +1781,7 @@ async fn invoke_single_reviewer(
         cancel_flag: &env.cancel_flag,
     };
 
-    match run_review_turn(&req).await {
+    match env.status.review(&req).await {
         Ok(v) => Ok(v),
         Err(AgentCallError::Cancelled) => Err(ShardLoopResult::Cancelled),
         Err(AgentCallError::Diagnostic(diags)) => Err(ShardLoopResult::RuntimeError(diags)),
@@ -1623,7 +1814,7 @@ fn collect_verdict_findings(
 
 fn capture_shard_diff(shard_dir: &Path, base_sha: &str) -> Result<String, WorkflowDiagnostic> {
     let out = Command::new("git")
-        .args(["diff", base_sha])
+        .args(["diff", "--no-ext-diff", "--no-textconv", base_sha, "--"])
         .current_dir(shard_dir)
         .output()
         .map_err(|e| {
@@ -1709,7 +1900,11 @@ fn inspect_project_auth_and_specs(
     for prof in proj.config.profiles.values() {
         for preset in prof.auth.values() {
             for val in preset.headers.values() {
-                if let StringOrEnv::Env(var) = val {
+                if let StringOrEnv::Literal(value) = val {
+                    if !value.is_empty() {
+                        secrets.push(value.clone());
+                    }
+                } else if let StringOrEnv::Env(var) = val {
                     forbidden.insert(var.clone());
                     if let Ok(secret) = std::env::var(var)
                         && !secret.is_empty()

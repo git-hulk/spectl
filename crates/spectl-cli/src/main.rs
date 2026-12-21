@@ -1,6 +1,7 @@
 mod cli;
 mod commands;
 mod reporter;
+mod web;
 
 use clap::Parser;
 use cli::Cli;

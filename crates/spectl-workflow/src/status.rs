@@ -1,18 +1,19 @@
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
 use crate::model::{CompiledWorkflow, StageKind};
 use crate::plan::CompiledFlowPlan;
+use crate::runtime::{AgentCallError, AgentTurnRequest, ReviewVerdict};
 use crate::sandbox::workflow_cache_root;
 use crate::schema::{WorkflowSchemaKind, validate_serde_workflow_schema};
+use crate::tasks::{RunOwner, TaskDb, database_path, diagnostic};
+use crate::verify::{VerifyOutcome, VerifyRequest, VerifyTarget, run_verify_stage};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-static STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,31 +147,127 @@ pub(crate) fn next_workflow_run_id() -> String {
     format!("wf-{ts}-{pid}-{seq}")
 }
 
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Trace {
+    // Older runs did not record model selection. An empty list means all roles used defaults.
+    models: Option<Vec<RoleModel>>,
+    stages: Vec<Dependency>,
+    shards: Vec<Dependency>,
+    activities: Vec<Activity>,
+    reviews: Vec<Review>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RoleModel {
+    stage: String,
+    role: String,
+    model: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Dependency {
+    id: String,
+    title: String,
+    requires: Vec<String>,
+    mode: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Activity {
+    stage: String,
+    role: String,
+    shard: Option<String>,
+    round: usize,
+    start_ms: u64,
+    end_ms: Option<u64>,
+    passed: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Review {
+    role: String,
+    shard: String,
+    round: usize,
+    verdict: ReviewVerdict,
+    excerpts: Vec<Option<Vec<(usize, String)>>>,
+}
+
+fn excerpt(root: &Path, file: &str, line: usize) -> Option<Vec<(usize, String)>> {
+    use std::io::Read;
+    use std::path::Component;
+    let path = Path::new(file);
+    if line == 0
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    let source = root.join(path);
+    if !source.symlink_metadata().ok()?.is_file()
+        || !source
+            .canonicalize()
+            .ok()?
+            .starts_with(root.canonicalize().ok()?)
+    {
+        return None;
+    }
+    let listed = std::process::Command::new("git")
+        .current_dir(root)
+        .args([
+            "--literal-pathspecs",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            file,
+        ])
+        .output()
+        .ok()?;
+    if !listed.status.success() || listed.stdout.is_empty() {
+        return None;
+    }
+    let mut text = String::new();
+    fs::File::open(source)
+        .ok()?
+        .take(512 * 1024)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.contains('\0') {
+        return None;
+    }
+    let rows: Vec<_> = text
+        .lines()
+        .enumerate()
+        .skip(line.saturating_sub(5))
+        .take(9)
+        .map(|(n, s)| (n + 1, s.chars().take(500).collect()))
+        .collect();
+    rows.iter().any(|r| r.0 == line).then_some(rows)
+}
+
+struct Snapshot {
+    status: WorkflowStatus,
+    trace: Trace,
+    failure: Option<WorkflowDiagnostic>,
+}
+
 pub(crate) struct StatusStore {
-    cache_root: PathBuf,
-    status_path: PathBuf,
+    owner: Arc<RunOwner>,
     started_instant: Instant,
-    inner: Mutex<WorkflowStatus>,
+    inner: Mutex<Snapshot>,
 }
 
 impl StatusStore {
     pub(crate) fn initialize(
-        cache_root: PathBuf,
+        owner: Arc<RunOwner>,
         workflow: &CompiledWorkflow,
         default_max_rounds: usize,
         initial: WorkflowStatus,
     ) -> Result<Self, WorkflowDiagnostic> {
-        let run_dir = cache_root.join(&initial.run_id);
-        fs::create_dir_all(&run_dir).map_err(|e| {
-            WorkflowDiagnostic::new(
-                WorkflowDiagnosticCode::WorktreeError,
-                format!(
-                    "failed to create status directory '{}': {e}",
-                    run_dir.display()
-                ),
-            )
-        })?;
-
         let mut status = initial;
         status.stages = workflow
             .stages
@@ -215,48 +312,178 @@ impl StatusStore {
             })
             .collect();
 
-        let status_path = run_dir.join("status.json");
-        let store = Self {
-            cache_root,
-            status_path,
-            started_instant: Instant::now(),
-            inner: Mutex::new(status),
-        };
-        store.persist()?;
-        store.write_latest_pointer()?;
-        Ok(store)
-    }
-
-    pub(crate) fn register_plan(&self, plan: &CompiledFlowPlan, default_max_rounds: usize) {
-        let mut guard = self.inner.lock().expect("status mutex");
-        guard.shards.clear();
-        for (w_idx, wave) in plan.waves.iter().enumerate() {
-            for shard in wave {
-                guard.shards.push(ShardProgress {
-                    id: shard.id.clone(),
-                    wave: w_idx + 1,
-                    role: shard.role.clone(),
-                    state: ItemState::Pending,
-                    round: 0,
-                    max_rounds: shard.max_rounds.unwrap_or(default_max_rounds),
-                    rounds: Vec::new(),
-                    integrated_commit_sha: None,
-                });
+        let mut models = Vec::new();
+        for stage in &workflow.stages {
+            for role in &stage.roles {
+                if let Some(model) = &role.spec.model {
+                    models.push(RoleModel {
+                        stage: stage.name.clone(),
+                        role: role.name.clone(),
+                        model: model.clone(),
+                    });
+                }
             }
         }
-        drop(guard);
-        let _ = self.persist();
+        let trace = Trace {
+            models: Some(models),
+            stages: workflow
+                .stages
+                .iter()
+                .map(|s| Dependency {
+                    id: s.name.clone(),
+                    title: s.name.clone(),
+                    requires: s.requires.clone(),
+                    mode: Some(s.mode.as_str().to_owned()),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        owner.save(&status, &trace).map_err(diagnostic)?;
+        Ok(Self {
+            owner,
+            started_instant: Instant::now(),
+            inner: Mutex::new(Snapshot {
+                status,
+                trace,
+                failure: None,
+            }),
+        })
     }
 
-    pub(crate) fn mutate<F>(&self, f: F)
-    where
-        F: FnOnce(&mut WorkflowStatus),
-    {
-        let mut guard = self.inner.lock().expect("status mutex");
-        f(&mut guard);
-        guard.elapsed_ms = self.started_instant.elapsed().as_millis() as u64;
-        drop(guard);
-        let _ = self.persist();
+    fn change<T>(&self, f: impl FnOnce(&mut WorkflowStatus, &mut Trace) -> T) -> T {
+        let mut snapshot = self.inner.lock().unwrap();
+        let Snapshot {
+            status,
+            trace,
+            failure,
+        } = &mut *snapshot;
+        status.elapsed_ms = self.started_instant.elapsed().as_millis() as u64;
+        let result = f(status, trace);
+        if let Err(e) = self.owner.save(status, trace) {
+            *failure = Some(diagnostic(e));
+        }
+        result
+    }
+
+    pub(crate) fn failure(&self) -> Option<WorkflowDiagnostic> {
+        self.inner.lock().unwrap().failure.clone()
+    }
+
+    pub(crate) fn mutate(&self, f: impl FnOnce(&mut WorkflowStatus)) {
+        self.change(|status, _| f(status))
+    }
+
+    fn begin(&self, stage: &str, role: &str, shard: Option<&str>, round: usize) -> usize {
+        self.change(|status, trace| {
+            trace.activities.push(Activity {
+                stage: stage.to_owned(),
+                role: role.to_owned(),
+                shard: shard.map(str::to_owned),
+                round,
+                start_ms: status.elapsed_ms,
+                end_ms: None,
+                passed: None,
+            });
+            trace.activities.len() - 1
+        })
+    }
+
+    fn end(&self, index: usize, passed: Option<bool>) {
+        self.change(|status, trace| {
+            let activity = &mut trace.activities[index];
+            activity.end_ms = Some(status.elapsed_ms);
+            activity.passed = passed;
+        })
+    }
+
+    pub async fn turn<T>(
+        &self,
+        req: &AgentTurnRequest<'_>,
+        future: impl Future<Output = Result<T, AgentCallError>>,
+    ) -> Result<T, AgentCallError> {
+        let index = self.begin(req.stage_name, &req.role.name, req.shard_id, req.round);
+        let result = future.await;
+        self.end(
+            index,
+            (!matches!(result, Err(AgentCallError::Cancelled))).then_some(result.is_ok()),
+        );
+        result
+    }
+
+    pub async fn verify(&self, req: &VerifyRequest<'_>, round: usize) -> VerifyOutcome {
+        let shard = match &req.target {
+            VerifyTarget::Shard { shard_id, .. } => Some(*shard_id),
+            _ => None,
+        };
+        let index = self.begin(&req.stage.name, "verify", shard, round);
+        let result = run_verify_stage(req).await;
+        self.end(
+            index,
+            (!matches!(result, VerifyOutcome::Cancelled))
+                .then_some(matches!(result, VerifyOutcome::Passed { .. })),
+        );
+        result
+    }
+
+    pub async fn review(
+        &self,
+        req: &AgentTurnRequest<'_>,
+    ) -> Result<ReviewVerdict, AgentCallError> {
+        let index = self.begin(req.stage_name, &req.role.name, req.shard_id, req.round);
+        let result = crate::runtime::run_review_turn(req).await;
+        self.end(
+            index,
+            (!matches!(result, Err(AgentCallError::Cancelled)))
+                .then_some(result.as_ref().is_ok_and(ReviewVerdict::is_approved)),
+        );
+        if let Ok(verdict) = &result {
+            let excerpts = verdict
+                .findings
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    if i >= 32 {
+                        return None;
+                    }
+                    excerpt(req.worktree_dir, &f.file, f.line?)
+                })
+                .collect();
+            self.change(|_, trace| {
+                trace.reviews.push(Review {
+                    role: req.role.name.clone(),
+                    shard: req.shard_id.unwrap().to_owned(),
+                    round: req.round,
+                    verdict: verdict.clone(),
+                    excerpts,
+                })
+            });
+        }
+        result
+    }
+    pub(crate) fn register_plan(&self, plan: &CompiledFlowPlan, default_max_rounds: usize) {
+        self.change(|guard, trace| {
+            guard.shards.clear();
+            for (w_idx, wave) in plan.waves.iter().enumerate() {
+                for shard in wave {
+                    trace.shards.push(Dependency {
+                        id: shard.id.clone(),
+                        title: shard.title.clone(),
+                        requires: shard.requires.clone(),
+                        mode: None,
+                    });
+                    guard.shards.push(ShardProgress {
+                        id: shard.id.clone(),
+                        wave: w_idx + 1,
+                        role: shard.role.clone(),
+                        state: ItemState::Pending,
+                        round: 0,
+                        max_rounds: shard.max_rounds.unwrap_or(default_max_rounds),
+                        rounds: Vec::new(),
+                        integrated_commit_sha: None,
+                    });
+                }
+            }
+        })
     }
 
     pub(crate) fn finish(
@@ -265,7 +492,7 @@ impl StatusStore {
         exit_code: i32,
         diags: Vec<WorkflowDiagnostic>,
     ) -> WorkflowStatus {
-        let mut guard = self.inner.lock().expect("status mutex");
+        let mut guard = self.inner.lock().unwrap().status.clone();
         guard.state = state;
         guard.exit_code = exit_code;
         guard.elapsed_ms = self.started_instant.elapsed().as_millis() as u64;
@@ -277,40 +504,26 @@ impl StatusStore {
                 guard.diagnostics.push(d);
             }
         }
-        let snapshot = guard.clone();
-        drop(guard);
-        let _ = self.persist();
-        snapshot
+        guard
     }
+}
 
-    fn persist(&self) -> Result<(), WorkflowDiagnostic> {
-        let snapshot = {
-            let mut guard = self.inner.lock().expect("status mutex");
-            guard.elapsed_ms = self.started_instant.elapsed().as_millis() as u64;
-            guard.clone()
-        };
-        let mut bytes = serde_json::to_vec_pretty(&snapshot).map_err(|e| {
-            WorkflowDiagnostic::new(
-                WorkflowDiagnosticCode::WorktreeError,
-                format!("failed to serialize status.json: {e}"),
-            )
-        })?;
-        bytes.push(b'\n');
-        atomic_write_bytes(&self.status_path, &bytes)
-    }
-
-    fn write_latest_pointer(&self) -> Result<(), WorkflowDiagnostic> {
-        let run_id = {
-            let guard = self.inner.lock().expect("status mutex");
-            guard.run_id.clone()
-        };
-        let latest_path = self.cache_root.join("latest-run.txt");
-        atomic_write_bytes(&latest_path, format!("{run_id}\n").as_bytes())
+pub fn load_workflow_status(
+    repo_root: &Path,
+    id: Option<&str>,
+) -> Result<Option<WorkflowStatus>, Vec<WorkflowDiagnostic>> {
+    if database_path(repo_root)
+        .map_err(|e| vec![diagnostic(e)])?
+        .is_file()
+    {
+        TaskDb::offline(repo_root, id).map_err(|e| vec![diagnostic(e)])
+    } else {
+        legacy_status(repo_root, id)
     }
 }
 
 /// Offline read-only query of the active or most recent `WorkflowStatus` for `repo_root`.
-pub fn load_workflow_status(
+pub(crate) fn legacy_status(
     repo_root: &Path,
     run_id: Option<&str>,
 ) -> Result<Option<WorkflowStatus>, Vec<WorkflowDiagnostic>> {
@@ -327,6 +540,9 @@ pub fn load_workflow_status(
         },
     };
 
+    if !crate::tasks::valid_id(&target_id) {
+        return Ok(None);
+    }
     let status_file = cache_root.join(&target_id).join("status.json");
     if !status_file.is_file() {
         return Ok(None);
@@ -366,7 +582,7 @@ fn resolve_latest_run_id(cache_root: &Path) -> Option<String> {
     let latest_file = cache_root.join("latest-run.txt");
     if let Ok(txt) = fs::read_to_string(&latest_file) {
         let id = txt.trim();
-        if !id.is_empty() && cache_root.join(id).join("status.json").is_file() {
+        if crate::tasks::valid_id(id) && cache_root.join(id).join("status.json").is_file() {
             return Some(id.to_string());
         }
     }
@@ -388,34 +604,4 @@ fn resolve_latest_run_id(cache_root: &Path) -> Option<String> {
     }
     candidates.sort();
     candidates.pop().map(|(_, name)| name)
-}
-
-fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), WorkflowDiagnostic> {
-    let Some(parent) = target.parent() else {
-        return Err(WorkflowDiagnostic::new(
-            WorkflowDiagnosticCode::WorktreeError,
-            format!("path '{}' has no parent directory", target.display()),
-        ));
-    };
-    let pid = std::process::id();
-    let seq = STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".spectl-wf-status-{pid}-{seq}.tmp"));
-
-    let res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, target)?;
-        Ok(())
-    })();
-
-    if let Err(e) = res {
-        let _ = fs::remove_file(&tmp);
-        return Err(WorkflowDiagnostic::new(
-            WorkflowDiagnosticCode::WorktreeError,
-            format!("failed atomic write to '{}': {e}", target.display()),
-        ));
-    }
-    Ok(())
 }

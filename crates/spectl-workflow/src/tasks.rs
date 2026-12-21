@@ -1,0 +1,439 @@
+//! Shared, checkout-scoped task history. Git objects stay in Git.
+use crate::sandbox::workflow_cache_root;
+use crate::status::{Trace, WorkflowRunState, WorkflowStatus, legacy_status};
+use crate::{WorkflowDiagnostic, WorkflowDiagnosticCode};
+use anyhow::{Context, Result, ensure};
+use fs2::FileExt;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::Serialize;
+use spectl_core::evidence::mask_secrets_and_controls;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Clone)]
+pub struct TaskDb(PathBuf);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    pub source: String,
+    pub branch: String,
+    pub revision: i64,
+    pub host_state: String,
+    pub delivery: String,
+    pub candidate_sha: Option<String>,
+    pub status: WorkflowStatus,
+    pub trace: Trace,
+}
+
+pub(crate) fn diagnostic(error: impl std::fmt::Display) -> WorkflowDiagnostic {
+    WorkflowDiagnostic::new(WorkflowDiagnosticCode::WorktreeError, error.to_string())
+}
+
+pub fn database_path(root: &Path) -> Result<PathBuf> {
+    let cache = workflow_cache_root(root).map_err(|e| anyhow::anyhow!(e.message))?;
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .filter(|s| Path::new(s).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home).join(if cfg!(target_os = "macos") {
+                    "Library/Application Support"
+                } else {
+                    ".local/state"
+                })
+            })
+        })
+        .context("Set HOME or XDG_STATE_HOME for workflow history")?;
+    Ok(state
+        .join("spectl/workflows")
+        .join(cache.file_name().unwrap())
+        .join("tasks.sqlite3"))
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn lock(path: &Path) -> Result<File> {
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    file.try_lock_exclusive()?;
+    Ok(file)
+}
+
+fn connect(path: &Path, write: bool) -> Result<Connection> {
+    let flags = if write {
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(Duration::from_secs(3))?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    ensure!(
+        version == 1 || (version == 0 && write),
+        "Unsupported task database version {version}"
+    );
+    if write {
+        conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+    }
+    Ok(conn)
+}
+
+impl TaskDb {
+    pub fn open(root: &Path, secrets: &[String]) -> Result<Self> {
+        let path = database_path(root)?;
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+        let mut conn = connect(&path, true)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        }
+        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 0 {
+            tx.execute_batch(
+                "CREATE TABLE runs(
+                id TEXT PRIMARY KEY, started_ms INTEGER NOT NULL,
+                source TEXT NOT NULL, branch TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+                host TEXT NOT NULL, delivery TEXT NOT NULL DEFAULT 'unavailable', candidate TEXT,
+                status TEXT NOT NULL, trace TEXT NOT NULL DEFAULT '{}',
+                request_key TEXT UNIQUE, request_digest TEXT
+            );
+            CREATE INDEX recent ON runs(started_ms DESC,id DESC);
+            PRAGMA user_version=1;",
+            )?;
+            let cache = workflow_cache_root(root).map_err(|e| anyhow::anyhow!(e.message))?;
+            if cache.is_dir() {
+                for entry in fs::read_dir(&cache)? {
+                    let entry = entry?;
+                    let id = entry.file_name().to_string_lossy().into_owned();
+                    if !valid_id(&id) || !entry.file_type()?.is_dir() {
+                        continue;
+                    }
+                    if let Ok(Some(status)) = legacy_status(root, Some(&id))
+                        && status.run_id == id
+                    {
+                        let ts = chrono::DateTime::parse_from_rfc3339(&status.started_at)
+                            .map(|t| t.timestamp_millis())
+                            .unwrap_or(0);
+                        let host = if status.state == WorkflowRunState::Running {
+                            "interrupted"
+                        } else {
+                            "finished"
+                        };
+                        tx.execute(
+                            "INSERT INTO runs(id,started_ms,source,branch,host,status)
+                            VALUES(?1,?2,'legacy','',?3,?4)",
+                            params![id, ts, host, masked(&status, secrets)?],
+                        )?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        let db = Self(path);
+        db.recover(root)?;
+        Ok(db)
+    }
+
+    pub(crate) fn offline(root: &Path, id: Option<&str>) -> Result<Option<WorkflowStatus>> {
+        let path = database_path(root)?;
+        let conn = connect(&path, false)?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT status FROM runs WHERE ?1 IS NULL OR id=?1
+            ORDER BY started_ms DESC,id DESC LIMIT 1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(data.map(|s| serde_json::from_str(&s)).transpose()?)
+    }
+
+    pub fn list(&self) -> Result<Vec<serde_json::Value>> {
+        let conn = connect(&self.0, false)?;
+        let mut stmt = conn.prepare(
+            "SELECT id,source,host,delivery,revision,
+            json_extract(status,'$.goal'),json_extract(status,'$.workflowType'),
+            json_extract(status,'$.state'),json_extract(status,'$.startedAt')
+            FROM runs ORDER BY started_ms DESC,id DESC LIMIT 100",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let s = |i| row.get::<_, String>(i);
+            Ok(
+                serde_json::json!({"runId":s(0)?,"source":s(1)?,"hostState":s(2)?,
+                "delivery":s(3)?,"revision":row.get::<_,i64>(4)?,"goal":s(5)?,
+                "workflowType":s(6)?,"state":s(7)?,"startedAt":s(8)?}),
+            )
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<Task>> {
+        let conn = connect(&self.0, false)?;
+        let mut stmt = conn.prepare(
+            "SELECT source,branch,revision,host,delivery,candidate,status,trace
+             FROM runs WHERE id=?1",
+        )?;
+        let mut rows = stmt.query([id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(Some(Task {
+            source: row.get(0)?,
+            branch: row.get(1)?,
+            revision: row.get(2)?,
+            host_state: row.get(3)?,
+            delivery: row.get(4)?,
+            candidate_sha: row.get(5)?,
+            status: serde_json::from_str(&row.get::<_, String>(6)?)?,
+            trace: serde_json::from_str(&row.get::<_, String>(7)?)?,
+        }))
+    }
+
+    pub fn stop(&self, id: &str) -> Result<()> {
+        let conn = connect(&self.0, true)?;
+        ensure!(
+            conn.execute(
+                "UPDATE runs SET host='stopping',revision=revision+1
+            WHERE id=?1 AND host IN ('running','stopping')",
+                [id]
+            )? == 1,
+            "This task cannot be stopped."
+        );
+        Ok(())
+    }
+
+    pub(crate) fn delivery_lock(&self) -> Result<File> {
+        lock(&self.0.with_file_name("delivery.lock"))
+            .context("Another task is updating this checkout.")
+    }
+
+    pub(crate) fn delivery(&self, id: &str, from: &str, to: &str) -> Result<()> {
+        let conn = connect(&self.0, true)?;
+        ensure!(
+            conn.execute(
+                "UPDATE runs SET delivery=?1,revision=revision+1 WHERE id=?2 AND delivery=?3
+            AND host='finished' AND source='web'",
+                params![to, id, from]
+            )? == 1,
+            "Task delivery has changed."
+        );
+        Ok(())
+    }
+
+    fn owner_lock(&self, id: &str) -> Result<File> {
+        ensure!(valid_id(id), "Invalid run ID");
+        lock(&self.0.with_file_name(format!("{id}.lock")))
+    }
+
+    pub fn recover(&self, root: &Path) -> Result<()> {
+        let conn = connect(&self.0, true)?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM runs
+ WHERE host IN ('running','stopping','finalizing') OR delivery='landing'",
+        )?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            let Ok(_owner) = self.owner_lock(&id) else {
+                continue;
+            };
+            let Some(task) = self.get(&id)? else { continue };
+            if task.delivery == "landing" {
+                if let Ok(_guard) = self.delivery_lock() {
+                    let landed = crate::delivery::head(root).ok() == task.candidate_sha
+                        && crate::delivery::branch(root).is_ok_and(|b| b == task.branch);
+                    self.delivery(
+                        &id,
+                        "landing",
+                        if landed { "landed" } else { "pending_review" },
+                    )?;
+                }
+            } else if task.status.state == WorkflowRunState::Running {
+                let mut status = task.status;
+                status.state = WorkflowRunState::Error;
+                status.exit_code = 3;
+                status.current_stage = None;
+                status
+                    .diagnostics
+                    .push(diagnostic("The workflow process exited before completion."));
+                conn.execute(
+                    "UPDATE runs SET status=?1,host='interrupted',revision=revision+1
+                    WHERE id=?2 AND revision=?3",
+                    params![serde_json::to_string(&status)?, id, task.revision],
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct RunOwner {
+    pub db: TaskDb,
+    pub id: String,
+    pub branch: String,
+    pub web: bool,
+    secrets: Vec<String>,
+    conn: Mutex<Connection>,
+    _lock: File,
+}
+
+pub(crate) enum Reservation {
+    New(Arc<RunOwner>),
+    Existing(String),
+}
+
+fn masked(value: &impl Serialize, secrets: &[String]) -> Result<String> {
+    fn visit(v: &mut serde_json::Value, secrets: &[String]) {
+        match v {
+            serde_json::Value::String(s) => *s = mask_secrets_and_controls(s, secrets),
+            serde_json::Value::Array(a) => a.iter_mut().for_each(|v| visit(v, secrets)),
+            serde_json::Value::Object(m) => {
+                for (key, child) in m {
+                    // Mask human-authored text without changing identifiers, enums or Git object IDs.
+                    if !matches!(
+                        key.as_str(),
+                        "apiVersion"
+                            | "kind"
+                            | "runId"
+                            | "startedAt"
+                            | "baseGitSha"
+                            | "baselineManifestDigest"
+                            | "integratedCommitSha"
+                            | "severity"
+                            | "state"
+                            | "mode"
+                            | "code"
+                    ) {
+                        visit(child, secrets);
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    let mut v = serde_json::to_value(value)?;
+    visit(&mut v, secrets);
+    Ok(serde_json::to_string(&v)?)
+}
+
+impl RunOwner {
+    pub fn reserve(
+        root: &Path,
+        status: &WorkflowStatus,
+        branch: String,
+        request: Option<(&str, &str)>,
+        secrets: Vec<String>,
+    ) -> Result<Reservation> {
+        let db = TaskDb::open(root, &secrets)?;
+        let id = status.run_id.clone();
+        let lease = db.owner_lock(&id)?;
+        let web = request.is_some();
+        let mut conn = connect(&db.0, true)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((key, digest)) = request
+            && let Some((prev, hash)) = tx
+                .query_row(
+                    "SELECT id,request_digest FROM runs WHERE request_key=?1",
+                    [key],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?
+        {
+            ensure!(
+                digest == hash,
+                "The request key was already used with different inputs."
+            );
+            return Ok(Reservation::Existing(prev));
+        }
+        tx.execute(
+            "INSERT INTO runs(id,started_ms,source,branch,host,status,request_key,request_digest)
+            VALUES(?1,?2,?3,?4,'running',?5,?6,?7)",
+            params![
+                id,
+                chrono::Utc::now().timestamp_millis(),
+                if web { "web" } else { "cli" },
+                branch,
+                masked(status, &secrets)?,
+                request.map(|r| r.0),
+                request.map(|r| r.1)
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Reservation::New(Arc::new(Self {
+            db,
+            id,
+            branch,
+            web,
+            secrets,
+            conn: Mutex::new(conn),
+            _lock: lease,
+        })))
+    }
+
+    pub fn stopping(&self) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT host='stopping' FROM runs WHERE id=?1",
+            [&self.id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn save(&self, status: &WorkflowStatus, trace: &Trace) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        ensure!(
+            conn.execute(
+                "UPDATE runs SET status=?1,trace=?2,revision=revision+1
+            WHERE id=?3 AND host IN ('running','stopping')",
+                params![
+                    masked(status, &self.secrets)?,
+                    masked(trace, &self.secrets)?,
+                    self.id
+                ]
+            )? == 1,
+            "The workflow is no longer running."
+        );
+        Ok(())
+    }
+
+    pub fn finalize(&self) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().execute(
+            "UPDATE runs SET host='finalizing',revision=revision+1
+            WHERE id=?1 AND host='running'",
+            [&self.id],
+        )? == 1)
+    }
+
+    pub fn complete(
+        &self,
+        status: &WorkflowStatus,
+        delivery: &str,
+        candidate: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        ensure!(conn.execute("UPDATE runs SET status=?1,host='finished',delivery=?2,candidate=?3,revision=revision+1
+            WHERE id=?4 AND host IN ('running','stopping','finalizing')",params![
+            masked(status,&self.secrets)?,delivery,candidate,self.id])?==1,"Could not finish workflow.");
+        Ok(())
+    }
+}

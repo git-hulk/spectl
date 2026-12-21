@@ -279,7 +279,11 @@ async fn invoke_agent_json(req: &AgentTurnRequest<'_>) -> Result<SpecValue, Agen
             (c, wd)
         }
         None => (
-            prepare_builtin_runtime_command(req.role.spec.runtime, req.stage_kind, &child_env),
+            prepare_builtin_runtime_command(
+                req.role.spec.runtime,
+                req.stage_kind,
+                req.role.spec.model.as_deref(),
+            ),
             canon_wt,
         ),
     };
@@ -517,9 +521,9 @@ fn prepare_custom_command(
 fn prepare_builtin_runtime_command(
     runtime: RuntimeKind,
     stage_kind: StageKind,
-    _child_env: &BTreeMap<String, String>,
+    model: Option<&str>,
 ) -> Command {
-    match runtime {
+    let mut cmd = match runtime {
         RuntimeKind::Claude => {
             let mut c = Command::new("claude");
             c.args(["-p", "--output-format", "text"]);
@@ -535,22 +539,23 @@ fn prepare_builtin_runtime_command(
             } else {
                 "read-only"
             };
-            c.args([
-                "exec",
-                "--skip-git-repo-check",
-                "--sandbox",
-                sandbox_mode,
-                "-",
-            ]);
+            c.args(["exec", "--skip-git-repo-check", "--sandbox", sandbox_mode]);
             c
         }
         RuntimeKind::Custom => Command::new("false"),
+    };
+    if let Some(model) = model {
+        cmd.args(["--model", model]);
     }
+    if runtime == RuntimeKind::Codex {
+        cmd.arg("-");
+    }
+    cmd
 }
 
 fn build_stdin_payload(req: &AgentTurnRequest<'_>, skills: &[(String, String)]) -> Vec<u8> {
     if req.role.spec.command.is_some() {
-        let envelope = serde_json::json!({
+        let mut envelope = serde_json::json!({
             "stage": req.stage_name,
             "stageKind": req.stage_kind.as_str(),
             "role": req.role.name,
@@ -563,6 +568,9 @@ fn build_stdin_payload(req: &AgentTurnRequest<'_>, skills: &[(String, String)]) 
             "skills": skills.iter().map(|(p, c)| serde_json::json!({"path": p, "content": c})).collect::<Vec<_>>(),
             "context": req.context,
         });
+        if let Some(model) = &req.role.spec.model {
+            envelope["model"] = model.as_str().into();
+        }
         let mut out = serde_json::to_vec(&envelope).unwrap_or_default();
         out.push(b'\n');
         return out;
@@ -975,6 +983,33 @@ async fn inspect_custom_runtime(env: &BTreeMap<String, String>) -> RuntimeInspec
                 "Per-role command script adapter (shells: {})",
                 available_shells.join(", ")
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_models_override_agent_defaults() {
+        for runtime in [RuntimeKind::Claude, RuntimeKind::Codex] {
+            for model in [None, Some("test-model")] {
+                let cmd = prepare_builtin_runtime_command(runtime, StageKind::Implement, model);
+                let args: Vec<_> = cmd
+                    .as_std()
+                    .get_args()
+                    .map(|a| a.to_str().unwrap())
+                    .collect();
+                let selected = args
+                    .iter()
+                    .position(|a| *a == "--model")
+                    .map(|i| args[i + 1]);
+                assert_eq!(selected, model);
+                if runtime == RuntimeKind::Codex {
+                    assert_eq!(args.last(), Some(&"-"));
+                }
+            }
         }
     }
 }

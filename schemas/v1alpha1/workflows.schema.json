@@ -94,6 +94,7 @@
       "additionalProperties": false,
       "properties": {
         "runtime": { "$ref": "#/$defs/runtimeKind" },
+        "model": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[^\\s-]\\S*$" },
         "command": { "$ref": "#/$defs/configScriptBlock" },
         "description": { "type": "string", "minLength": 1 },
         "skills": {

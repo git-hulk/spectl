@@ -1,0 +1,296 @@
+use crate::commands::workflow::workflow_items;
+use anyhow::{Context, Result};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use spectl_core::evidence::mask_secrets_and_controls;
+use spectl_workflow::{
+    WorkflowStatus, compile_workflows, delivery,
+    orchestrator::{Launch, project_secrets, start_web_run},
+    tasks::TaskDb,
+};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::task::JoinHandle;
+
+struct Workspace {
+    root: PathBuf,
+    workflows: PathBuf,
+    config: PathBuf,
+    db: TaskDb,
+    host: String,
+    token: String,
+    jobs: Mutex<Vec<(Arc<AtomicBool>, JoinHandle<WorkflowStatus>)>>,
+}
+type App = Arc<Workspace>;
+
+pub async fn serve(root: PathBuf, workflows: PathBuf, config: PathBuf, port: u16) -> Result<()> {
+    let root = root.canonicalize()?;
+    let db = TaskDb::open(&root, &project_secrets(&config))?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let host = listener.local_addr()?.to_string();
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!(e))?;
+    let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let app = Arc::new(Workspace {
+        root,
+        workflows,
+        config,
+        db,
+        host,
+        token,
+        jobs: Mutex::default(),
+    });
+    let router = Router::new()
+        .route(
+            "/licenses.txt",
+            get(async || {
+                concat!(
+                    "Diff2Html 3.8.17\n",
+                    include_str!("vendor/LICENSE-diff2html"),
+                    "\njsdiff\n",
+                    include_str!("vendor/LICENSE-diff"),
+                    "\nHogan\n",
+                    include_str!("vendor/LICENSE-hogan"),
+                    "\nMarked 18.4.2\n",
+                    include_str!("vendor/LICENSE-marked"),
+                    "\nDOMPurify 3.5.2\n",
+                    include_str!("vendor/LICENSE-dompurify"),
+                    "\nLobe Icons 1.107.0 (Claude and Codex)\n",
+                    include_str!("vendor/LICENSE-lobe-icons")
+                )
+            }),
+        )
+        .route("/", get(async || Html(include_str!("index.html"))))
+        .route(
+            "/logo.png",
+            get(async || {
+                (
+                    [(header::CONTENT_TYPE, "image/png")],
+                    include_bytes!("../../../../assets/logo.png").as_slice(),
+                )
+            }),
+        )
+        .route(
+            "/claude.svg",
+            get(async || svg(include_str!("vendor/claude.svg"))),
+        )
+        .route(
+            "/codex.svg",
+            get(async || svg(include_str!("vendor/codex.svg"))),
+        )
+        .route("/app.css", get(async || css(include_str!("app.css"))))
+        .route("/app.js", get(async || js(include_str!("app.js"))))
+        .route(
+            "/diff2html.min.js",
+            get(async || js(include_str!("vendor/diff2html.min.js"))),
+        )
+        .route(
+            "/diff2html.min.css",
+            get(async || css(include_str!("vendor/diff2html.min.css"))),
+        )
+        .route(
+            "/marked.umd.js",
+            get(async || js(include_str!("vendor/marked.umd.js"))),
+        )
+        .route(
+            "/purify.min.js",
+            get(async || js(include_str!("vendor/purify.min.js"))),
+        )
+        .route("/api/v1/workspace", get(workspace))
+        .route("/api/v1/runs", get(list).post(start))
+        .route("/api/v1/runs/{id}", get(detail))
+        .route("/api/v1/runs/{id}/changes", get(changes))
+        .route("/api/v1/runs/{id}/cancellations", post(stop))
+        .route("/api/v1/runs/{id}/landings", post(land))
+        .layer(DefaultBodyLimit::max(32 * 1024))
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
+        .with_state(app.clone());
+    println!("http://{}/#{}", app.host, app.token);
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    let jobs = std::mem::take(&mut *app.jobs.lock().unwrap());
+    for (flag, _) in &jobs {
+        flag.store(true, Ordering::SeqCst);
+    }
+    for (_, handle) in jobs {
+        let _ = handle.await;
+    }
+    Ok(())
+}
+
+fn svg(s: &'static str) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/svg+xml")], s)
+}
+fn js(s: &'static str) -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        s,
+    )
+}
+fn css(s: &'static str) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], s)
+}
+
+async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
+    {
+        let value = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
+        let origin = format!("http://{}", app.host);
+        if value("host") != Some(&app.host)
+            || value("origin").is_some_and(|s| s != origin)
+            || (req.method() == "POST" && value("origin").is_none())
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        if req.uri().path().starts_with("/api/")
+            && value("authorization") != Some(&format!("Bearer {}", app.token))
+        {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
+    let mut response = next.run(req).await;
+    let h = response.headers_mut();
+    h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    h.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    h.insert(header::CONTENT_SECURITY_POLICY,
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'".parse().unwrap());
+    response
+}
+
+type Api = Result<Json<Value>, (StatusCode, Json<Value>)>;
+
+async fn blocking(f: impl FnOnce() -> Result<Value> + Send + 'static) -> Api {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r)
+        .map(Json)
+        .map_err(|error| {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({"error":error.to_string()})),
+            )
+        })
+}
+
+async fn workspace(State(app): State<App>) -> Api {
+    blocking(move || {
+        let mut errors = vec![];
+        let (workflows, digest) = match compile_workflows(&app.workflows) {
+            Ok(compiled) => (
+                serde_json::to_value(workflow_items(&compiled))?,
+                Some(compiled.digest),
+            ),
+            Err(diags) => {
+                errors.extend(diags.into_iter().map(|d| d.message));
+                (json!([]), None)
+            }
+        };
+        let branch = delivery::branch(&app.root)
+            .map_err(|e| errors.push(e.to_string()))
+            .ok();
+        let base = delivery::head(&app.root)
+            .map_err(|e| errors.push(e.to_string()))
+            .ok();
+        Ok(json!({
+            "name": app.root.file_name().unwrap_or_default().to_string_lossy(),
+            "branch": branch, "baseSha": base, "workflows": workflows,
+            "workflowDigest": digest, "errors": errors
+        }))
+    })
+    .await
+}
+
+async fn list(State(app): State<App>) -> Api {
+    blocking(move || {
+        app.db.recover(&app.root)?;
+        Ok(json!(app.db.list()?))
+    })
+    .await
+}
+
+async fn detail(State(app): State<App>, Path(id): Path<String>) -> Api {
+    blocking(move || {
+        Ok(serde_json::to_value(
+            app.db.get(&id)?.context("Task not found.")?,
+        )?)
+    })
+    .await
+}
+
+async fn start(State(app): State<App>, headers: HeaderMap, Json(launch): Json<Launch>) -> Api {
+    blocking(move || {
+        let key = headers
+            .get("Idempotency-Key")
+            .and_then(|v| v.to_str().ok())
+            .filter(|k| !k.is_empty() && k.len() <= 128)
+            .context("Provide an Idempotency-Key.")?;
+        let flag = Arc::new(AtomicBool::new(false));
+        let (id, job) = start_web_run(
+            app.root.clone(),
+            app.workflows.clone(),
+            app.config.clone(),
+            flag.clone(),
+            launch,
+            key,
+        )?;
+        if let Some(handle) = job {
+            let mut jobs = app.jobs.lock().unwrap();
+            jobs.retain(|(_, job)| !job.is_finished());
+            jobs.push((flag, handle));
+        }
+        Ok(json!({"runId":id}))
+    })
+    .await
+}
+
+async fn stop(State(app): State<App>, Path(id): Path<String>) -> Api {
+    blocking(move || {
+        app.db.stop(&id)?;
+        Ok(json!({"runId":id,"hostState":"stopping"}))
+    })
+    .await
+}
+
+async fn changes(State(app): State<App>, Path(id): Path<String>) -> Api {
+    blocking(move || {
+        let task = app.db.get(&id)?.context("Task not found.")?;
+        let patch = delivery::patch(&app.root, &task)?;
+        let clean = delivery::clean(&app.root)?;
+        let current = delivery::head(&app.root)? == task.status.base_git_sha
+            && delivery::branch(&app.root).is_ok_and(|branch| branch == task.branch);
+        Ok(json!({
+            "branch": task.branch, "baseSha": task.status.base_git_sha,
+            "candidateSha": task.candidate_sha, "clean": clean, "current": current,
+            "patch": mask_secrets_and_controls(&patch,&project_secrets(&app.config))
+        }))
+    })
+    .await
+}
+
+async fn land(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(expected): Json<delivery::Confirmation>,
+) -> Api {
+    blocking(move || {
+        delivery::land(&app.root, &app.db, &id, &expected)?;
+        Ok(json!({"runId":id,"delivery":"landed"}))
+    })
+    .await
+}

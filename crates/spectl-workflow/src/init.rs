@@ -195,7 +195,7 @@ fn render_workflows_yaml(stack: &DetectedStack) -> String {
     let _ = writeln!(out, "        - id: {}", stack.feature_check_id);
     let _ = writeln!(out, "          script:");
     let _ = writeln!(out, "            shell: bash");
-    let _ = writeln!(out, "            run: {}", stack.feature_check_cmd);
+    let _ = writeln!(out, "            run: {:?}", stack.feature_check_cmd);
     let _ = writeln!(out, "          timeout: 300000");
     let _ = writeln!(out, "    review:");
     let _ = writeln!(out, "      mode: parallel");

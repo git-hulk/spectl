@@ -1,0 +1,77 @@
+# Local workflow workbench
+
+The workbench opens on the current task. It lets a developer follow parallel agents, understand why a shard needed another round, and review the exact Git commits before accepting them locally. The CLI and browser share the [workflow engine](workflow-harness.md), the repository's workflow configuration and one task history.
+
+## Starting a session
+
+Run `spectl workflow web` at the repository root. The server binds to `127.0.0.1` on an ephemeral port unless `--port` is specified. Open the URL printed in the terminal. Keep the process running while it owns tasks. Closing a tab has no effect on execution. Use only trusted repositories and local agents. Configured checks and agents run with the user's privileges.
+
+The browser exchanges the fragment for a tab-local bearer token, then clears the fragment. Every API call requires the token. Enforce the exact Host and origin on writes, serve no cross-origin API, and disable caching. Embed all assets in the binary. No CDN, database service, hosted model API or JavaScript build step is required to run the workbench.
+
+## Interface
+
+Use English labels on white (#fff), dark graphite type and hairline separators. Reserve the warm accent for active work or rework. Pair every status with a word or icon. The header exposes **All tasks** and **New task**. Show the selected goal, workflow, branch, baseline, elapsed time and state above four connected views. Default to a running task, then a pending review, then the latest task. Never switch an open task during polling.
+
+- **Graph** opens first. Draw the configured research and design steps, planned shard dependencies by wave and the final verification. Identify the active role, round and rework. Keep one inspector for the selected node or time segment.
+- **Timeline** aligns real activity intervals on one elapsed time axis. Label each row with its stage name and show the selected shard title in the inspector. Keep parallel agents on separate rows and distinguish attempts. Keep the selected shard and round when switching views. Do not synthesize times for imported tasks.
+- **Review** pairs a bounded source excerpt from the reviewed round with the reviewer's severity, location, explanation and verification result. P0 through P2 block progress. P3 is advisory. Prior findings remain accessible after rework. If the source is unavailable, show the finding alone.
+- **Changes** shows the target branch, full base and candidate identities, gate results and a file-by-file Git diff. Use [Diff2Html](https://github.com/rtfpessoa/diff2html) for parsing, file headers, line numbers, matching and rendering. Sanitize its output with DOMPurify. Bundle both libraries locally. Scope the [GitHub Primer](https://github.com/primer/primitives) light diff palette to this view. Keep unchanged code white. Never infer a patch from agent summaries.
+
+The task dialog accepts a goal and a workflow declared in `workflows.yaml`. Show configured roles, checks and the target before submission. Missing configuration links the user to `spectl workflow init`. Stop and merge each require confirmation. On narrow screens stack the inspector and review notes and keep wide graphs and code independently scrollable.
+
+Before starting any agents, the CLI and Web runner compare the in-repository workflow file with the copy in the isolated worktree. If the file is missing or differs, report the file, base commit and how to resolve the mismatch. If a check fails during execution, show the failed shard and the reason in Graph, Timeline and Review.
+
+### Node status and runtime
+
+| State | Surface | Text and icon |
+| --- | --- | --- |
+| Passed or complete | Light green `#e4f8e9` | `#116329` with a check |
+| Failed or rejected | Light red `#ffebe9` | `#b4232a` with a cross |
+| Waiting, canceled or stopped | White or neutral gray | Muted label |
+| Running or reworking | White or warm accent | Activity or retry icon |
+
+Graph nodes and timeline segments keep their status colors when selected. An outline indicates selection. A passed retry turns the current node green while earlier rejected rounds remain red.
+
+Each agent has a runtime logo and a model label. The graph shows the active role during execution and the assigned role when work finishes. The timeline inspector identifies the exact activity. Review presents the implementer and reviewer separately. The task dialog previews each configured role. Use the bundled [Lobe Icons](https://github.com/lobehub/lobe-icons) marks for Claude and Codex, a terminal icon for custom adapters and the spectl logo for deterministic verification.
+
+Set `roles.<name>.model` to a runtime model identifier or alias. The model is optional. Built-in agents receive `--model` only when explicitly configured. Command adapters receive the optional `model` value in their JSON input. The adapter decides how to apply it. Save the requested model per stage and role in `trace.models`, preserving the CLI status schema. A missing choice displays **Default model**. For older records with no model metadata display **Not recorded**. Do not infer a resolved model version from an alias or from today's configuration.
+
+### GitHub diff colors
+
+Use the light `diffBlob` tokens from `@primer/primitives` 11.10.1. Color is paired with line numbers, plus and minus signs, and hunk headers. A changed line retains the addition or deletion color. The library marks individual words inside it.
+
+| Element | Line | Line number | Changed word |
+| --- | --- | --- | --- |
+| Addition | `#dafbe1` | `#aceebb` | `#aceebb` |
+| Deletion | `#ffebe9` | `#ffcecb` | `#ffcecb` |
+| Hunk header | `#ddf4ff` | `#b6e3ff` | — |
+
+Use `#1f2328` for code, `#59636e` for secondary text and `#f6f8fa` for file headers. Diff2Html 3.8.17 provides the unified view with word-level highlighting. DOMPurify 3.5.2 sanitizes the generated HTML. The binary serves the included notices at `/licenses.txt`.
+
+## Shared storage and execution
+
+Store `tasks.sqlite3` under `spectl/workflows/<repo-id>` in the user's state directory (`XDG_STATE_HOME`, otherwise `~/Library/Application Support` on macOS or `~/.local/state` on Linux). Reuse the canonical checkout identity used for temporary worktrees. Restrict directory and file permissions. Use bundled SQLite, WAL, full synchronization, a bounded busy timeout and versioned schema. Keep transactions short. Never hold a transaction across an agent turn or Git operation.
+
+Each run has one owner and an increasing revision. Store the strict `WorkflowStatus` snapshot alongside the source, branch, host state, delivery state, candidate SHA and trace. The trace adds stage dependencies, shard titles, elapsed intervals and structured findings keyed by shard and round. Mask configured secrets before persistence. Keep prompts, process output, credentials and full diffs out of SQLite. Import valid legacy snapshots on first initialization without moving the originals. Historical rows cannot authorize delivery. `workflow status` remains an offline, read-only command with its existing JSON schema.
+
+Start requests are deduplicated in SQLite. A running owner observes stop requests across processes. A conditional transition to finalization excludes accepted stops. Process locks distinguish interrupted tasks from another live CLI or server. An interrupted execution cannot silently become eligible for delivery.
+
+## Local delivery
+
+CLI runs preserve their current behavior. The default applies a patch and `--commit` fast-forwards. Web runs use the same sandbox, verification, protected paths and fresh reviews. Require a named branch and an unchanged launch baseline. After all configured gates pass retain the exact integration commit at `refs/spectl/candidates/<run-id>` before temporary worktrees are cleaned up. Unchanged trees, failures and cancellations have no merge action.
+
+Read a UTF-8 diff capped at 1 MiB and 20,000 lines between the two stored commits with external diff and text conversion disabled. A confirmation includes the full base, candidate and branch the user inspected. Under the repository delivery lock check the task, ref, ancestry, current branch, HEAD and clean worktree again. Only fast-forward to the exact candidate. Reject a stale base or replaced ref, keep the candidate available for inspection and never force, rebase, push or open a pull request. Persist the result before deleting the matching ref. Reopening history must never retry a Git write automatically.
+
+## Local API and verification
+
+The browser polls once per second while active and every three seconds when idle. It keeps the selected task in session storage. All endpoints are under `/api/v1`. GET `/workspace` returns repository and workflow metadata. GET `/runs` lists recent runs. POST `/runs` reserves a task. GET `/runs/{id}` returns one consistent snapshot. POST `/runs/{id}/cancellations` requests a stop. GET `/runs/{id}/changes` returns the reviewed commit pair and patch. POST `/runs/{id}/landings` confirms local delivery. Repeated commands must not launch another agent or apply a second merge.
+
+| Operation | Fields |
+| --- | --- |
+| Launch | `Idempotency-Key` header and `{workflow, goal, branch, baseSha, workflowDigest}` |
+| Recent history | Latest 100 runs ordered by start, each with a run ID and revision |
+| Detail | `{source, branch, revision, hostState, delivery, candidateSha, status, trace}` |
+| Changes | `{branch, baseSha, candidateSha, patch, clean, current}` |
+| Confirm | `{branch, baseSha, candidateSha}` |
+
+Test against temporary Git repositories with deterministic custom agents. Cover parallel execution, rejection followed by approval, cross-process status and stop, stale or dirty targets, restart and confirmed delivery. Verify the existing example contracts against the local mock and run the workspace regression suite.

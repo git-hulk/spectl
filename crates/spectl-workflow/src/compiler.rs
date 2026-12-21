@@ -32,6 +32,7 @@ struct RoleResolveInput<'a> {
 #[derive(Default)]
 struct RawRoleFields {
     runtime: Option<RuntimeKind>,
+    model: Option<String>,
     command: Option<ConfigScriptConfig>,
     description: Option<String>,
     skills: Option<Vec<String>>,
@@ -234,6 +235,10 @@ fn parse_raw_role_fields(
     if let Some(rt_str) = role_obj.get("runtime").and_then(SpecValue::as_str) {
         out.runtime = RuntimeKind::parse(rt_str);
     }
+    out.model = role_obj
+        .get("model")
+        .and_then(SpecValue::as_str)
+        .map(str::to_owned);
     if let Some(cmd_val) = role_obj.get("command") {
         let cmd_ctx = CompileCtx {
             display_file: ctx.display_file,
@@ -291,6 +296,12 @@ fn finalize_role_spec(
         .runtime
         .or_else(|| input.base.map(|b| b.runtime))
         .unwrap_or(input.default_runtime);
+    let model = raw.model.or_else(|| {
+        input
+            .base
+            .filter(|b| b.runtime == runtime)
+            .and_then(|b| b.model.clone())
+    });
     let command = raw
         .command
         .or_else(|| input.base.and_then(|b| b.command.clone()));
@@ -326,6 +337,7 @@ fn finalize_role_spec(
 
     RoleSpec {
         runtime,
+        model,
         command,
         description,
         skills,

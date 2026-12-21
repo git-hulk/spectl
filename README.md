@@ -54,6 +54,12 @@ spectl validate
 spectl run --profile local --all --jobs 4
 ```
 
+##### Follow a multi-agent workflow
+
+Run `spectl workflow web` in a trusted Git checkout and open the local URL printed in your terminal. If the checkout has no `workflows.yaml`, run `spectl workflow init` first, review the generated roles and checks, and commit the file. Agents work from the base commit, so include the code they need in that commit too.
+
+The [workflow workbench](docs/design/workflow-web.md) shares local SQLite history with `spectl workflow run` and `spectl workflow status`. Web tasks retain the reviewed commit until you confirm a local fast-forward in **Changes**. CLI tasks keep their existing patch and `--commit` behavior.
+
 ## To start developing spectl
 
 Requires a stable [Rust toolchain] (`>= 1.85`, edition 2024). No Docker,

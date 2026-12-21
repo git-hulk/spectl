@@ -132,38 +132,35 @@ impl BaselineManifest {
         Ok(manifest)
     }
 
+    pub(crate) fn verify_workflow_file(&self, root: &Path) -> Result<(), WorkflowDiagnostic> {
+        let Some(path) = &self.workflows_rel_path else {
+            return Ok(());
+        };
+        let message = match fs::read(root.join(path)) {
+            Ok(bytes) if sha256_prefixed(&bytes) == self.workflows_sha256 => return Ok(()),
+            Ok(_) => format!(
+                "Workflow file '{path}' in the isolated worktree differs from the local configuration."
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                format!("Workflow file '{path}' is missing from the isolated worktree.")
+            }
+            Err(e) => format!("Cannot read workflow file '{path}' in the isolated worktree ({e})."),
+        };
+        Err(
+            WorkflowDiagnostic::new(WorkflowDiagnosticCode::GuardrailViolation, message)
+                .with_file(path),
+        )
+    }
+
     pub fn verify_worktree(
         &self,
         worktree_root: &Path,
         allow_protected: bool,
     ) -> Result<(), Vec<WorkflowDiagnostic>> {
         let mut diags = Vec::new();
-
-        if let Some(ref wf_rel) = self.workflows_rel_path {
-            let wf_abs = worktree_root.join(wf_rel);
-            match fs::read(&wf_abs) {
-                Ok(bytes) => {
-                    let actual = sha256_prefixed(&bytes);
-                    if actual != self.workflows_sha256 {
-                        diags.push(
-                            WorkflowDiagnostic::new(
-                                WorkflowDiagnosticCode::GuardrailViolation,
-                                format!("protected workflows file '{wf_rel}' was modified"),
-                            )
-                            .with_file(wf_rel),
-                        );
-                    }
-                }
-                Err(_) => diags.push(
-                    WorkflowDiagnostic::new(
-                        WorkflowDiagnosticCode::GuardrailViolation,
-                        format!("protected workflows file '{wf_rel}' was removed"),
-                    )
-                    .with_file(wf_rel),
-                ),
-            }
+        if let Err(d) = self.verify_workflow_file(worktree_root) {
+            diags.push(d);
         }
-
         if allow_protected {
             return if diags.is_empty() { Ok(()) } else { Err(diags) };
         }
@@ -220,6 +217,11 @@ impl BaselineManifest {
         match snapshot_protected_files(worktree_root, &self.protected_globs) {
             Ok(current_protected) => {
                 for (path, expected_hash) in &self.protected_files {
+                    if self.workflows_rel_path.as_ref() == Some(path)
+                        && diags.iter().any(|d| d.file.as_ref() == Some(path))
+                    {
+                        continue;
+                    }
                     match current_protected.get(path) {
                         Some(actual_hash) if actual_hash == expected_hash => {}
                         Some(_) => diags.push(

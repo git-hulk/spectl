@@ -1,0 +1,75 @@
+apiVersion: spectl/v1alpha1
+kind: Workflows
+defaultWorkflow: feature
+
+defaults:
+  runtime: claude
+  maxParallel: 4
+  maxRounds: 3
+  portsPerShard: 3
+  shardEnv:
+    PORT: "${PORT_0}"
+    APP_BASE_URL: "http://127.0.0.1:${PORT_0}"
+
+roles:
+  codebase:
+    description: "Research codebase module boundaries, call graphs, and adjacent implementations"
+  contracts:
+    description: "Research external API specifications, backward compatibility, and data model constraints"
+  orchestrator:
+    description: "Synthesize research evidence, define cross-module contracts, and decompose implementation shards"
+  backend:
+    runtime: codex
+    writablePaths: ["crates/**"]
+  design:
+    description: "Review module orthogonality, minimal public surface area, and adherence to design contracts"
+  correctness:
+    description: "Review business logic, boundary conditions, error handling, and resource lifecycles"
+  security:
+    description: "Review authentication/authorization, data isolation, and secret leakage"
+
+workflows:
+  feature:
+    research:
+      mode: parallel
+      requires: []
+      roles: [codebase, contracts]
+    design:
+      mode: sequential
+      requires: ["research"]
+      roles: [orchestrator]
+    implement:
+      mode: parallel
+      requires: ["design"]
+      roles: [backend]
+    verify:
+      mode: parallel
+      requires: ["implement"]
+      checks:
+        - id: fmt_clippy_unit
+          script:
+            shell: bash
+            run: "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --locked"
+          timeout: 300000
+    review:
+      mode: parallel
+      requires: ["verify"]
+      roles: [design, correctness, security]
+
+  fixes:
+    research:
+      requires: []
+      roles: [codebase]
+    implement:
+      requires: ["research"]
+      roles: [backend]
+    verify:
+      requires: ["implement"]
+      checks:
+        - id: unit_test
+          script:
+            run: "cargo test --workspace --locked"
+    review:
+      mode: parallel
+      requires: ["verify"]
+      roles: [correctness, security]

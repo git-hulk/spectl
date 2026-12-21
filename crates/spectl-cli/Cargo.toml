@@ -21,9 +21,11 @@ anyhow.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+axum.workspace = true
+getrandom = "0.4"
 
 [dev-dependencies]
+reqwest.workspace = true
 order-api-mock = { path = "../order-api-mock" }
-axum.workspace = true
 tempfile.workspace = true
 jsonschema.workspace = true

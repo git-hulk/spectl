@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>spectl · Agent workflows</title>
+<link rel="icon" href="/logo.png">
+<link rel="stylesheet" href="/diff2html.min.css">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<nav aria-label="Workspace">
+  <div class="wrap between">
+    <div class="row">
+      <!-- Source: git-hulk/spectl assets/logo.png -->
+      <div class="brand row"><img src="/logo.png" alt="">spectl</div>
+      <div class="repo row" id="repo"></div>
+    </div>
+    <div class="row topActions" id="tools"></div>
+  </div>
+</nav>
+<div id="error" class="wrap" role="alert" hidden></div>
+<main class="wrap" id="main"></main>
+<dialog id="modal" aria-labelledby="dialogTitle"></dialog>
+<div id="notice" class="sr" role="status"></div>
+<script src="/diff2html.min.js"></script>
+<script src="/marked.umd.js"></script>
+<script src="/purify.min.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -19,6 +19,22 @@ use std::path::Path;
 
 pub async fn execute_workflow(config_path: &Path, args: WorkflowArgs) -> i32 {
     match args.command {
+        WorkflowCommands::Web { port } => {
+            match crate::web::serve(
+                resolve_repo_root(&args.workflows),
+                args.workflows,
+                config_path.to_owned(),
+                port,
+            )
+            .await
+            {
+                Ok(()) => ExitCode::Success.as_i32(),
+                Err(error) => {
+                    eprintln!("[WORKFLOW_WEB] {error:#}");
+                    ExitCode::RuntimeError.as_i32()
+                }
+            }
+        }
         WorkflowCommands::Init { force } => {
             execute_workflow_init(&args.workflows, config_path, force)
         }
@@ -132,7 +148,7 @@ fn execute_workflow_init(workflows_path: &Path, config_path: &Path, force: bool)
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct WorkflowListItem<'a> {
+pub(crate) struct WorkflowListItem<'a> {
     name: &'a str,
     is_default: bool,
     stages: Vec<StageListItem<'a>>,
@@ -160,26 +176,14 @@ struct StageListItem<'a> {
 struct RoleListItem<'a> {
     name: &'a str,
     runtime: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
 }
 
-fn execute_workflow_list(workflows_path: &Path, format: TextOrJsonFormat) -> i32 {
-    let compiled = match compile_workflows(workflows_path) {
-        Ok(c) => c,
-        Err(diags) => {
-            print_workflow_diagnostics_stderr(&diags);
-            return ExitCode::Invalid.as_i32();
-        }
-    };
-
-    if compiled.workflows.is_empty() {
-        eprintln!(
-            "[NO_MATCH] no workflows defined in '{}'",
-            workflows_path.display()
-        );
-        return ExitCode::NoMatch.as_i32();
-    }
-
-    let items: Vec<WorkflowListItem<'_>> = compiled
+pub(crate) fn workflow_items(
+    compiled: &spectl_workflow::CompiledWorkflows,
+) -> Vec<WorkflowListItem<'_>> {
+    compiled
         .workflows
         .values()
         .map(|wf| {
@@ -201,6 +205,7 @@ fn execute_workflow_list(workflows_path: &Path, format: TextOrJsonFormat) -> i32
                         .map(|r| RoleListItem {
                             name: &r.name,
                             runtime: r.spec.runtime.as_str(),
+                            model: r.spec.model.as_deref(),
                         })
                         .collect(),
                     profile: st.profile.as_deref(),
@@ -215,8 +220,27 @@ fn execute_workflow_list(workflows_path: &Path, format: TextOrJsonFormat) -> i32
                 stages,
             }
         })
-        .collect();
+        .collect()
+}
 
+fn execute_workflow_list(workflows_path: &Path, format: TextOrJsonFormat) -> i32 {
+    let compiled = match compile_workflows(workflows_path) {
+        Ok(c) => c,
+        Err(diags) => {
+            print_workflow_diagnostics_stderr(&diags);
+            return ExitCode::Invalid.as_i32();
+        }
+    };
+
+    if compiled.workflows.is_empty() {
+        eprintln!(
+            "[NO_MATCH] no workflows defined in '{}'",
+            workflows_path.display()
+        );
+        return ExitCode::NoMatch.as_i32();
+    }
+
+    let items = workflow_items(&compiled);
     match format {
         TextOrJsonFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&items).unwrap());
@@ -268,6 +292,14 @@ async fn execute_workflow_run(
     let repo_root = resolve_repo_root(workflows_path);
 
     if let Some(ref out_path) = args.output {
+        if let Ok(db) = spectl_workflow::tasks::database_path(&repo_root)
+            && let Some(parent) = db.parent()
+            && let Ok(out) = crate::reporter::writer::resolve_candidate_output_path(out_path)
+            && out.starts_with(parent.canonicalize().unwrap_or_else(|_| parent.to_owned()))
+        {
+            eprintln!("[REPORT_ERROR] refusing to overwrite workflow state");
+            return ExitCode::RuntimeError.as_i32();
+        }
         let proj = load_and_compile_project(config_path).ok();
         let protected = build_protected_paths(config_path, proj.as_ref());
         if let Err(msg) = protected.check_output_allowed(out_path) {

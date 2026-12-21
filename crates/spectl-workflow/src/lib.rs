@@ -1,6 +1,7 @@
 //! Deterministic multi-agent workflow compiler, sandbox guardrails, and runtime harness.
 
 pub mod compiler;
+pub mod delivery;
 pub mod error;
 mod glob;
 pub mod guardrail;
@@ -12,6 +13,7 @@ pub mod runtime;
 pub mod sandbox;
 mod schema;
 pub mod status;
+pub mod tasks;
 pub mod verify;
 
 pub use compiler::compile_workflows;

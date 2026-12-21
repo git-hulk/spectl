@@ -131,6 +131,7 @@ impl Default for WorkflowDefaults {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleSpec {
     pub runtime: RuntimeKind,
+    pub model: Option<String>,
     pub command: Option<ConfigScriptConfig>,
     pub description: Option<String>,
     pub skills: Vec<String>,

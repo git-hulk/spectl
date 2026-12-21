@@ -183,6 +183,12 @@ pub struct WorkflowArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum WorkflowCommands {
+    /// Open a local workflow workbench on 127.0.0.1
+    Web {
+        /// Local port, or 0 to let the OS choose a port
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
     /// Auto-detect repository stack and scaffold a default workflows.yaml
     Init {
         /// Overwrite an existing workflows.yaml file
