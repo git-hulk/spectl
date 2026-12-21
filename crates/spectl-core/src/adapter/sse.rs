@@ -136,10 +136,8 @@ impl SseStreamParser {
                 self.data_buf.push_str(value);
                 self.has_data = true;
             }
-            "id" => {
-                if !value.contains('\0') {
-                    self.event_id = Some(value.to_string());
-                }
+            "id" if !value.contains('\0') => {
+                self.event_id = Some(value.to_string());
             }
             "retry" => {
                 if !value.is_empty()
