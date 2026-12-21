@@ -3,7 +3,8 @@ use spectl_core::value::SpecValue;
 use std::sync::OnceLock;
 
 const WORKFLOWS_SCHEMA_RAW: &str = include_str!("../schemas/v1alpha1/workflows.schema.json");
-const FLOW_PLAN_SCHEMA_RAW: &str = include_str!("../schemas/v1alpha1/flow-plan.schema.json");
+pub(crate) const FLOW_PLAN_SCHEMA_RAW: &str =
+    include_str!("../schemas/v1alpha1/flow-plan.schema.json");
 const FLOW_AGENT_IO_SCHEMA_RAW: &str =
     include_str!("../schemas/v1alpha1/flow-agent-io.schema.json");
 const WORKFLOW_STATUS_SCHEMA_RAW: &str =

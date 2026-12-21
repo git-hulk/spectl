@@ -1,7 +1,7 @@
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
 use crate::model::{CompiledWorkflow, StageKind};
 use crate::plan::CompiledFlowPlan;
-use crate::runtime::{AgentCallError, AgentTurnRequest, ReviewVerdict};
+use crate::runtime::{AgentCallError, AgentTurnRequest, LivePreview, ReviewVerdict};
 use crate::sandbox::workflow_cache_root;
 use crate::schema::{WorkflowSchemaKind, validate_serde_workflow_schema};
 use crate::tasks::{RunOwner, TaskDb, database_path, diagnostic};
@@ -183,6 +183,22 @@ struct Activity {
     start_ms: u64,
     end_ms: Option<u64>,
     passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    command: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response: Option<serde_json::Value>,
+    #[serde(flatten, skip_deserializing)]
+    live: LivePreview,
+}
+
+impl Trace {
+    pub(crate) fn active_outputs(&mut self) -> impl Iterator<Item = (usize, &mut LivePreview)> {
+        self.activities
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, a)| a.end_ms.is_none() && !a.command.is_empty())
+            .map(|(index, a)| (index, &mut a.live))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -373,7 +389,14 @@ impl StatusStore {
         self.change(|status, _| f(status))
     }
 
-    fn begin(&self, stage: &str, role: &str, shard: Option<&str>, round: usize) -> usize {
+    fn begin(
+        &self,
+        stage: &str,
+        role: &str,
+        shard: Option<&str>,
+        round: usize,
+        command: Vec<String>,
+    ) -> usize {
         self.change(|status, trace| {
             trace.activities.push(Activity {
                 stage: stage.to_owned(),
@@ -383,29 +406,47 @@ impl StatusStore {
                 start_ms: status.elapsed_ms,
                 end_ms: None,
                 passed: None,
+                command,
+                response: None,
+                live: LivePreview::default(),
             });
             trace.activities.len() - 1
         })
     }
 
-    fn end(&self, index: usize, passed: Option<bool>) {
+    fn begin_agent(&self, req: &AgentTurnRequest<'_>) -> (usize, tempfile::TempPath) {
+        let index = self.begin(
+            req.stage_name,
+            &req.role.name,
+            req.shard_id,
+            req.round,
+            req.command_args(),
+        );
+        let path = self.owner.db.live_path(&self.owner.id, index);
+        (index, tempfile::TempPath::try_from_path(path).unwrap())
+    }
+
+    fn end(&self, index: usize, passed: Option<bool>, response: Option<serde_json::Value>) {
         self.change(|status, trace| {
             let activity = &mut trace.activities[index];
             activity.end_ms = Some(status.elapsed_ms);
             activity.passed = passed;
+            activity.response = response;
         })
     }
 
     pub async fn turn<T>(
         &self,
         req: &AgentTurnRequest<'_>,
-        future: impl Future<Output = Result<T, AgentCallError>>,
+        run: impl AsyncFnOnce(&AgentTurnRequest<'_>, &Path) -> Result<T, AgentCallError>,
+        response: impl FnOnce(&T) -> Option<serde_json::Value>,
     ) -> Result<T, AgentCallError> {
-        let index = self.begin(req.stage_name, &req.role.name, req.shard_id, req.round);
-        let result = future.await;
+        let (index, path) = self.begin_agent(req);
+        let result = run(req, &path).await;
         self.end(
             index,
             (!matches!(result, Err(AgentCallError::Cancelled))).then_some(result.is_ok()),
+            result.as_ref().ok().and_then(response),
         );
         result
     }
@@ -415,12 +456,13 @@ impl StatusStore {
             VerifyTarget::Shard { shard_id, .. } => Some(*shard_id),
             _ => None,
         };
-        let index = self.begin(&req.stage.name, "verify", shard, round);
+        let index = self.begin(&req.stage.name, "verify", shard, round, vec![]);
         let result = run_verify_stage(req).await;
         self.end(
             index,
             (!matches!(result, VerifyOutcome::Cancelled))
                 .then_some(matches!(result, VerifyOutcome::Passed { .. })),
+            None,
         );
         result
     }
@@ -429,12 +471,13 @@ impl StatusStore {
         &self,
         req: &AgentTurnRequest<'_>,
     ) -> Result<ReviewVerdict, AgentCallError> {
-        let index = self.begin(req.stage_name, &req.role.name, req.shard_id, req.round);
-        let result = crate::runtime::run_review_turn(req).await;
+        let (index, path) = self.begin_agent(req);
+        let result = crate::runtime::run_review_turn(req, &path).await;
         self.end(
             index,
             (!matches!(result, Err(AgentCallError::Cancelled)))
                 .then_some(result.as_ref().is_ok_and(ReviewVerdict::is_approved)),
+            None,
         );
         if let Ok(verdict) = &result {
             let excerpts = verdict

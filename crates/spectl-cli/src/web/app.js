@@ -19,6 +19,7 @@ const glyphs = {
   shield: 'M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM8 12l3 3 5-6',
   code: 'M7 7l-5 5 5 5m10-10 5 5-5 5M14 4l-4 16',
   file: 'M6 3h8l5 5v13H5V3zM14 4v5h5M9 13h6m-6 4h4',
+  comment: 'M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z',
   search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6',
   stack: 'M12 2 2 7l10 5 10-5zM2 12l10 5 10-5M2 17l10 5 10-5',
   flask: 'M9 3h6m-5 0v7L4 20q0 1 1 1h14q1 0 1-1l-6-10V3M8 14h8',
@@ -39,7 +40,9 @@ const escapeText = (value) =>
 const button = (action, label, glyph = '', style = 'btn', attrs = '') =>
   `<button type="button" class="${style}" data-action="${action}" ${attrs}>${glyph ? icon(glyph) : ''}${label}</button>`
 const pad = (i) => String(i).padStart(2, '0')
-const time = (t) => pad(Math.floor(t / 60)) + ':' + pad(Math.floor(t % 60))
+const clock = (date) => date.toTimeString().slice(0, 8)
+const dateTime = (date) =>
+  `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock(date)}`
 const badge = (text, color, glyph, extra = '') =>
   `<span class="status ${color} ${extra}">${icon(glyph)}${text}</span>`
 
@@ -171,7 +174,8 @@ function makeLanes() {
     const tracks = []
     task.trace.activities.forEach((a, i) => {
       if (shard ? a.shard !== shard.id : a.shard || a.stage !== stage.name || a.role !== role.name) return
-      const kind = stageByName(a.stage).kind
+      const activityStage = stageByName(a.stage)
+      const { kind } = activityStage
       const round = shard ? a.round : 0
       const start = a.startMs / 1000,
         end = a.endMs == null ? task.at : a.endMs / 1000
@@ -191,6 +195,7 @@ function makeLanes() {
         round,
         type,
         short,
+        reviewRole: kind === 'review' && activityStage.roles.length > 1 ? esc(a.role) : '',
         label: (round ? 'R' + round + ' · ' : '') + short + (type === 'block' ? ' rejected' : ''),
       })
     })
@@ -233,10 +238,13 @@ function makeLanes() {
       status = [task.state === 'ERROR' ? 'Failed' : 'Rejected', 'bad', 'reject']
     else if (last?.type === 'ok' && !shard) status = ['Complete', 'good', 'check']
     else if (!running(task)) status = ['Stopped', 'muted', 'stop']
+    const stageName = esc(title(stage.name))
+    const showRole = stage.roles.length > 1 && stage.roles.some((r) => r.name === role.name)
     rows.push({
       id: rows.length,
       stage,
-      stageLabel: esc(title(stage.name)),
+      stageName,
+      stageLabel: showRole ? `${stageName} <span class="stage-role">${esc(role.name)}</span>` : stageName,
       role: role.name,
       column,
       name: esc(name),
@@ -244,6 +252,9 @@ function makeLanes() {
       pieces,
       failure: failed ? task.diagnostics[0]?.message : null,
       last,
+      primary: shard?.rounds.some((r) => r.round === last?.round)
+        ? pieces.find((a) => a.round === last.round && a.kind === 'implement') || last
+        : last,
       status,
       tracks: Math.max(1, tracks.length),
       waiting: shard ? 'Waiting for dependencies' : 'Not started',
@@ -277,11 +288,15 @@ function current() {
     lanes.find((l) => l.shard?.round > 1 && l.last) ||
     lanes.find((l) => l.shard && l.last) ||
     lanes.findLast((l) => l.last)
-  return [row, row?.pieces.find((p) => p.key === selected) || row?.last]
+  return [row, row?.pieces.find((p) => p.key === selected) || row?.primary]
 }
 function render() {
   if (!task) return
   const focus = document.activeElement.dataset.action
+  const expanded = $('.inspector details[open]')?.id
+  const previous = $('.live-output')
+  const offset = previous && previous.scrollTop + previous.clientHeight < previous.scrollHeight - 1
+    ? previous.scrollTop : null
   const scroll = $('.canvas-scroll')?.scrollLeft || 0
   lanes = makeLanes()
   const [label, color, glyph] = state(task)
@@ -303,7 +318,7 @@ function render() {
           <span class="mono">${esc(task.runId)}</span><span>${source(task)}</span>
           <span>${icon('tree')}${esc(task.workflowType)}</span>
           <span class="base mono">${icon('commit')}${esc(task.baseGitSha.slice(0, 9))}</span>
-          <span>${icon('clock')}<time>${time(Math.floor(task.at))}</time></span>
+          <span>${icon('clock')}Started <time>${dateTime(task.start)}</time></span>
         </div>
       </div>
       <div class="row actions">${controls}</div>
@@ -318,12 +333,20 @@ function render() {
         : [graph, timeline, review, changes][tab]()
     }`
   if ($('.canvas-scroll')) $('.canvas-scroll').scrollLeft = scroll
+  if (expanded) document.getElementById(expanded)?.setAttribute('open', '')
+  const live = $('.live-output')
+  if (live) live.scrollTop = previous?.id === live.id && offset != null ? offset : live.scrollHeight
   if (focus && !dialog.open)
     document.querySelector(`[data-action="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true })
 }
 
-const atPercent = (t) => (100 * t) / task.at + '%'
-const timestamp = (n) => time(n) + (task.at < 60 ? '.' + (Math.floor(n * 10) % 10) : '')
+const atPercent = (t) => (100 * t) / (task.at || 1) + '%'
+const instant = (seconds) => new Date(task.start.getTime() + Math.round(seconds * 1000))
+function timestamp(seconds) {
+  const date = instant(seconds)
+  const value = date.toDateString() === task.start.toDateString() ? clock(date) : dateTime(date)
+  return value + (task.at < 60 ? '.' + Math.floor(date.getMilliseconds() / 100) : '')
+}
 const interval = (p) => timestamp(p.start) + ' – ' + timestamp(p.end)
 const glyphFor = (p) =>
   ({
@@ -351,14 +374,14 @@ function timeline() {
     grid = ''
   for (let s = 0; s < task.at * (1 - tickWidth / width); s += step) {
     const left = atPercent(s)
-    ticks += `<time style="left:${left}">${time(s)}</time>`
+    ticks += `<time style="left:${left}">${clock(instant(s))}</time>`
     grid += `<i class="gridline" style="left:${left}"></i>`
   }
   function bar(l, p) {
     const label = p.label + ' · ' + esc(p.role) + ' · ' + interval(p)
     return `<div class="piece" style="top:${((p.track + 0.5) * 100) / l.tracks}%;left:${atPercent(p.start)};width:${atPercent(p.end - p.start)}">
       <button type="button" data-action="pick-${p.key}" class="bar ${p.type}" aria-label="${label}" title="${label}" aria-pressed="${p.key === selected}">
-        ${icon(glyphFor(p))}<span class="long">${p.label}</span><span class="brief">${p.short}</span>
+        ${icon(glyphFor(p))}<span class="long">${p.label}${p.reviewRole ? ' · ' + p.reviewRole : ''}</span><span class="brief">${p.reviewRole || p.short}</span>
       </button></div>`
   }
   function lane(l) {
@@ -374,7 +397,7 @@ function timeline() {
     <div id="timeline">
       <div class="lane ruler">
         <div class="identity"><span>Stage</span><span>Status</span></div>
-        <div class="track">${grid}${ticks}<time class="now">${time(task.at)}</time></div>
+        <div class="track">${grid}${ticks}<time class="now">${clock(instant(task.at))}</time></div>
       </div>
       ${lanes.map(lane).join('')}
     </div>
@@ -441,12 +464,15 @@ function graph() {
     const stage = active ? task.stages.find((s) => s.name === p.stage) : l.stage
     const role = active ? p.role : l.role
     const sub = l.shard && p ? `${small ? 'R' : 'Round '}${p.round} · ${status}` : status
-    const style = `style="--x:${l.x}%;--y:${l.y}%;width:${small ? 93 / wide : Math.min(19.6, 77 / count)}%" title="${l.stageLabel} · ${esc(role)} · ${sub}"`
+    const progress = active && p.reviewRole
+      ? `R${p.round} · <span class="review-stage">${status} · </span>${p.reviewRole}`
+      : sub
+    const style = `style="--x:${l.x}%;--y:${l.y}%;width:${small ? 93 / wide : Math.min(19.6, 77 / count)}%" title="${l.stageName} · ${esc(role)} · ${sub}"`
     const classes = `vertex ${cls} ${l.shard ? 'shard' : ''}`
     const content = `<span><b>${l.stageLabel}</b>${agent(stage, role, true)}
-      <small>${icon(glyph)}${sub}</small></span>`
+      <small>${icon(glyph)}<span>${progress}</span></small></span>`
     return p
-      ? button('pick-' + p.key, content, '', classes, `${style} aria-pressed="${focus === l}"`)
+      ? button('pick-' + l.primary.key, content, '', classes, `${style} aria-pressed="${focus === l}"`)
       : `<div class="${classes}" ${style}>${content}</div>`
   }
   const live = [...new Set(lanes.filter((l) => l.last?.type === 'live').map((l) => l.status[0]))]
@@ -478,8 +504,9 @@ function roundButtons(l, p) {
       const last =
         l.pieces.findLast((q) => q.round === n && q.type === 'block') || l.pieces.findLast((q) => q.round === n)
       const color = { live: 'active', ok: 'good', block: 'bad', stopped: 'muted' }[last.type]
+      const sameRole = l.pieces.find((q) => q.round === n && q.stage === p.stage && q.role === p.role)
       return button(
-        'pick-' + last.key,
+        'pick-' + (sameRole || last).key,
         `<span class="${color}">${icon(glyphFor(last))}</span>Round ${n}`,
         '',
         'round-btn ' + color,
@@ -496,38 +523,89 @@ function roundStatus(l, p) {
     ...(r ? (r.state === 'PASSED' ? ['good', 'ok'] : ['bad', 'reject']) : l.status.slice(1)),
   )
 }
+function turnButtons(l, p) {
+  const turns = l.pieces.filter((a) => a.round === p.round)
+  if (turns.length < 2) return ''
+  return `<div class="group turns" role="group" aria-label="Select an activity">${turns
+    .map((a) =>
+      button(
+        'pick-' + a.key,
+        a.kind === 'verify' ? 'Verify' : title(a.kind) + ' · ' + esc(a.role),
+        glyphFor(a),
+        a.type,
+        `aria-pressed="${a === p}"`,
+      ),
+    )
+    .join('')}</div>`
+}
+function runtimeCommand(args) {
+  if (!args?.length) return ''
+  const quote = (arg) => /^[\w@%+=:,./-]+$/.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'"
+  const command = args.map((arg) => `<span>${esc(quote(arg))}</span>`).join(' ')
+  return `<div class="runtime-command" aria-label="Runtime command">${icon('terminal')}<code>${command}</code></div>`
+}
+function liveOutput(p) {
+  let html = p.liveOutput ? `<pre class="mono"><span>${esc(p.liveOutput)}</span></pre>` : ''
+  if (p.earlierCommandsOmitted) html += '<small>Earlier commands omitted</small>'
+  for (const { command, output, passed } of p.liveCommands || []) {
+    const status = passed == null
+      ? badge('Running', 'active', 'play')
+      : passed ? badge('Ran', 'good', 'check') : badge('Failed', 'bad', 'reject')
+    html += `<div class="tool-call"><div>${status}<code>${esc(command)}</code></div>
+      ${output ? `<pre class="mono"><span>${esc(output)}</span></pre>` : ''}</div>`
+  }
+  return `<div class="live-output" role="log" aria-label="Live output" id="live-${esc(task.runId)}-${p.key}">
+    ${runtimeCommand(p.command)}${html || '<p>Waiting for response…</p>'}</div>`
+}
+function responseDetails(p, verdict) {
+  const response = p.response || {}
+  let html = ''
+  for (const field of ['citations', 'constraints', 'contracts', 'assumptions']) {
+    const items = response[field]
+    if (items?.length)
+      html += `<h3>${title(field)}</h3><ul>${items.map((text) => `<li>${output(text)}</li>`).join('')}</ul>`
+  }
+  if (response.selfVerified != null)
+    html += `<h3>Self-verified</h3><p>${response.selfVerified ? 'Yes' : 'No'}</p>`
+  if (verdict) html += `<h3>Review decision</h3><p>${p.passed ? 'Approved' : 'Changes requested'}</p>`
+  for (const f of verdict?.findings || []) {
+    html += `<div class="row finding${f.severity === 'P3' ? ' advisory' : ''}"><span class="severity">${esc(f.severity)}</span><strong>${output(f.title, true)}</strong>
+      <code class="file">${esc(f.file)}${f.line ? ':' + f.line : ''}</code></div>${output(f.detail)}`
+  }
+  if (!html) return ''
+  return `<details id="response-${esc(task.runId)}-${p.key}"><summary>Response details</summary>${html}</details>`
+}
 function inspect() {
   const [l, p] = current()
   if (!p) return '<p>No activities recorded yet.</p>'
   const r = roundRecord(l, p)
-  // A completed graph node represents the implementation. Timeline bars represent individual turns.
-  const activity =
-    tab === 0 && r ? l.pieces.find((a) => a.round === p.round && a.kind === 'implement') || p : p
-  const stage = task.stages.find((s) => s.name === activity.stage)
-  const role = activity.role
-  let note, findings, blocker
+  const stage = task.stages.find((s) => s.name === p.stage)
+  const role = p.role
+  let note, verdict, blocker, issue
   if (stage.kind === 'verify') {
     note = l.shard ? r?.verifySummary : task.integratedVerify?.summary
     if (p.type === 'block') blocker = r?.blockingFindings?.[0]
   } else if (stage.kind === 'review') {
-    const verdict = reviews(l, p).find((v) => v.role === role)?.verdict
+    verdict = reviews(l, p).find((v) => v.role === role)?.verdict
     note = verdict?.verificationNote
-    findings = verdict?.findings
   } else if (stage.kind === 'implement') note = r?.implementSummary
   else note = stage.roles.find((a) => a.name === role)?.note
 
   let prior = ''
-  if (tab === 0 && l.shard) {
+  if (tab === 0 && l.shard && stage.kind === 'implement') {
     const rejected = r?.blockingFindings?.length ? r : l.shard.rounds.find((a) => a.round === p.round - 1)
     blocker = rejected?.blockingFindings?.[0]
     if (blocker) {
-      findings = reviews(l, rejected).flatMap((v) => v.verdict.findings)
+      issue = reviews(l, rejected).flatMap((v) => v.verdict.findings).find((f) => f.severity !== 'P3')
       if (rejected !== r) prior = '<span class="muted">Previous blocker</span>'
     }
   }
   const failure = p === l.last && l.failure
-  const issue = findings?.find((f) => f.severity !== 'P3')
-  let content = note ? output(note) : ''
+  const summary = p.response?.summary || note
+  let content = ''
+  if (p.type === 'live' && p.command) content = liveOutput(p)
+  else if (summary) content = `<div aria-label="Final Answer">${output(summary)}</div>`
+  if (p.type !== 'live') content += responseDetails(p, verdict)
   if (failure) content += `<p>${esc(failure)}</p>`
   else if (issue)
     content += `<div class="row finding">${prior}<span class="severity">${issue.severity}</span><strong>${output(issue.title, true)}</strong>
@@ -544,12 +622,46 @@ function inspect() {
       : ''
   return `<div class="between"><div class="group"><h2>${l.name}</h2>
     ${(tab === 0 || failure) && p.round ? roundStatus(l, p) : badge(esc(p.label || p.short), p.type === 'block' ? 'bad' : p.type === 'ok' ? 'good' : 'active', glyphFor(p))}
-    <span class="sub role">${esc(role)} ${agent(stage, role)}</span><time class="sub">${activity.historical ? '' : interval(activity)}</time>
+    <span class="sub role">${esc(role)} ${agent(stage, role)}</span><time class="sub">${p.historical ? '' : interval(p)}</time>
     </div>${roundButtons(l, p)}</div>
+    ${turnButtons(l, p)}
     <div class="evidence"><div class="context-text">${content || esc(p.label || p.short)}</div><div class="route">${jump}${open}</div></div>`
 }
 function empty(heading, msg) {
   return `<div class="empty"><h2>${esc(heading)}</h2><p>${esc(msg)}</p>${tab ? button('tab0', 'Back to graph', 'tree') : ''}</div>`
+}
+
+function reviewFile(file, findings) {
+  const lines = new Map()
+  let standalone = ''
+  for (const { issue, excerpt, author } of findings) {
+    const { line, severity } = issue
+    const inline = excerpt?.some(([n]) => n === line)
+    const blocking = severity !== 'P3'
+    const comment = `<article class="comment${blocking ? ' blocking' : ''}">
+      ${icon('comment')}<div class="group">${author}<small>${line ? 'Line ' + esc(line) : 'File comment'}</small>
+        <small class="mini"><span class="severity">${esc(severity)}</span>${blocking ? 'Blocking' : 'Advisory'}</small></div>
+      <h4 class="thread-head">${output(issue.title, true)}</h4>
+      ${output(issue.detail)}</article>`
+    if (!inline) {
+      standalone += comment
+      continue
+    }
+    for (const [n, text] of excerpt) {
+      if (!lines.has(n)) lines.set(n, { text, comments: '' })
+    }
+    lines.get(line).comments += comment
+  }
+  let code = ''
+  let previous
+  for (const [n, { text, comments }] of [...lines].sort(([a], [b]) => a - b)) {
+    if (previous && n > previous + 1) code += '<div class="code-gap">…</div>'
+    code += `<div class="code-line${comments ? ' marked' : ''}"><code>${n}</code><code>${esc(text)}</code></div>`
+    if (comments) code += `<div class="thread" role="group" aria-label="Comments on line ${n}">${comments}</div>`
+    previous = n
+  }
+  return `<section class="review-file"><h3 class="row">${icon('file')}<code>${esc(file)}</code></h3>
+    ${code ? `<div class="codebox">${code}</div>` : ''}${standalone}</section>`
 }
 
 function review() {
@@ -575,57 +687,43 @@ function review() {
   const r = roundRecord(l, p)
   const items = reviews(l, p)
   const checks = r?.verifySummary
-  function spread(role, summary, issue, excerpt) {
+  const files = new Map()
+  const notes = []
+  for (const { role, verdict, excerpts } of items) {
     const reviewer = task.stages.find((s) => s.kind === 'review' && s.roles.some((r) => r.name === role))
-    const line = issue?.line
-    const code = excerpt
-      ? `<div class="codebox">${excerpt
-          .map(
-            ([n, text]) =>
-              `<div class="code-line ${n === line ? 'marked' : ''}"><code>${n}</code><code>${esc(text)}</code></div>`,
-          )
-          .join('')}</div>`
-      : output(r?.implementSummary || 'No source excerpt for this round.')
-    return `<div class="spread${issue && issue.severity !== 'P3' ? ' blocking' : ''}">
-      <section class="thread"><h3>${issue ? esc(issue.file) + (line ? ':' + line : '') : 'Implementation'}</h3>
-        <small class="role">Round ${p.round} · ${esc(l.role)} ${agent(l.stage, l.role)}</small>${code}
-        ${checks ? `<div class="mini">${icon('flask')} ${output(checks)}</div>` : ''}</section>
-      <div class="gutter ${issue ? '' : 'wait'}"><span>${line || icon('shield')}</span></div>
-      <section class="thread"><h3>${issue ? (issue.severity === 'P3' ? 'Advisory' : 'Blocking finding') : 'Review'}</h3>
-        <small class="role">${esc(role)} ${agent(reviewer, role)}</small>
-        ${
-          issue
-            ? `<div class="group thread-head"><span class="severity">${issue.severity}</span><strong>${output(issue.title, true)}</strong></div>
-          ${output(issue.detail)}`
-            : ''
-        }
-        ${output(summary)}
-      </section></div>`
+    const author = `<span class="role"><b>${esc(role)}</b> ${agent(reviewer, role)}</span>`
+    verdict.findings.forEach((issue, i) => {
+      if (!files.has(issue.file)) files.set(issue.file, [])
+      files.get(issue.file).push({ issue, excerpt: excerpts?.[i], author })
+    })
+    const approved = verdict.approved && !verdict.findings.some((f) => f.severity !== 'P3')
+    notes.push(`<div class="review-note"><div class="group">${author}
+      ${approved ? badge('Approved', 'good', 'ok') : badge('Changes requested', 'bad', 'reject')}</div>
+      ${output(verdict.verificationNote)}</div>`)
   }
-  const notes = items.flatMap(({ role, verdict: v, excerpts }) =>
-    v.findings.length
-      ? v.findings.map((f, i) => spread(role, v.verificationNote, f, excerpts[i]))
-      : [spread(role, v.verificationNote)],
-  )
   const feedback = [...(r?.blockingFindings || []), ...(r?.advisoryFindings || [])]
-  if (!notes.length)
-    notes.push(
-      spread(
-        'Round ' + p.round,
-        (p.round === l.last.round && l.failure) ||
-          feedback.join('\n') ||
-          (r
-            ? 'No reviewer findings recorded.'
-            : running(task)
-              ? 'Waiting for checks and review.'
-              : 'This round did not finish.'),
-      ),
-    )
+  if (!notes.length) {
+    const message =
+      (p.round === l.last.round && l.failure) ||
+      feedback.join('\n') ||
+      (r
+        ? 'No reviewer findings recorded.'
+        : running(task)
+          ? 'Waiting for checks and review.'
+          : 'This round did not finish.')
+    notes.push(`<div class="review-note">${output(message)}</div>`)
+  }
   const other = items.length ? feedback.filter((f) => !items.some((v) => f.includes('][' + v.role + ']'))) : []
-  return `<section class="panel" aria-label="Side-by-side code review">${nav}
+  return `<section class="panel" aria-label="Inline code review">${nav}
     <div id="inspector" aria-live="polite">
       <div class="between proof-header"><div class="group"><h2>${l.name}</h2>${roundStatus(l, p)}
         ${p.round !== l.last.round ? '<small>Past round</small>' : ''}</div>${roundButtons(l, p)}</div>
+      <div class="review-info">
+        <div class="group"><span class="role">${icon('code')} Implementation · ${esc(l.role)} ${agent(l.stage, l.role)}</span>
+          ${checks ? `<div class="mini">${icon('flask')} ${output(checks)}</div>` : ''}</div>
+        ${!files.size && r?.implementSummary ? output(r.implementSummary) : ''}
+      </div>
+      ${[...files].map(([file, findings]) => reviewFile(file, findings)).join('')}
       ${notes.join('')}${other.map((s) => `<div class="note">${output(s)}</div>`).join('')}
       <div class="review-end"><div class="group">${button('tab0', 'Back to graph', 'tree', 'link') + button('tab1', 'Show in timeline', 'timeline', 'link')}</div>
         <div class="group">${output(task.integratedVerify?.summary || state(task)[0])}${task.candidateSha ? button('tab3', 'View changes', 'code', 'btn step') : ''}</div></div>
@@ -772,7 +870,7 @@ function showError(e) {
 function taskRow(t) {
   return button(
     'task-' + esc(t.runId),
-    `<span><b>${esc(t.goal)}</b><small>${esc(source(t))} · ${esc(t.workflowType)} · ${esc(new Date(t.startedAt).toLocaleString('en'))}</small></span>${badge(...state(t))}`,
+    `<span><b>${esc(t.goal)}</b><small>${esc(source(t))} · ${esc(t.workflowType)} · ${dateTime(new Date(t.startedAt))}</small></span>${badge(...state(t))}`,
     '',
     'taskRow',
     `aria-current="${task?.runId === t.runId}"`,
@@ -790,12 +888,13 @@ function renderSidebar() {
   if (focus) sidebar.querySelector(`[data-action="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true })
 }
 function setTask(data) {
-  const now = Date.now() - Date.parse(data.status.startedAt)
+  const start = new Date(data.status.startedAt)
   task = {
     ...data,
     ...data.status,
     diagnostics: runDiagnostics(data.status),
-    at: Math.max(1, data.status.elapsedMs / 1000, running(data) ? now / 1000 : 0),
+    start,
+    at: Math.max(data.status.elapsedMs, running(data) ? Date.now() - start : 0) / 1000,
   }
   renderSidebar()
 }
@@ -834,15 +933,17 @@ async function refresh() {
     return
   }
   const row = list.find((r) => r.runId === task.runId)
-  if (!row || row.revision > task.revision) {
+  // Live output is transient and does not advance the stored task revision.
+  const live = running(task) && tab < 2 && task.trace.activities.some((a) => a.command && a.endMs == null)
+  if (live || !row || row.revision > task.revision) {
     const data = await api('runs/' + task.runId)
-    if (currentEpoch !== epoch || data.revision <= task.revision) return
+    if (currentEpoch !== epoch || data.revision < task.revision) return
     const oldCandidate = task.candidateSha
     setTask(data)
     if (tab === 3 && task.candidateSha !== oldCandidate) return loadDiff()
     render()
   } else if (running(task) && tab !== 2) {
-    task.at = Math.max(task.at, (Date.now() - Date.parse(task.startedAt)) / 1000)
+    task.at = Math.max(task.at, (Date.now() - task.start) / 1000)
     render()
   }
 }

@@ -1,6 +1,6 @@
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
 use crate::model::{RuntimeKind, StageKind, StageRoleBinding};
-use crate::schema::{WorkflowSchemaKind, validate_serde_workflow_schema};
+use crate::schema::{FLOW_PLAN_SCHEMA_RAW, WorkflowSchemaKind, validate_serde_workflow_schema};
 use crate::verify::{build_toolchain_env, drain_bounded, kill_pg, wait_until_cancelled};
 use serde::{Deserialize, Serialize};
 use spectl_core::evidence::mask_secrets_and_controls;
@@ -15,8 +15,11 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+mod output;
+pub(crate) use output::LivePreview;
 
 const AGENT_CLI_AUTH_ALLOWLIST: &[&str] = &[
     "ANTHROPIC_API_KEY",
@@ -169,6 +172,43 @@ pub(crate) struct AgentTurnRequest<'a> {
     pub cancel_flag: &'a Arc<AtomicBool>,
 }
 
+impl AgentTurnRequest<'_> {
+    fn uses_claude_plan_schema(&self) -> bool {
+        self.stage_kind == StageKind::Design && self.role.spec.runtime == RuntimeKind::Claude
+    }
+
+    fn builtin_command(&self) -> Command {
+        let spec = &self.role.spec;
+        let mut cmd = prepare_builtin_runtime_command(spec.runtime, spec.model.as_deref());
+        if self.uses_claude_plan_schema() {
+            // Claude Code rejects the Draft 2020-12 dialect URI. spectl still
+            // validates the returned plan against the original schema.
+            let mut schema: serde_json::Value = serde_json::from_str(FLOW_PLAN_SCHEMA_RAW)
+                .expect("embedded FlowPlan schema must be valid JSON");
+            schema.as_object_mut().unwrap().remove("$schema");
+            cmd.arg("--json-schema").arg(schema.to_string());
+        } else if spec.runtime == RuntimeKind::Claude && self.stage_kind == StageKind::Review {
+            cmd.arg("--json-schema")
+                .arg(crate::schema::claude_review_schema());
+        }
+        cmd
+    }
+
+    pub(crate) fn command_args(&self) -> Vec<String> {
+        let spec = &self.role.spec;
+        let cmd = match &spec.command {
+            // Use the same launcher without exposing the temporary directory or script body.
+            Some(script) => script_command(script.shell, Path::new(script_name(script.shell))),
+            None => self.builtin_command(),
+        };
+        let cmd = cmd.as_std();
+        std::iter::once(cmd.get_program())
+            .chain(cmd.get_args())
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+}
+
 pub(crate) enum AgentCallError {
     Diagnostic(Vec<WorkflowDiagnostic>),
     Cancelled,
@@ -176,8 +216,9 @@ pub(crate) enum AgentCallError {
 
 pub(crate) async fn run_research_turn(
     req: &AgentTurnRequest<'_>,
+    live_path: &Path,
 ) -> Result<ResearchOutput, AgentCallError> {
-    let val = invoke_agent_json(req).await?;
+    let val = invoke_agent_json(req, live_path).await?;
     let json_val = val.to_serde_json();
     validate_serde_workflow_schema(
         WorkflowSchemaKind::ResearchOutput,
@@ -200,14 +241,16 @@ pub(crate) async fn run_research_turn(
 
 pub(crate) async fn run_design_turn(
     req: &AgentTurnRequest<'_>,
+    live_path: &Path,
 ) -> Result<SpecValue, AgentCallError> {
-    invoke_agent_json(req).await
+    invoke_agent_json(req, live_path).await
 }
 
 pub(crate) async fn run_implement_turn(
     req: &AgentTurnRequest<'_>,
+    live_path: &Path,
 ) -> Result<CoderOutput, AgentCallError> {
-    let val = invoke_agent_json(req).await?;
+    let val = invoke_agent_json(req, live_path).await?;
     let json_val = val.to_serde_json();
     validate_serde_workflow_schema(
         WorkflowSchemaKind::CoderOutput,
@@ -230,24 +273,10 @@ pub(crate) async fn run_implement_turn(
 
 pub(crate) async fn run_review_turn(
     req: &AgentTurnRequest<'_>,
+    live_path: &Path,
 ) -> Result<ReviewVerdict, AgentCallError> {
-    let val = invoke_agent_json(req).await?;
-    let mut json_val = val.to_serde_json();
-    if req.role.spec.command.is_none() && req.role.spec.runtime == RuntimeKind::Claude {
-        if json_val["type"] != "result"
-            || json_val["is_error"] == true
-            || json_val["structured_output"].is_null()
-        {
-            return Err(AgentCallError::Diagnostic(vec![WorkflowDiagnostic::new(
-                WorkflowDiagnosticCode::AgentOutputInvalid,
-                format!(
-                    "role '{}' returned no structured review verdict",
-                    req.role.name
-                ),
-            )]));
-        }
-        json_val = json_val["structured_output"].take();
-    }
+    let val = invoke_agent_json(req, live_path).await?;
+    let json_val = val.to_serde_json();
     validate_serde_workflow_schema(
         WorkflowSchemaKind::ReviewVerdict,
         &json_val,
@@ -267,7 +296,10 @@ pub(crate) async fn run_review_turn(
     })
 }
 
-async fn invoke_agent_json(req: &AgentTurnRequest<'_>) -> Result<SpecValue, AgentCallError> {
+async fn invoke_agent_json(
+    req: &AgentTurnRequest<'_>,
+    live_path: &Path,
+) -> Result<SpecValue, AgentCallError> {
     if req.cancel_flag.load(Ordering::SeqCst) {
         return Err(AgentCallError::Cancelled);
     }
@@ -293,14 +325,7 @@ async fn invoke_agent_json(req: &AgentTurnRequest<'_>) -> Result<SpecValue, Agen
             tmp_holder = Some(td);
             (c, wd)
         }
-        None => (
-            prepare_builtin_runtime_command(
-                req.role.spec.runtime,
-                req.stage_kind,
-                req.role.spec.model.as_deref(),
-            ),
-            canon_wt,
-        ),
+        None => (req.builtin_command(), canon_wt),
     };
 
     cmd.current_dir(&working_dir)
@@ -324,20 +349,35 @@ async fn invoke_agent_json(req: &AgentTurnRequest<'_>) -> Result<SpecValue, Agen
         )])
     })?;
 
-    if let Some(mut stdin_pipe) = child.stdin.take() {
-        let _ = stdin_pipe.write_all(&stdin_bytes).await;
-        let _ = stdin_pipe.shutdown().await;
-    }
-
     let pid = child.id();
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_task = tokio::spawn(async move { drain_agent_stdout(stdout_pipe).await });
-    let err_task = tokio::spawn(async move { drain_bounded(stderr_pipe).await });
+    let mut stdin = child.stdin.take().unwrap();
+    let command = req.role.spec.command.as_ref();
+    let runtime = if command.is_some() {
+        RuntimeKind::Custom
+    } else {
+        req.role.spec.runtime
+    };
+    let mut secrets = req.secret_values.to_vec();
+    for (key, value) in &child_env {
+        if key.ends_with("_API_KEY") || command.is_some_and(|c| c.env.contains_key(key)) {
+            secrets.push(value.clone());
+        }
+    }
+    let run = async {
+        let send = async move {
+            let _ = stdin.write_all(&stdin_bytes).await;
+            let _ = stdin.shutdown().await;
+        };
+        let (_, result) = tokio::join!(
+            send,
+            output::capture(&mut child, runtime, live_path, &secrets)
+        );
+        result
+    };
 
     let timeout_ms = req.role.spec.timeout.unwrap_or(600_000);
     let wait_res = tokio::select! {
-        res = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()) => Some(res),
+        res = tokio::time::timeout(Duration::from_millis(timeout_ms), run) => Some(res),
         _ = wait_until_cancelled(req.cancel_flag) => None,
     };
 
@@ -348,14 +388,15 @@ async fn invoke_agent_json(req: &AgentTurnRequest<'_>) -> Result<SpecValue, Agen
         return Err(AgentCallError::Cancelled);
     };
 
-    let status = match timed_res {
+    let (status, stdout_bytes, stderr_bytes) = match timed_res {
         Ok(Ok(st)) => st,
         Ok(Err(e)) => {
             kill_pg(pid);
+            let _ = child.wait().await;
             drop(tmp_holder);
             return Err(AgentCallError::Diagnostic(vec![WorkflowDiagnostic::new(
                 WorkflowDiagnosticCode::AgentExecutionFailed,
-                format!("error waiting on role '{}' process: {e}", req.role.name),
+                format!("error running role '{}' process: {e}", req.role.name),
             )]));
         }
         Err(_) => {
@@ -373,8 +414,6 @@ async fn invoke_agent_json(req: &AgentTurnRequest<'_>) -> Result<SpecValue, Agen
         }
     };
 
-    let stdout_bytes = out_task.await.unwrap_or_default();
-    let stderr_bytes = err_task.await.unwrap_or_default();
     drop(tmp_holder);
 
     if !status.success() {
@@ -392,23 +431,32 @@ async fn invoke_agent_json(req: &AgentTurnRequest<'_>) -> Result<SpecValue, Agen
         };
         return Err(AgentCallError::Diagnostic(vec![WorkflowDiagnostic::new(
             WorkflowDiagnosticCode::AgentExecutionFailed,
-            mask_secrets_and_controls(&raw_msg, req.secret_values),
+            mask_secrets_and_controls(&raw_msg, &secrets),
         )]));
     }
 
     let cleaned = strip_markdown_json_fence(&stdout_bytes);
     parse_json_strict(cleaned, MAX_DOCUMENT_BYTES, MAX_NESTING_DEPTH).map_err(|pe| {
-        let preview = String::from_utf8_lossy(cleaned);
+        let preview = mask_secrets_and_controls(&String::from_utf8_lossy(cleaned), &secrets);
+        let near: String = preview
+            .split('\n')
+            .nth(pe.line - 1)
+            .unwrap_or_default()
+            .chars()
+            .skip(pe.column.saturating_sub(81))
+            .take(160)
+            .collect();
         let raw_msg = format!(
-            "role '{}' emitted invalid JSON output ({}): {}",
-            req.role.name,
-            pe.message,
-            preview.chars().take(240).collect::<String>()
+            "role '{}' emitted invalid JSON output at line {}, column {} ({}) near {near}",
+            req.role.name, pe.line, pe.column, pe.message
         );
-        AgentCallError::Diagnostic(vec![WorkflowDiagnostic::new(
-            WorkflowDiagnosticCode::AgentOutputInvalid,
-            mask_secrets_and_controls(&raw_msg, req.secret_values),
-        )])
+        AgentCallError::Diagnostic(vec![
+            WorkflowDiagnostic::new(
+                WorkflowDiagnosticCode::AgentOutputInvalid,
+                mask_secrets_and_controls(&raw_msg, &secrets),
+            )
+            .with_location(pe.line, pe.column),
+        ])
     })
 }
 
@@ -499,11 +547,7 @@ fn prepare_custom_command(
             format!("failed to create temporary agent command directory: {e}"),
         )])
     })?;
-    let file_name = match script_cfg.shell {
-        ScriptShell::Bash | ScriptShell::Sh => "agent.sh",
-        ScriptShell::Python3 => "agent.py",
-    };
-    let script_path = tmp_dir.path().join(file_name);
+    let script_path = tmp_dir.path().join(script_name(script_cfg.shell));
     fs::write(&script_path, script_cfg.run.as_bytes()).map_err(|e| {
         AgentCallError::Diagnostic(vec![WorkflowDiagnostic::new(
             WorkflowDiagnosticCode::AgentExecutionFailed,
@@ -511,56 +555,50 @@ fn prepare_custom_command(
         )])
     })?;
 
-    let cmd = match script_cfg.shell {
-        ScriptShell::Bash => {
-            let mut c = Command::new("bash");
-            c.args(["--noprofile", "--norc", "-eo", "pipefail"])
-                .arg(&script_path);
-            c
-        }
-        ScriptShell::Sh => {
-            let mut c = Command::new("sh");
-            c.arg("-e").arg(&script_path);
-            c
-        }
-        ScriptShell::Python3 => {
-            let mut c = Command::new("python3");
-            c.arg(&script_path);
-            c
-        }
-    };
-
+    let cmd = script_command(script_cfg.shell, &script_path);
     Ok((cmd, working_dir, tmp_dir))
 }
 
-fn prepare_builtin_runtime_command(
-    runtime: RuntimeKind,
-    stage_kind: StageKind,
-    model: Option<&str>,
-) -> Command {
+fn script_name(shell: ScriptShell) -> &'static str {
+    match shell {
+        ScriptShell::Bash | ScriptShell::Sh => "agent.sh",
+        ScriptShell::Python3 => "agent.py",
+    }
+}
+
+fn script_command(shell: ScriptShell, script_path: &Path) -> Command {
+    let mut cmd = Command::new(shell.as_str());
+    let args: &[&str] = match shell {
+        ScriptShell::Bash => &["--noprofile", "--norc", "-eo", "pipefail"],
+        ScriptShell::Sh => &["-e"],
+        ScriptShell::Python3 => &[],
+    };
+    cmd.args(args).arg(script_path);
+    cmd
+}
+
+fn prepare_builtin_runtime_command(runtime: RuntimeKind, model: Option<&str>) -> Command {
     let mut cmd = match runtime {
         RuntimeKind::Claude => {
             let mut c = Command::new("claude");
-            c.arg("-p");
-            if stage_kind == StageKind::Review {
-                c.args(["--output-format", "json", "--json-schema"])
-                    .arg(crate::schema::claude_review_schema());
-            } else {
-                c.args(["--output-format", "text"]);
-            }
-            if stage_kind != StageKind::Implement {
-                c.args(["--permission-mode", "plan"]);
-            }
+            c.args([
+                "-p",
+                "--dangerously-skip-permissions",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+            ]);
             c
         }
         RuntimeKind::Codex => {
             let mut c = Command::new("codex");
-            let sandbox_mode = if stage_kind == StageKind::Implement {
-                "workspace-write"
-            } else {
-                "read-only"
-            };
-            c.args(["exec", "--skip-git-repo-check", "--sandbox", sandbox_mode]);
+            c.args([
+                "exec",
+                "--skip-git-repo-check",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--json",
+            ]);
             c
         }
         RuntimeKind::Custom => Command::new("false"),
@@ -615,7 +653,11 @@ fn build_stdin_payload(req: &AgentTurnRequest<'_>, skills: &[(String, String)]) 
     }
     prompt.push_str("\n\nContext JSON:\n");
     prompt.push_str(&serde_json::to_string_pretty(req.context).unwrap_or_default());
-    if req.role.spec.runtime == RuntimeKind::Claude && req.stage_kind == StageKind::Review {
+    if req.uses_claude_plan_schema() {
+        prompt.push_str(
+            "\n\nReturn the FlowPlan via StructuredOutput. Each shard's designNotes must be a single JSON string. Use literal JSON values without JavaScript expressions.\n",
+        );
+    } else if req.role.spec.runtime == RuntimeKind::Claude && req.stage_kind == StageKind::Review {
         prompt.push_str(
             "\n\nReturn the ReviewVerdict via StructuredOutput, including rejected reviews.\n",
         );
@@ -650,19 +692,6 @@ fn load_role_skills(skill_paths: &[String], repo_root: &Path) -> Vec<(String, St
         }
     }
     loaded
-}
-
-async fn drain_agent_stdout(pipe_opt: Option<impl tokio::io::AsyncRead + Unpin>) -> Vec<u8> {
-    let Some(mut reader) = pipe_opt else {
-        return Vec::new();
-    };
-    let mut buf = Vec::new();
-    let _ = (&mut reader)
-        .take(MAX_DOCUMENT_BYTES as u64)
-        .read_to_end(&mut buf)
-        .await;
-    let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
-    buf
 }
 
 fn strip_markdown_json_fence(raw: &[u8]) -> &[u8] {
@@ -1022,7 +1051,7 @@ mod tests {
     fn only_explicit_models_override_agent_defaults() {
         for runtime in [RuntimeKind::Claude, RuntimeKind::Codex] {
             for model in [None, Some("test-model")] {
-                let cmd = prepare_builtin_runtime_command(runtime, StageKind::Implement, model);
+                let cmd = prepare_builtin_runtime_command(runtime, model);
                 let args: Vec<_> = cmd
                     .as_std()
                     .get_args()

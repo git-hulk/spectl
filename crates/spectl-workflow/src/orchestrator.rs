@@ -807,6 +807,10 @@ async fn execute(
     }
 }
 
+fn agent_response<T: serde::Serialize>(value: &T) -> Option<serde_json::Value> {
+    serde_json::to_value(value).ok()
+}
+
 async fn execute_research_stage(
     stage: &CompiledStage,
     worktree_dir: &Path,
@@ -853,7 +857,11 @@ async fn execute_research_stage(
                 cancel_flag: &env.cancel_flag,
             };
 
-            let out = match env.status.turn(&req, run_research_turn(&req)).await {
+            let out = match env
+                .status
+                .turn(&req, run_research_turn, agent_response)
+                .await
+            {
                 Ok(o) => o,
                 Err(AgentCallError::Cancelled) => {
                     return Err((
@@ -948,7 +956,7 @@ async fn execute_research_stage(
                     secret_values: &env_cl.secret_values,
                     cancel_flag: &env_cl.cancel_flag,
                 };
-                let res = env_cl.status.turn(&req,run_research_turn(&req)).await;
+                let res = env_cl.status.turn(&req, run_research_turn, agent_response).await;
                 (role.name, res)
             }));
         }
@@ -1082,7 +1090,15 @@ async fn execute_design_stage(
             cancel_flag: &env.cancel_flag,
         };
 
-        let raw_val = match env.status.turn(&req, run_design_turn(&req)).await {
+        let raw_val = match env
+            .status
+            .turn(&req, run_design_turn, |plan| {
+                let design = plan.as_object()?.get("design")?.to_serde_json();
+                let design = serde_json::from_value::<FlowDesign>(design).ok()?;
+                agent_response(&design)
+            })
+            .await
+        {
             Ok(v) => v,
             Err(AgentCallError::Cancelled) => {
                 return Err((
@@ -1336,7 +1352,7 @@ async fn run_single_shard_loop(ctx: &ShardTaskCtx, env: &Arc<SharedRunEnv>) -> S
 
         let coder_out = match env
             .status
-            .turn(&impl_req, run_implement_turn(&impl_req))
+            .turn(&impl_req, run_implement_turn, agent_response)
             .await
         {
             Ok(o) => o,

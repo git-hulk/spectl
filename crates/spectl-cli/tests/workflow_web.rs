@@ -16,8 +16,15 @@ roles:
   researcher:
     command:
       run: |
-        case "$(cat)" in *slow*) sleep 30 ;; esac
-        echo '{"summary":"Checked existing behavior"}'
+        case "$(cat)" in
+          *slow*)
+            echo "Reading files $OPENAI_API_KEY" >&2
+            printf '{"summary":"Started'
+            sleep 30
+            echo ' and done"}'
+            exit 0 ;;
+        esac
+        echo '{"summary":"Checked **existing** behavior","citations":["src/data"],"constraints":["Keep the format"]}'
   developer:
     model: coder-v1
     writablePaths: ["src/**"]
@@ -26,7 +33,7 @@ roles:
         request="$(cat)"
         echo "$request" | grep -q '"model":"coder-v1"' || exit 1
         case "$request" in *'"round":1'*) echo first ;; *) echo revised ;; esac > src/data
-        echo '{"summary":"Updated data","assumptions":[],"selfVerified":true}'
+        printf '{"summary":"Updated data","assumptions":["%s"],"selfVerified":true}' "$(cat src/data)"
   reviewer:
     command:
       run: |
@@ -182,6 +189,86 @@ async fn web_bundles_colored_runtime_icons_and_markdown() {
     }
 }
 
+#[test]
+fn claude_design_uses_the_structured_plan_instead_of_free_text() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let workflow = WORKFLOW
+        .replace(
+            "  developer:\n",
+            "  planner: { runtime: claude }\n  developer:\n",
+        )
+        .replace(
+            "    implement:\n",
+            "    design:\n      roles: [planner]\n      requires: [research]\n    implement:\n",
+        )
+        .replace(
+            "roles: [developer]\n      requires: [research]",
+            "roles: [developer]\n      requires: [design]",
+        );
+    fs::write(root.join("workflows.yaml"), workflow).unwrap();
+    git(root, &["commit", "-am", "Use Claude for design"]);
+
+    let malformed = format!(r#"{{"designNotes":["{}","b"].join(" ")}}"#, "a".repeat(300));
+    let claude = temp.path().join("claude");
+    fs::write(
+        &claude,
+        r#"#!/bin/sh
+cat >/dev/null
+case "$*" in
+  *'$schema'*) echo 'Unsupported schema dialect' >&2; exit 1 ;;
+  *--json-schema*designNotes*) ;;
+  *) echo 'Missing FlowPlan schema' >&2; exit 1 ;;
+esac
+cat "$0.json"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |event: &Value| {
+        fs::write(claude.with_extension("json"), event.to_string()).unwrap();
+        cli(root)
+            .env("PATH", format!("{}:/usr/bin:/bin", temp.path().display()))
+            .args([
+                "run",
+                "--type",
+                "feature",
+                "--goal",
+                "Update data",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let mut event = json!({"type": "result", "result": malformed});
+    let failed = run(&event);
+    assert_eq!(failed.status.code(), Some(3), "{failed:?}");
+    let status: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    let error = &status["diagnostics"][0];
+    assert_eq!(error["code"], "AGENT_OUTPUT_INVALID");
+    assert_eq!(error["line"], 1);
+    assert_eq!(error["column"], malformed.find(".join").unwrap() + 1);
+    assert!(error["message"].as_str().unwrap().contains(".join("));
+
+    event["structured_output"] = json!({
+        "apiVersion": "spectl/v1alpha1", "kind": "FlowPlan", "goal": "Update data",
+        "design": {"summary": "Plan", "contracts": []},
+        "shards": [{
+            "id": "data", "role": "developer", "title": "Data",
+            "ownedPaths": ["src/data"], "designNotes": "a b", "acceptanceCriteria": ["Updated"]
+        }]
+    });
+    let result = run(&event);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 #[tokio::test]
 async fn shared_history_rework_and_confirmed_delivery() {
     let temp = tempfile::tempdir().unwrap();
@@ -220,6 +307,34 @@ async fn shared_history_rework_and_confirmed_delivery() {
         json!([{"stage":"implement","role":"developer","model":"coder-v1"}])
     );
     assert_eq!(task["delivery"], "pending_review", "{task}");
+    let activities = task["trace"]["activities"].as_array().unwrap();
+    let command = [
+        "bash",
+        "--noprofile",
+        "--norc",
+        "-eo",
+        "pipefail",
+        "agent.sh",
+    ];
+    for activity in activities {
+        if activity["role"] == "verify" {
+            assert!(activity.get("command").is_none());
+        } else {
+            assert_eq!(activity["command"], json!(command));
+        }
+    }
+    let research = &activities[0]["response"];
+    assert_eq!(research["citations"], json!(["src/data"]));
+    assert_eq!(research["constraints"], json!(["Keep the format"]));
+    for (round, value) in [(1, "first"), (2, "revised")] {
+        let turn = activities
+            .iter()
+            .find(|a| a["role"] == "developer" && a["round"] == round)
+            .unwrap();
+        assert_eq!(turn["response"]["assumptions"], json!([value]));
+        assert_eq!(turn["response"]["selfVerified"], true);
+    }
+    assert!(!task["trace"].to_string().contains("$(cat)"));
     assert_eq!(
         task["trace"]["reviews"][0]["excerpts"][0][0],
         json!([1, "first"])
@@ -270,12 +385,114 @@ async fn shared_history_rework_and_confirmed_delivery() {
 }
 
 #[tokio::test]
+async fn live_commands_pair_with_outputs_and_leave_only_the_final_reply() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let workflow = WORKFLOW
+        .replace(
+            "  researcher:\n",
+            "  explorer: { runtime: codex }\n  analyst: { runtime: claude }\n  researcher:\n",
+        )
+        .replace(
+            "roles: [researcher]",
+            "mode: parallel\n      roles: [explorer, analyst]",
+        );
+    fs::write(root.join("workflows.yaml"), workflow).unwrap();
+    git(root, &["commit", "-am", "Use two local runtime fixtures"]);
+    for (name, events, answer) in [
+        (
+            "codex",
+            r#"{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Checking files"}}
+{"type":"item.started","item":{"type":"command_execution","id":"a","command":"cat src/data"}}
+{"type":"item.started","item":{"type":"command_execution","id":"b","command":"echo test-key"}}
+{"type":"item.completed","item":{"type":"command_execution","id":"b","aggregated_output":"test-key","exit_code":1,"status":"failed"}}
+{"type":"item.updated","item":{"type":"command_execution","id":"a","aggregated_output":"partial"}}
+{"type":"item.completed","item":{"type":"command_execution","id":"a","aggregated_output":"full output","exit_code":0,"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"{\"summary\":\"Codex answer\"}"}}
+{"type":"turn.completed"}"#,
+        ),
+        (
+            "claude",
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"private"},{"type":"tool_use","name":"Bash","id":"c","input":{"command":"ls -l"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c","content":[{"type":"text","text":"file list"}]}]}}"#,
+            r#"{"type":"result","result":"{\"summary\":\"Claude answer\"}"}"#,
+        ),
+    ] {
+        let path = temp.path().join(name);
+        fs::write(
+            &path,
+            format!(
+                r#"#!/bin/sh
+cat >/dev/null
+cat <<'EVENTS'
+{events}
+EVENTS
+while [ -f "$0" ] && [ ! -e "$(dirname "$0")/finish" ]; do sleep 0.1; done
+cat <<'ANSWER'
+{answer}
+ANSWER
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let server = Server::new(root);
+    let mut child = cli(root)
+        .env("PATH", format!("{}:/usr/bin:/bin", temp.path().display()))
+        .env("OPENAI_API_KEY", "test-key")
+        .args(["run", "--type", "feature", "--goal", "Update data"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let live = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(id) = server.get("runs").await[0]["runId"].as_str() {
+                let task = server.get(&format!("runs/{id}")).await;
+                let turns = task["trace"]["activities"].as_array().unwrap();
+                if turns.len() == 2 && turns.iter().all(|a| a["liveCommands"].is_array()) {
+                    break task;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    fs::write(temp.path().join("finish"), "").unwrap();
+    assert!(child.wait().unwrap().success());
+    let live = live.unwrap();
+    let turns = live["trace"]["activities"].as_array().unwrap();
+    let commands = |role: &str| &turns.iter().find(|a| a["role"] == role).unwrap()["liveCommands"];
+    assert_eq!(
+        commands("explorer"),
+        &json!([
+            {"command":"cat src/data","output":"full output","passed":true},
+            {"command":"echo [masked-secret]","output":"[masked-secret]","passed":false}
+        ])
+    );
+    assert_eq!(
+        commands("analyst"),
+        &json!([{"command":"ls -l","output":"file list","passed":true}])
+    );
+    assert!(!live.to_string().contains("private"));
+    let done = server.wait(live["status"]["runId"].as_str().unwrap()).await;
+    let trace = done["trace"].to_string();
+    assert!(trace.contains("Codex answer") && trace.contains("Claude answer"));
+    for transient in ["liveCommands", "Checking files", "full output", "file list"] {
+        assert!(!trace.contains(transient), "{transient}");
+    }
+}
+
+#[tokio::test]
 async fn web_cancels_cli_run_without_delivering_changes() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
     let base = git(root, &["rev-parse", "HEAD"]);
     let server = Server::new(root);
     let mut child = cli(root)
+        .env("OPENAI_API_KEY", "synthetic-test-key")
         .args(["run", "--type", "feature", "--goal", "slow"])
         .stdout(Stdio::null())
         .spawn()
@@ -283,8 +500,20 @@ async fn web_cancels_cli_run_without_delivering_changes() {
     let active = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let latest = server.get("runs").await;
-            if latest[0]["source"] == "cli" {
-                break latest[0]["runId"].as_str().unwrap().to_string();
+            if let Some(id) = latest[0]["runId"].as_str() {
+                assert_eq!(latest[0]["source"], "cli");
+                let task = server.get(&format!("runs/{id}")).await;
+                let turn = &task["trace"]["activities"][0];
+                if let Some(output) = turn["liveOutput"].as_str()
+                    && output.contains("Reading files")
+                    && output.contains("Started")
+                {
+                    assert_eq!(turn["command"][0], "bash");
+                    assert!(turn["endMs"].is_null());
+                    assert!(turn.get("response").is_none());
+                    assert!(!output.contains("synthetic-test-key"));
+                    break id.to_owned();
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -294,7 +523,13 @@ async fn web_cancels_cli_run_without_delivering_changes() {
     server
         .post(&format!("runs/{active}/cancellations"), &json!({}))
         .await;
-    assert_eq!(server.wait(&active).await["status"]["state"], "CANCELLED");
+    let stopped = server.wait(&active).await;
+    assert_eq!(stopped["status"]["state"], "CANCELLED");
+    assert!(
+        stopped["trace"]["activities"][0]
+            .get("liveOutput")
+            .is_none()
+    );
     assert_eq!(child.wait().unwrap().code(), Some(130));
     assert_eq!(git(root, &["rev-parse", "HEAD"]), base);
     assert_eq!(git(root, &["status", "--porcelain"]), "");

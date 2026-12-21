@@ -187,6 +187,11 @@ impl TaskDb {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    // Only the current preview is shared across processes. Never put it in the history.
+    pub(crate) fn live_path(&self, id: &str, index: usize) -> PathBuf {
+        self.0.with_file_name(format!("{id}.{index}.live"))
+    }
+
     pub fn get(&self, id: &str) -> Result<Option<Task>> {
         let conn = connect(&self.0, false)?;
         let mut stmt = conn.prepare(
@@ -197,15 +202,26 @@ impl TaskDb {
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
+        let mut trace: Trace = serde_json::from_str(&row.get::<_, String>(7)?)?;
+        let host_state: String = row.get(3)?;
+        if host_state == "running" && valid_id(id) {
+            for (index, output) in trace.active_outputs() {
+                if let Ok(bytes) = fs::read(self.live_path(id, index))
+                    && let Ok(preview) = serde_json::from_slice(&bytes)
+                {
+                    *output = preview;
+                }
+            }
+        }
         Ok(Some(Task {
             source: row.get(0)?,
             branch: row.get(1)?,
             revision: row.get(2)?,
-            host_state: row.get(3)?,
+            host_state,
             delivery: row.get(4)?,
             candidate_sha: row.get(5)?,
             status: serde_json::from_str(&row.get::<_, String>(6)?)?,
-            trace: serde_json::from_str(&row.get::<_, String>(7)?)?,
+            trace,
         }))
     }
 
@@ -258,7 +274,9 @@ impl TaskDb {
             let Ok(_owner) = self.owner_lock(&id) else {
                 continue;
             };
-            let Some(task) = self.get(&id)? else { continue };
+            let Some(mut task) = self.get(&id)? else {
+                continue;
+            };
             if task.delivery == "landing" {
                 if let Ok(_guard) = self.delivery_lock() {
                     let landed = crate::delivery::head(root).ok() == task.candidate_sha
@@ -270,6 +288,9 @@ impl TaskDb {
                     )?;
                 }
             } else if task.status.state == WorkflowRunState::Running {
+                for (index, _) in task.trace.active_outputs() {
+                    let _ = fs::remove_file(self.live_path(&id, index));
+                }
                 let mut status = task.status;
                 status.state = WorkflowRunState::Error;
                 status.exit_code = 3;
