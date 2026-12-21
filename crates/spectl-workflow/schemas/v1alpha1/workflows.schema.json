@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://spectl.local/schemas/v1alpha1/workflows.schema.json",
+  "title": "spectl Workflows",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "workflows"],
+  "properties": {
+    "apiVersion": { "const": "spectl/v1alpha1" },
+    "kind": { "const": "Workflows" },
+    "defaultWorkflow": { "type": "string", "minLength": 1 },
+    "defaults": { "$ref": "#/$defs/workflowDefaults" },
+    "roles": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-zA-Z0-9_-]+$" },
+      "additionalProperties": { "$ref": "#/$defs/roleSpec" }
+    },
+    "workflows": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-zA-Z0-9_-]+$" },
+      "additionalProperties": { "$ref": "#/$defs/workflowStages" }
+    }
+  },
+  "$defs": {
+    "stringOrEnv": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["env"],
+          "properties": {
+            "env": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" }
+          }
+        }
+      ]
+    },
+    "envMap": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+      "additionalProperties": { "$ref": "#/$defs/stringOrEnv" }
+    },
+    "configScriptBlock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run"],
+      "properties": {
+        "shell": { "enum": ["bash", "sh", "python3"] },
+        "workingDir": { "type": "string", "minLength": 1 },
+        "env": { "$ref": "#/$defs/envMap" },
+        "run": { "type": "string", "minLength": 1 }
+      }
+    },
+    "profileHookStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "script"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+        "script": { "$ref": "#/$defs/configScriptBlock" },
+        "timeout": { "type": "integer", "minimum": 1, "maximum": 600000 }
+      }
+    },
+    "runtimeKind": {
+      "enum": ["claude", "codex", "custom"]
+    },
+    "stageKind": {
+      "enum": ["research", "design", "implement", "verify", "review"]
+    },
+    "executionMode": {
+      "enum": ["parallel", "sequential"]
+    },
+    "workflowDefaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runtime": { "$ref": "#/$defs/runtimeKind" },
+        "maxParallel": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "maxRounds": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "portsPerShard": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "shardEnv": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+          "additionalProperties": { "type": "string" }
+        },
+        "protectedPaths": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "roleSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runtime": { "$ref": "#/$defs/runtimeKind" },
+        "command": { "$ref": "#/$defs/configScriptBlock" },
+        "description": { "type": "string", "minLength": 1 },
+        "skills": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "instructions": { "type": "string", "minLength": 1 },
+        "writablePaths": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "timeout": { "type": "integer", "minimum": 1, "maximum": 3600000 }
+      }
+    },
+    "roleEntry": {
+      "oneOf": [
+        { "type": "string", "pattern": "^[a-zA-Z0-9_-]+$" },
+        {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 1,
+          "propertyNames": { "pattern": "^[a-zA-Z0-9_-]+$" },
+          "additionalProperties": { "$ref": "#/$defs/roleSpec" }
+        }
+      ]
+    },
+    "stageSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "$ref": "#/$defs/stageKind" },
+        "mode": { "$ref": "#/$defs/executionMode" },
+        "requires": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "roles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/roleEntry" }
+        },
+        "profile": { "type": "string", "minLength": 1 },
+        "allowKnownFailures": { "type": "boolean" },
+        "checks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/profileHookStep" }
+        }
+      }
+    },
+    "workflowStages": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "pattern": "^[a-zA-Z0-9_-]+$" },
+      "additionalProperties": { "$ref": "#/$defs/stageSpec" }
+    }
+  }
+}

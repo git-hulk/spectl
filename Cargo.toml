@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/spectl-core",
+    "crates/spectl-workflow",
     "crates/spectl-cli",
     "crates/order-api-mock",
 ]

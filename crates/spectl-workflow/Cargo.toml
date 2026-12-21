@@ -1,0 +1,13 @@
+[package]
+name = "spectl-workflow"
+description = "Deterministic multi-agent workflow compiler, sandbox guardrails, and runtime harness for spectl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+spectl-core = { path = "../spectl-core" }
+serde.workspace = true
+serde_json.workspace = true
+jsonschema.workspace = true

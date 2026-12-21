@@ -64,6 +64,8 @@ pub enum Commands {
     Diff(DiffArgs),
     /// Extract ordered actionable FAIL/XFAIL backlog from an existing run report
     Next(NextArgs),
+    /// Manage and execute deterministic multi-agent workflows
+    Workflow(WorkflowArgs),
     /// Print binary version and supported protocol versions
     Version,
 }
@@ -167,4 +169,30 @@ pub struct NextArgs {
     /// Output format
     #[arg(long, value_enum, default_value_t = TextOrJsonFormat::Console)]
     pub format: TextOrJsonFormat,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkflowArgs {
+    /// Path to standalone workflow configuration file
+    #[arg(long, global = true, default_value = "./workflows.yaml")]
+    pub workflows: PathBuf,
+
+    #[command(subcommand)]
+    pub command: WorkflowCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkflowCommands {
+    /// Auto-detect repository stack and scaffold a default workflows.yaml
+    Init {
+        /// Overwrite an existing workflows.yaml file
+        #[arg(long)]
+        force: bool,
+    },
+    /// Validate offline and list available workflows with stage and role topology
+    List {
+        /// Output format
+        #[arg(long, value_enum, default_value_t = TextOrJsonFormat::Console)]
+        format: TextOrJsonFormat,
+    },
 }
