@@ -1,18 +1,23 @@
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
-use crate::model::{CompiledWorkflow, StageKind, WorkflowDefaults};
+use crate::model::{CompiledWorkflow, StageKind, WorkflowDefaults, WorkflowKind};
 use crate::plan::CompiledFlowPlan;
+use crate::pull_request::PullRequest;
 use crate::runtime::{
-    AgentCallError, AgentTurnRequest, LivePreview, REPRODUCE_STAGE, ResearchOutput, ReviewVerdict,
+    AgentCallError, AgentOutput, AgentTurnRequest, LivePreview, REPRODUCE_STAGE, ResearchOutput,
+    ReviewVerdict,
 };
 use crate::sandbox::workflow_cache_root;
 use crate::schema::{WorkflowSchemaKind, validate_serde_workflow_schema};
 use crate::tasks::{RunOwner, TaskDb, database_path, diagnostic};
 use crate::verify::{
-    RegressionChecks, VerifyOutcome, VerifyRequest, VerifyTarget, run_verify_with_replay,
+    CommandLog, RegressionChecks, ReplayResults, VerifyOutcome, VerifyRequest, VerifyTarget,
+    run_verify_with_replay,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use spectl_core::evidence::mask_secrets_and_controls;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -154,12 +159,22 @@ pub(crate) fn next_workflow_run_id() -> String {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Trace {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workflow_kind: Option<WorkflowKind>,
     // Older runs did not record model selection. An empty list means all roles used defaults.
     models: Option<Vec<RoleModel>>,
     stages: Vec<Dependency>,
     shards: Vec<Dependency>,
     activities: Vec<Activity>,
     reviews: Vec<Review>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pull_request: Option<PullRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) github_source: Option<crate::github::Source>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) github_instructions: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) follow_up: Option<crate::delivery::FollowUp>,
     // Keep the original run, shard commits and agent reviews tied to their original base.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) rebase: Option<RebaseVerification>,
@@ -186,6 +201,8 @@ struct Dependency {
     title: String,
     requires: Vec<String>,
     mode: Option<String>,
+    #[serde(rename = "reviewRoles", default, skip_serializing_if = "Vec::is_empty")]
+    review_roles: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -207,10 +224,38 @@ struct Activity {
 }
 
 impl Trace {
+    pub(crate) fn for_launch(
+        item: Option<&crate::github::Reference>,
+        follow_up: Option<crate::delivery::FollowUp>,
+    ) -> Self {
+        Self {
+            follow_up,
+            github_source: item.map(|g| g.source.clone()),
+            github_instructions: item.map(|g| g.instructions.clone()),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn pr_findings(&self) -> impl Iterator<Item = &crate::ReviewFinding> {
+        self.reviews
+            .iter()
+            .filter(|review| review.shard == "branch" && review.round == 1)
+            .flat_map(|review| &review.verdict.findings)
+    }
+
     pub(crate) fn regression_checks(
         &self,
         shard: Option<&str>,
     ) -> Result<RegressionChecks, WorkflowDiagnostic> {
+        // The inherited tests already passed on the candidate. Replay them on the
+        // integrated result, without requiring a red test on that candidate.
+        if let Some(checks) = self.follow_up.as_ref().and_then(|f| f.regression.as_ref()) {
+            return Ok(if shard.is_none() {
+                checks.clone()
+            } else {
+                RegressionChecks::default()
+            });
+        }
         let scripts = self
             .activities
             .iter()
@@ -265,7 +310,7 @@ impl Trace {
         self.activities
             .iter_mut()
             .enumerate()
-            .filter(|(_, a)| a.end_ms.is_none() && !a.command.is_empty())
+            .filter(|(_, a)| a.end_ms.is_none())
             .map(|(index, a)| (index, &mut a.live))
     }
 }
@@ -415,6 +460,7 @@ impl StatusStore {
             }
         }
         let trace = Trace {
+            workflow_kind: workflow.kind,
             models: Some(models),
             stages: workflow
                 .stages
@@ -424,9 +470,10 @@ impl StatusStore {
                     title: s.name.clone(),
                     requires: s.requires.clone(),
                     mode: Some(s.mode.as_str().to_owned()),
+                    review_roles: Vec::new(),
                 })
                 .collect(),
-            ..Default::default()
+            ..Trace::for_launch(owner.github.as_deref(), owner.follow_up.clone())
         };
         owner.save(&status, &trace).map_err(diagnostic)?;
         Ok(Self {
@@ -470,8 +517,8 @@ impl StatusStore {
         shard: Option<&str>,
         round: usize,
         command: Vec<String>,
-    ) -> usize {
-        self.change(|status, trace| {
+    ) -> (usize, tempfile::TempPath) {
+        let index = self.change(|status, trace| {
             trace.activities.push(Activity {
                 stage: stage.to_owned(),
                 role: role.to_owned(),
@@ -485,19 +532,19 @@ impl StatusStore {
                 live: LivePreview::default(),
             });
             trace.activities.len() - 1
-        })
+        });
+        let path = self.owner.db.live_path(&self.owner.id, index);
+        (index, tempfile::TempPath::try_from_path(path).unwrap())
     }
 
     fn begin_agent(&self, req: &AgentTurnRequest<'_>) -> (usize, tempfile::TempPath) {
-        let index = self.begin(
+        self.begin(
             req.stage_name,
             &req.role.name,
             req.shard_id,
             req.round,
             req.command_args(),
-        );
-        let path = self.owner.db.live_path(&self.owner.id, index);
-        (index, tempfile::TempPath::try_from_path(path).unwrap())
+        )
     }
 
     fn end(&self, index: usize, passed: Option<bool>, response: Option<serde_json::Value>) {
@@ -512,15 +559,22 @@ impl StatusStore {
     pub async fn turn<T>(
         &self,
         req: &AgentTurnRequest<'_>,
-        run: impl AsyncFnOnce(&AgentTurnRequest<'_>, &Path) -> Result<T, AgentCallError>,
+        run: impl AsyncFnOnce(
+            &AgentTurnRequest<'_>,
+            &Path,
+            &mut AgentOutput,
+        ) -> Result<T, AgentCallError>,
         response: impl FnOnce(&T) -> Option<serde_json::Value>,
     ) -> Result<T, AgentCallError> {
         let (index, path) = self.begin_agent(req);
-        let result = run(req, &path).await;
+        let mut captured = AgentOutput::new(req);
+        let result = run(req, &path, &mut captured).await;
+        let mut response = result.as_ref().ok().and_then(response);
+        captured.attach(&mut response);
         self.end(
             index,
             (!matches!(result, Err(AgentCallError::Cancelled))).then_some(result.is_ok()),
-            result.as_ref().ok().and_then(response),
+            response,
         );
         result
     }
@@ -531,15 +585,33 @@ impl StatusStore {
         defaults: &WorkflowDefaults,
     ) -> Result<ResearchOutput, AgentCallError> {
         let (index, path) = self.begin_agent(req);
-        let result = crate::runtime::run_research_turn(req, &path, defaults).await;
+        let mut captured = AgentOutput::new(req);
+        let mut attempted_script = None;
+        let mut commands = CommandLog::new(req.secret_values, &path);
+        let result = crate::runtime::run_research_turn(
+            req,
+            &path,
+            &mut captured,
+            defaults,
+            &mut attempted_script,
+            &mut commands,
+        )
+        .await;
+        let mut response = result
+            .as_ref()
+            .ok()
+            .and_then(|out| serde_json::to_value(out).ok());
+        if let Some(script) = attempted_script {
+            response.get_or_insert_with(|| serde_json::json!({}))["attemptedScript"] =
+                script.into();
+        }
+        captured.attach(&mut response);
+        commands.attach(&mut response);
         self.end(
             index,
             (!matches!(result, Err(AgentCallError::Cancelled)))
                 .then_some(result.as_ref().is_ok_and(ResearchOutput::passed)),
-            result
-                .as_ref()
-                .ok()
-                .and_then(|out| serde_json::to_value(out).ok()),
+            response,
         );
         result
     }
@@ -549,14 +621,16 @@ impl StatusStore {
             VerifyTarget::Shard { shard_id, .. } => Some(*shard_id),
             _ => None,
         };
-        let index = self.begin(&req.stage.name, "verify", shard, round, vec![]);
+        let (index, path) = self.begin(&req.stage.name, "verify", shard, round, vec![]);
         let checks = self.inner.lock().unwrap().trace.regression_checks(shard);
-        let result = match checks {
-            Ok(checks) => run_verify_with_replay(req, &checks).await,
-            Err(d) => VerifyOutcome::RuntimeError(vec![d]),
+        let mut replay = ReplayResults::default();
+        replay.commands = CommandLog::new(&self.owner.secrets, &path);
+        let result = match &checks {
+            Ok(checks) => run_verify_with_replay(req, checks, &mut replay).await,
+            Err(d) => VerifyOutcome::RuntimeError(vec![d.clone()]),
         };
         // Keep each check's result even when a later integration attempt replaces the task summary.
-        let response = match &result {
+        let mut response = match &result {
             VerifyOutcome::Passed { summary } => Some(serde_json::json!({ "summary": summary })),
             VerifyOutcome::Failed { failures } => Some(serde_json::json!({ "failures": failures })),
             VerifyOutcome::GuardrailOrScopeViolation(diags)
@@ -566,6 +640,15 @@ impl StatusStore {
             }
             VerifyOutcome::Cancelled => None,
         };
+        if checks.is_ok_and(|c| !c.scripts.is_empty()) {
+            response.get_or_insert_with(|| serde_json::json!({}))["replay"] =
+                serde_json::json!(replay);
+        }
+        if !replay.scenarios.is_empty() {
+            response.get_or_insert_with(|| serde_json::json!({}))["scenarios"] =
+                serde_json::Value::Array(replay.scenarios);
+        }
+        replay.commands.attach(&mut response);
         self.end(
             index,
             (!matches!(result, VerifyOutcome::Cancelled))
@@ -575,17 +658,40 @@ impl StatusStore {
         result
     }
 
+    pub(crate) fn record_pull_request(&self, pr: &PullRequest) {
+        self.change(|_, trace| trace.pull_request = Some(pr.clone()));
+    }
+
+    // A rejected round's worktree can change or disappear before the review is opened.
+    // Keep one private snapshot per round, outside SQLite. Excerpts remain the fallback.
+    pub(crate) fn record_review_diff(&self, shard: &str, round: usize, diff: &str) {
+        if diff.is_empty() || !crate::delivery::patch_fits(diff.as_bytes()) {
+            return;
+        }
+        let patch = mask_secrets_and_controls(diff, &self.owner.secrets);
+        let path = self.owner.db.review_path(&self.owner.id, shard, round);
+        if crate::delivery::patch_fits(patch.as_bytes())
+            && let Ok(mut file) = tempfile::NamedTempFile::new_in(path.parent().unwrap())
+            && file.write_all(patch.as_bytes()).is_ok()
+        {
+            let _ = file.persist_noclobber(path);
+        }
+    }
+
     pub async fn review(
         &self,
         req: &AgentTurnRequest<'_>,
     ) -> Result<ReviewVerdict, AgentCallError> {
         let (index, path) = self.begin_agent(req);
-        let result = crate::runtime::run_review_turn(req, &path).await;
+        let mut captured = AgentOutput::new(req);
+        let result = crate::runtime::run_review_turn(req, &path, &mut captured).await;
+        let mut response = None;
+        captured.attach(&mut response);
         self.end(
             index,
             (!matches!(result, Err(AgentCallError::Cancelled)))
                 .then_some(result.as_ref().is_ok_and(ReviewVerdict::is_approved)),
-            None,
+            response,
         );
         if let Ok(verdict) = &result {
             let excerpts = verdict
@@ -593,7 +699,7 @@ impl StatusStore {
                 .iter()
                 .enumerate()
                 .map(|(i, f)| {
-                    if i >= 32 {
+                    if i >= 32 || f.side.as_deref() == Some("LEFT") {
                         return None;
                     }
                     excerpt(req.worktree_dir, &f.file, f.line?)
@@ -621,6 +727,7 @@ impl StatusStore {
                         title: shard.title.clone(),
                         requires: shard.requires.clone(),
                         mode: None,
+                        review_roles: shard.review_roles.clone(),
                     });
                     guard.shards.push(ShardProgress {
                         id: shard.id.clone(),

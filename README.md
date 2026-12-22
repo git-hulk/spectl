@@ -56,7 +56,9 @@ spectl run --profile local --all --jobs 4
 
 ##### Follow a multi-agent workflow
 
-Run `spectl workflow web` in a trusted Git checkout and open the local URL printed in your terminal. If the checkout has no `workflows.yaml`, run `spectl workflow init` first. Review the roles, checks and per-role instructions in `.agents/skills/spectl-<role>/SKILL.md`. Commit `workflows.yaml` and `.agents/skills/spectl-*` along with the code the agents need.
+In a trusted Git checkout, commit the code the agents need. If the checkout has no `workflows.yaml`, run `spectl workflow init`. Review the roles, checks and per-role instructions in `.agents/skills/spectl-<role>/SKILL.md`. You can run the freshly generated workflow immediately with `spectl workflow run --goal "…"` or `spectl workflow web`. Open the local URL printed by the web command.
+
+When the base commit has no workflow file, the runner accepts the unchanged output of `spectl workflow init` as local input. The generated files stay out of the task's changes. Commit customized workflows with their role skills before running them. CLI `--commit` and merging into the checked-out branch still require a clean checkout.
 
 The [workflow workbench](docs/design/workflow-web.md) shares local SQLite history with `spectl workflow run` and `spectl workflow status`. Web tasks retain the reviewed commit until you confirm a local fast-forward in **Changes**. CLI tasks keep their existing patch and `--commit` behavior.
 
@@ -72,6 +74,20 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
+
+##### Develop the workflow workbench
+
+Cargo embeds the checked-in [Vite build](web/dist). Only frontend development requires Node.js and npm. To use hot reload, start `cargo run -p spectl-cli -- workflow web --port 8787` in one terminal. In another, run the following from the repository root using Node.js 24.
+
+```bash
+cd web
+npm ci
+npm run dev
+```
+
+Open the URL printed by spectl with port `8787` changed to `5173`. Keep the `#` and token. Vite proxies API requests to the local Rust service.
+
+After editing the frontend, run `npm test` and `npm run build` in `web/`. Commit `web/dist` with the source changes. Rebuild the CLI with `cargo build -p spectl-cli` to embed the updated workbench.
 
 ## Documentation
 

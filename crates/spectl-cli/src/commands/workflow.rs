@@ -175,6 +175,8 @@ fn write_missing_skills(base_dir: &Path, skills: &[(String, &str)]) -> anyhow::R
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkflowListItem<'a> {
     name: &'a str,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
     is_default: bool,
     stages: Vec<StageListItem<'a>>,
 }
@@ -241,6 +243,7 @@ pub(crate) fn workflow_items(
                 .collect();
             WorkflowListItem {
                 name: &wf.name,
+                kind: wf.kind.map(|kind| kind.as_str()),
                 is_default,
                 stages,
             }
@@ -273,7 +276,8 @@ fn execute_workflow_list(workflows_path: &Path, format: TextOrJsonFormat) -> i32
         TextOrJsonFormat::Console => {
             for item in &items {
                 let badge = if item.is_default { " [default]" } else { "" };
-                println!("{}{badge}", item.name);
+                let kind = item.kind.map(|s| format!(" type={s}")).unwrap_or_default();
+                println!("{}{badge}{kind}", item.name);
                 for st in &item.stages {
                     let req_display = if st.requires.is_empty() {
                         "-".to_string()

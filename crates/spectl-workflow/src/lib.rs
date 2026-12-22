@@ -3,12 +3,14 @@
 pub mod compiler;
 pub mod delivery;
 pub mod error;
+pub mod github;
 mod glob;
 pub mod guardrail;
 pub mod init;
 pub mod model;
 pub mod orchestrator;
 pub mod plan;
+pub mod pull_request;
 pub mod runtime;
 pub mod sandbox;
 mod schema;
@@ -24,7 +26,7 @@ pub use guardrail::{
 pub use init::scaffold_workflows_yaml;
 pub use model::{
     CompiledStage, CompiledWorkflow, CompiledWorkflows, ExecutionMode, RoleSpec, RuntimeKind,
-    StageKind, StageRoleBinding, WorkflowDefaults,
+    StageKind, StageRoleBinding, WorkflowDefaults, WorkflowKind,
 };
 pub use orchestrator::{WorkflowRunOptions, run_workflow};
 pub use plan::{CompiledFlowPlan, FlowDesign, PlanValidationContext, ShardPlan, compile_flow_plan};

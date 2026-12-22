@@ -1,0 +1,21 @@
+{
+  "name": "spectl-workbench",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "diff2html": "3.8.17",
+    "dompurify": "3.5.2",
+    "highlight.js": "11.12.0",
+    "marked": "18.4.2",
+    "prism-themes": "1.9.0",
+    "prismjs": "1.30.0"
+  },
+  "devDependencies": {
+    "vite": "8.4.5"
+  }
+}

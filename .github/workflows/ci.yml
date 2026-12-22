@@ -9,6 +9,28 @@ permissions:
   contents: read
 
 jobs:
+  verify-workbench:
+    name: Test and rebuild the workflow workbench
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Verify embedded assets match the frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm test
+          npm run build
+          if [ -n "$(git status --porcelain -- dist)" ]; then
+            git status --short -- dist
+            echo "Run npm --prefix web run build and commit web/dist."
+            exit 1
+          fi
+
   verify-engine:
     name: Format, Lint & Acceptance Matrix
     runs-on: ubuntu-latest

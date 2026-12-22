@@ -146,6 +146,15 @@
     "workflowStages": {
       "type": "object",
       "minProperties": 1,
+      "properties": {
+        "type": {
+          "if": { "type": "object" },
+          "then": { "$ref": "#/$defs/stageSpec" },
+          "else": { "enum": ["feature", "fixes", "code-review"] }
+        }
+      },
+      "if": { "required": ["type"], "properties": { "type": { "type": "string" } } },
+      "then": { "minProperties": 2 },
       "propertyNames": { "pattern": "^[a-zA-Z0-9_-]+$" },
       "additionalProperties": { "$ref": "#/$defs/stageSpec" }
     }

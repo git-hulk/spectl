@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { githubLink, suggestWorkflow } from '../src/github.js'
+import { interval } from '../src/graph.js'
+import { current, isBugFix, makeLanes, state, workflowType } from '../src/lanes.js'
+import Prism from '../src/prism.js'
+import { syncReviewFindings } from '../src/ui.js'
+import { commentList, feedbackRequest } from '../src/feedback.js'
+
+test('a follow-up keeps both sides of a line and sends only nonempty drafts', () => {
+  const task = { runId: 'first', workflowType: 'build', branch: 'topic', baseGitSha: 'base', trace: {} }
+  const left = { path: 'src/old', line: 3, side: 'LEFT', body: 'Restore <this>' }
+  const right = { path: 'src/new', line: 3, side: 'RIGHT', body: 'Change this' }
+  const draft = { candidateSha: 'reviewed', message: '   ', comments: new Map([
+    [0, left], [1, right], [2, { ...right, line: 4, body: ' ' }],
+  ]) }
+  const request = feedbackRequest(task, draft, 'digest')
+  assert.deepEqual(request, {
+    branch: 'topic', baseSha: 'base', workflow: 'build', workflowDigest: 'digest', goal: '',
+    followUp: { runId: 'first', candidateSha: 'reviewed', comments: [left, right] },
+  })
+  const html = commentList(request.followUp.comments)
+  assert.match(html, /src\/old:3 \(old\)/)
+  assert.match(html, /Restore &lt;this&gt;/)
+  assert.match(html, /src\/new:3/)
+  draft.message = '  Keep the interface  '
+  assert.equal(feedbackRequest(task, draft, 'digest').goal, 'Keep the interface')
+})
+
+test('message-only follow-ups use the cumulative delivery base, including after rebase', () => {
+  const task = { runId: 'next', workflowType: 'fixes', branch: 'main', baseGitSha: 'first',
+    trace: { followUp: { baseSha: 'base' } } }
+  const draft = { candidateSha: 'second', message: 'Add coverage', comments: new Map() }
+  const request = feedbackRequest(task, draft, 'digest')
+  assert.equal(request.baseSha, 'base')
+  assert.equal(request.goal, 'Add coverage')
+  assert.deepEqual(request.followUp, { runId: 'next', candidateSha: 'second', comments: [] })
+  task.trace.rebase = { baseSha: 'rebased' }
+  assert.equal(feedbackRequest(task, draft, 'digest').baseSha, 'rebased')
+})
+
+test('GitHub comments default to P0–P2 and keep manual changes to those defaults', () => {
+  const diff = { choices: new Map(), anchors: new Map() }
+  const boxes = () => ['P0', 'P1', 'P2', 'P3'].map((severity, i) => ({
+    dataset: { finding: String(i), severity },
+  }))
+  const indices = (changed) => syncReviewFindings(diff, boxes(), changed).map((f) => f.index)
+  assert.deepEqual(indices(), [0, 1, 2])
+  assert.deepEqual(indices({ ...boxes()[1], checked: false }), [0, 2])
+  assert.deepEqual(indices({ ...boxes()[3], checked: true }), [0, 2, 3])
+  assert.deepEqual(indices(), [0, 2, 3])
+})
+
+test('GitHub comment selections survive a new diff render and exclude posted findings', () => {
+  const inline = { path: 'parser.go', side: 'RIGHT' }
+  const diff = { choices: new Map(), anchors: new Map([[2, inline]]) }
+  const box = (index, checked = false) => ({ dataset: { finding: String(index), severity: 'P3' }, checked })
+  const boxes = [box(2), box(0)]
+  assert.deepEqual(syncReviewFindings(diff, boxes), [])
+  assert.deepEqual(syncReviewFindings(diff, boxes, box(2, true)), [{ index: 2, inline }])
+  assert.equal(boxes[0].checked, true)
+  const restored = [box(2), box(0)]
+  assert.deepEqual(syncReviewFindings(diff, restored), [{ index: 2, inline }])
+  assert.equal(restored[0].checked, true)
+  assert.deepEqual(syncReviewFindings(diff, [box(0)], box(0, true)), [{ index: 0, inline: undefined }])
+  assert.deepEqual(syncReviewFindings(diff, [box(0)], box(0, false)), [])
+})
+
+test('declared workflow types control tabs independently of the selected name', () => {
+  const full = ['graph', 'timeline', 'review', 'changes']
+  const review = ['graph', 'timeline', 'review']
+  assert.deepEqual(workflowType('audit', 'code-review').tabs, review)
+  assert.equal(workflowType('audit', 'code-review').label, 'audit (Code Review)')
+  assert.equal(workflowType('code-review', 'code-review').label, 'Code Review')
+  assert.deepEqual(workflowType('code-review', 'feature', [{ kind: 'review' }]).tabs, full)
+  assert.deepEqual(workflowType('code-review', undefined, [{ kind: 'implement' }]).tabs, full)
+  assert.deepEqual(workflowType('legacy', undefined, [{ kind: 'review' }]).tabs, review)
+  assert.equal(workflowType('custom').label, 'custom')
+})
+
+test('a blocking code review awaits fixes while execution and verification failures stay failed', () => {
+  const summary = { hostState: 'finished', workflowType: 'audit', state: 'FAST_FAIL', reviewState: 'FAST_FAIL' }
+  const task = {
+    hostState: 'finished', state: 'FAST_FAIL', workflow: workflowType('audit', 'code-review'),
+    stages: [{ name: 'review', kind: 'review', state: 'FAST_FAIL', roles: [{ name: 'design' }, { name: 'correctness' }] }],
+    shards: [{ id: 'branch', round: 1, state: 'FAST_FAIL', rounds: [{ round: 1, state: 'FAST_FAIL' }] }],
+    trace: {
+      stages: [], shards: [],
+      reviews: [{ shard: 'branch', round: 1, role: 'correctness' }],
+      activities: [
+        { stage: 'review', shard: 'branch', round: 1, role: 'correctness', passed: false },
+        { stage: 'review', shard: 'branch', round: 1, role: 'design', passed: true },
+      ],
+    },
+  }
+  assert.deepEqual(state(summary), ['Awaiting fixes and re-review', 'changes', 'comment'])
+  assert.deepEqual(state(task), state(summary))
+  const lanes = makeLanes(task)
+  assert.equal(current(lanes)[1].role, 'correctness')
+  assert.equal(lanes[0].status[2], 'check')
+  assert.equal(lanes[1].status[2], 'comment')
+  assert.equal(makeLanes({ ...task, hostState: 'running', state: 'RUNNING' })[1].status[2], 'comment')
+  assert.equal(state({ ...summary, state: 'ERROR', reviewState: 'REJECTED' })[0], 'Failed')
+  assert.equal(state({ ...summary, reviewState: 'PENDING' })[0], 'Failed')
+})
+
+test('Bug Fixer uses round history for one shard, with stage fallback for older runs', () => {
+  const task = { stages: [{ kind: 'implement' }, { kind: 'verify' }], shards: [{}] }
+  const fix = workflowType('patch', 'fixes')
+  assert.equal(fix.label, 'patch (Bug Fixer)')
+  assert.equal(isBugFix({ ...task, workflow: fix }), true)
+  assert.equal(isBugFix({ ...task, workflow: fix, shards: [] }), false)
+  assert.equal(isBugFix({ ...task, workflow: workflowType('fixes', 'feature') }), false)
+  task.stages.unshift({ name: 'reproduce', kind: 'research' })
+  assert.equal(isBugFix({ ...task, workflow: workflowType('legacy', undefined, task.stages) }), true)
+  assert.equal(isBugFix({ ...task, workflow: workflowType('patch', 'feature', task.stages) }), false)
+  task.stages.push({ kind: 'review' })
+  assert.equal(isBugFix({ ...task, workflow: fix }), false)
+})
+
+test('graph and timeline keep a selected activity while another role is running', () => {
+  const task = {
+    start: new Date(2026, 0, 1, 10),
+    at: 4,
+    hostState: 'running',
+    stages: [
+      { name: 'research', kind: 'research', roles: [{ name: 'codebase' }, { name: 'contracts' }] },
+      { name: 'design', kind: 'design', roles: [{ name: 'planner' }] },
+    ],
+    shards: [],
+    trace: {
+      stages: [{ id: 'research', mode: 'parallel' }],
+      activities: [
+        { stage: 'research', role: 'codebase', startMs: 0, endMs: 1200, passed: true },
+        { stage: 'research', role: 'contracts', startMs: 500 },
+      ],
+    },
+  }
+  const lanes = makeLanes(task)
+  assert.deepEqual(lanes[2].parents, lanes.slice(0, 2))
+  const [, live] = current(lanes)
+  assert.equal(live.role, 'contracts')
+  assert.equal(interval(task, live), '10:00:00.5 – 10:00:04.0')
+  const [, selected] = current(lanes, lanes[0].last.key)
+  assert.equal(selected.role, 'codebase')
+  assert.equal(interval(task, selected), '10:00:00.0 – 10:00:01.2')
+})
+
+test('Prism loads the workbench grammars and highlights only on request', () => {
+  assert.equal(Prism.manual, true)
+  for (const name of ['bash', 'console', 'log', 'json', 'diff', 'markdown', 'rs', 'tsx']) {
+    assert.ok(Prism.languages[name], name)
+  }
+  assert.match(Prism.highlight('fn main() {}', Prism.languages.rs, 'rs'), /class="token keyword">fn</)
+})
+
+test('GitHub links keep surrounding instructions and normalize copied tabs and anchors', () => {
+  const url = 'https://github.com/acme/widgets/pull/42'
+  for (const suffix of ['/files?diff=split#r123', '/commits/abc', '/', '#discussion_r7']) {
+    assert.deepEqual(githubLink('Check parsing\n' + url + suffix), {
+      url, repo: 'acme/widgets', number: '42', pr: true, instructions: 'Check parsing',
+    })
+  }
+  const issue = githubLink('https://github.com/a/b.js/issues/7#issuecomment-1 保持兼容')
+  assert.equal(issue.url, 'https://github.com/a/b.js/issues/7')
+  assert.equal(issue.instructions, '保持兼容')
+  for (const input of ['text', url + 'abc', url.replace('42', '0'), url.replace('.com', '.com.other'), url.replace('acme', '..')])
+    assert.equal(githubLink(input), null)
+})
+
+test('recommend only available workflows, including custom names and legacy review stages', () => {
+  const audit = { name: 'audit', type: 'code-review', stages: [{ kind: 'review' }] }
+  const feature = { name: 'build', type: 'feature', stages: [{ kind: 'implement' }] }
+  const fixes = { name: 'patch', type: 'fixes', stages: [{ kind: 'implement' }] }
+  const flows = [feature, audit, fixes]
+  assert.equal(suggestWorkflow(flows, true), audit)
+  assert.equal(suggestWorkflow(flows, false, ['Bug']), fixes)
+  assert.equal(suggestWorkflow(flows, false, ['enhancement']), feature)
+  assert.equal(suggestWorkflow(flows, false, ['docs']), undefined)
+  assert.equal(suggestWorkflow([feature], true), undefined)
+  assert.equal(suggestWorkflow([feature], false, ['bug']), undefined)
+  assert.equal(suggestWorkflow([{ ...audit, type: undefined }], true)?.name, 'audit')
+})

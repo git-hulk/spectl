@@ -33,6 +33,7 @@ roles:
 
 workflows:
   feature:
+    type: feature
     research:
       mode: parallel
       requires: []
@@ -60,6 +61,7 @@ workflows:
       roles: [design, correctness, security]
 
   fixes:
+    type: fixes
     reproduce:
       kind: research
       requires: []
@@ -78,6 +80,7 @@ workflows:
             run: "cargo test --workspace --locked"
 
   code-review:
+    type: code-review
     review:
       mode: parallel
       requires: []

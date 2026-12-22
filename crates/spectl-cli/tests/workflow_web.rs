@@ -19,6 +19,7 @@ roles:
         case "$(cat)" in
           *slow*)
             echo "Reading files $OPENAI_API_KEY" >&2
+            sleep 0.1
             printf '{"summary":"Started'
             sleep 30
             echo ' and done"}'
@@ -33,11 +34,13 @@ roles:
         request="$(cat)"
         echo "$request" | grep -q '"model":"coder-v1"' || exit 1
         case "$request" in *'"round":1'*) echo first ;; *) echo revised ;; esac > src/data
+        cat src/data >&2
         printf '{"summary":"Updated data","assumptions":["%s"],"selfVerified":true}' "$(cat src/data)"
   reviewer:
     command:
       run: |
         cat >/dev/null
+        cat src/data >&2
         if grep -q first src/data; then
           echo '{"approved":false,"findings":[{"severity":"P1","title":"Retry","file":"src/data","line":1,"detail":"Revise the change"}],"verificationNote":"Missing fix"}'
         else
@@ -98,7 +101,10 @@ impl Drop for Server {
 }
 impl Server {
     fn new(root: &Path) -> Self {
-        let mut child = cli(root).arg("web").stdout(Stdio::piped()).spawn().unwrap();
+        Self::start(cli(root))
+    }
+    fn start(mut command: Command) -> Self {
+        let mut child = command.arg("web").stdout(Stdio::piped()).spawn().unwrap();
         let mut url = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut url)
@@ -113,13 +119,22 @@ impl Server {
         }
     }
     async fn request(&self, path: &str, body: Option<&Value>, expected: StatusCode) -> Value {
+        self.keyed_request(path, body, expected, "test").await
+    }
+    async fn keyed_request(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        expected: StatusCode,
+        key: &str,
+    ) -> Value {
         let url = format!("{}/api/v1/{path}", self.origin);
         let req = match body {
             Some(data) => self
                 .client
                 .post(url)
                 .header("Origin", &self.origin)
-                .header("Idempotency-Key", "test")
+                .header("Idempotency-Key", key)
                 .header("Content-Type", "application/json")
                 .body(data.to_string()),
             None => self.client.get(url),
@@ -151,19 +166,336 @@ impl Server {
     }
 }
 
-fn repo(temp: &tempfile::TempDir) -> std::path::PathBuf {
+fn init_repo(temp: &tempfile::TempDir) -> std::path::PathBuf {
     let root = &temp.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
     git(root, &["init", "-b", "main"]);
     git(root, &["config", "user.name", "test"]);
     git(root, &["config", "user.email", "test@local"]);
+    fs::write(root.join("src/data"), "initial\n").unwrap();
+    root.clone()
+}
+
+fn repo(temp: &tempfile::TempDir) -> std::path::PathBuf {
+    let root = &init_repo(temp);
     assert!(cli(root).arg("init").output().unwrap().status.success());
     assert!(cli(root).arg("list").output().unwrap().status.success());
     fs::write(root.join("workflows.yaml"), WORKFLOW).unwrap();
-    fs::write(root.join("src/data"), "initial\n").unwrap();
     git(root, &["add", "."]);
     git(root, &["commit", "-m", "initial"]);
     root.clone()
+}
+
+#[test]
+fn workflow_type_is_optional_and_does_not_count_as_a_stage() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let list = |body: &str| {
+        fs::write(
+            root.join("workflows.yaml"),
+            format!("apiVersion: spectl/v1alpha1\nkind: Workflows\nworkflows:\n  audit:\n{body}"),
+        )
+        .unwrap();
+        cli(root)
+            .args(["list", "--format", "json"])
+            .output()
+            .unwrap()
+    };
+    let legacy = list("    type: {kind: review, roles: [a: {}]}");
+    assert!(legacy.status.success(), "{legacy:?}");
+    let workflows: Value = serde_json::from_slice(&legacy.stdout).unwrap();
+    assert!(workflows[0].get("type").is_none());
+    assert_eq!(workflows[0]["stages"][0]["name"], "type");
+    for body in [
+        "    type: code-review",
+        "    type: unknown\n    review: {roles: [a: {}]}",
+        "    type: code-review\n    review: {roles: [a: {}], requires: [type]}",
+    ] {
+        let result = list(body);
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+    }
+}
+
+#[tokio::test]
+async fn custom_workflow_keeps_its_name_and_recorded_type() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    git(root, &["switch", "-c", "topic"]);
+    let path = root.join("workflows.yaml");
+    let config =
+        format!("{WORKFLOW}  audit:\n    type: code-review\n    review: {{roles: [reviewer]}}\n");
+    fs::write(&path, &config).unwrap();
+    git(root, &["commit", "-am", "Add a review workflow"]);
+    let server = Server::new(root);
+    let ws = server.get("workspace").await;
+    let audit = &ws["workflows"][0];
+    assert_eq!(audit["name"], "audit", "{ws}");
+    assert_eq!(audit["type"], "code-review");
+    assert_eq!(audit["stages"].as_array().unwrap().len(), 1);
+    let launch = json!({"workflow":"audit","goal":"Check config","branch":"topic",
+        "baseSha":ws["baseSha"],"workflowDigest":ws["workflowDigest"]});
+    let started = server.post("runs", &launch).await;
+    let id = started["runId"].as_str().unwrap();
+    let task = server.wait(id).await;
+    assert_eq!(task["status"]["state"], "PASSED", "{task}");
+    assert_eq!(task["status"]["workflowType"], "audit");
+    fs::write(&path, config.replace("type: code-review", "type: feature")).unwrap();
+    assert_eq!(
+        server.get("workspace").await["workflows"][0]["type"],
+        "feature"
+    );
+    let runs = server.get("runs").await;
+    assert_eq!(runs[0]["workflowKind"], "code-review");
+    assert_eq!(runs[0]["reviewState"], task["status"]["stages"][0]["state"]);
+    let saved = server.get(&format!("runs/{id}")).await;
+    assert_eq!(saved["trace"]["workflowKind"], "code-review");
+}
+
+fn with_gh(root: &Path, script: &str) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = root.parent().unwrap();
+    let gh = dir.join("gh");
+    fs::write(&gh, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = cli(root);
+    cmd.env(
+        "PATH",
+        format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+    )
+    .env("GIT_ALLOW_PROTOCOL", "file");
+    cmd
+}
+
+#[tokio::test]
+async fn github_issue_is_reference_material_even_without_instructions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let config = WORKFLOW.replace(
+        "case \"$(cat)\" in",
+        r#"input="$(cat)"
+        case "$input" in *'"body":"Steps to reproduce"'*) ;; *) exit 1 ;; esac
+        case "$input" in *'"goal":"Address the linked GitHub issue."'*) ;; *) exit 1 ;; esac
+        case "$input" in"#,
+    );
+    fs::write(root.join("workflows.yaml"), config).unwrap();
+    git(root, &["commit", "-am", "Check issue context"]);
+    let server = Server::start(with_gh(
+        root,
+        r#"
+        test "$*" = 'api --hostname github.com repos/acme/widgets/issues/17' || exit 1
+        echo '{"title":"Cannot save","state":"open","body":"Steps to reproduce","labels":[{"name":"bug"}],"comments":3}'
+    "#,
+    ));
+    let url = "https://github.com/acme/widgets/issues/17";
+    let preview = server
+        .post(
+            "github-preview",
+            &json!({"url":format!("{url}#issuecomment-2")}),
+        )
+        .await;
+    assert_eq!(
+        preview["source"],
+        json!({"type":"github-issue","url":url,"title":"Cannot save"})
+    );
+    assert_eq!(preview["labels"], json!(["bug"]));
+    assert_eq!(preview["comments"], 3);
+    assert!(!preview.to_string().contains("Steps to reproduce"));
+    let ws = server.get("workspace").await;
+    let launch = json!({"workflow":"feature","goal":"","source":preview["source"],"branch":"main",
+        "baseSha":ws["baseSha"],"workflowDigest":ws["workflowDigest"]});
+    let gh = temp.path().join("gh");
+    let script = fs::read(&gh).unwrap();
+    fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
+    let failure = server
+        .request("runs", Some(&launch), StatusCode::CONFLICT)
+        .await;
+    assert!(failure["error"].as_str().unwrap().contains("Cannot read"));
+    assert_eq!(server.get("runs").await, json!([]));
+    fs::write(&gh, script).unwrap();
+    let started = server.post("runs", &launch).await;
+    let task = server.wait(started["runId"].as_str().unwrap()).await;
+    assert_eq!(task["status"]["state"], "PASSED", "{task}");
+    assert_eq!(task["status"]["goal"], "Cannot save");
+    assert_eq!(server.get("runs").await[0]["goal"], "Cannot save");
+    assert_eq!(task["trace"]["githubSource"], preview["source"]);
+    assert_eq!(
+        server.get("runs").await[0]["githubSource"],
+        preview["source"]
+    );
+    assert!(task["trace"]["pullRequest"].is_null());
+    assert!(!task.to_string().contains("Steps to reproduce"));
+    fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
+    assert_eq!(server.post("runs", &launch).await, started);
+    let mut other = launch.clone();
+    other["source"]["url"] = json!("https://github.com/acme/widgets/issues/18");
+    let conflict = server
+        .request("runs", Some(&other), StatusCode::CONFLICT)
+        .await;
+    assert!(
+        conflict["error"]
+            .as_str()
+            .unwrap()
+            .contains("different inputs")
+    );
+    for url in [
+        "https://github.com.evil/acme/widgets/issues/17",
+        "https://github.com/a/../pull/3",
+        "https://github.com/acme/widgets/issues/0",
+    ] {
+        server
+            .request(
+                "github-preview",
+                Some(&json!({"url":url})),
+                StatusCode::CONFLICT,
+            )
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn stale_preview_and_failed_pr_fetch_leave_no_task() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let base = git(root, &["rev-parse", "HEAD"]);
+    let head = "a".repeat(40);
+    let details = json!({"baseRefOid":base,"headRefOid":head,"state":"OPEN","title":"Change data",
+        "baseRefName":"main","headRefName":"topic","additions":1,"deletions":0,"changedFiles":1});
+    let server = Server::start(with_gh(root, &format!("echo '{details}'")));
+    let ws = server.get("workspace").await;
+    let url = "https://github.com/acme/widgets/pull/17";
+    let preview = server.post("github-preview", &json!({"url":url})).await;
+    let mut launch = json!({"workflow":"feature","goal":"","source":preview["source"],"branch":"main",
+        "baseSha":ws["baseSha"],"workflowDigest":ws["workflowDigest"]});
+    launch["source"]["headRefOid"] = json!("b".repeat(40));
+    let error = server
+        .request("runs", Some(&launch), StatusCode::CONFLICT)
+        .await;
+    assert!(error["error"].as_str().unwrap().contains("preview"));
+    assert_eq!(server.get("runs").await, json!([]));
+    let config =
+        format!("{WORKFLOW}  audit:\n    type: code-review\n    review: {{roles: [reviewer]}}\n");
+    fs::write(root.join("workflows.yaml"), config).unwrap();
+    git(root, &["commit", "-am", "Add review"]);
+    let ws = server.get("workspace").await;
+    let launch = json!({"workflow":"audit","goal":"Check data","source":preview["source"],"branch":"main",
+        "baseSha":ws["baseSha"],"workflowDigest":ws["workflowDigest"]});
+    let error = server
+        .request("runs", Some(&launch), StatusCode::CONFLICT)
+        .await;
+    assert!(error["error"].as_str().unwrap().contains("Cannot fetch"));
+    assert_eq!(server.get("runs").await, json!([]));
+}
+
+#[tokio::test]
+async fn code_review_checks_out_the_pull_request_without_changing_the_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let remote = &repo(&temp);
+    fs::write(
+        remote.join("workflows.yaml"),
+        r#"apiVersion: spectl/v1alpha1
+kind: Workflows
+defaults: { runtime: custom }
+roles:
+  reviewer:
+    command:
+      run: |
+        test "$(cat src/data)" = proposed || exit 1
+        input="$(cat)"
+        case "$input" in
+          *'"github":'*) echo "$input" | grep -q '"goal":"Focus on parsing"' || exit 1 ;;
+        esac
+        case "$input" in
+          *base-only*|*initial*) exit 1 ;;
+          *-shared*+proposed*) echo '{"approved":true,"findings":[],"verificationNote":"Checked PR"}' ;;
+          *) exit 1 ;;
+        esac
+workflows:
+  code-review:
+    review: { requires: [], roles: [reviewer] }
+"#,
+    )
+    .unwrap();
+    git(remote, &["commit", "-am", "Configure code review"]);
+    git(remote, &["clone", "--no-local", ".", "../checkout"]);
+    let root = &temp.path().join("checkout");
+    fs::write(remote.join("src/data"), "shared\n").unwrap();
+    git(remote, &["commit", "-am", "shared"]);
+    git(remote, &["switch", "-c", "release"]);
+    fs::write(remote.join("src/data"), "base-only\n").unwrap();
+    git(remote, &["commit", "-am", "advance base"]);
+    let base = git(remote, &["rev-parse", "HEAD"]);
+    git(remote, &["switch", "-c", "topic", "HEAD~1"]);
+    fs::write(remote.join("src/data"), "proposed\n").unwrap();
+    git(remote, &["commit", "-am", "proposed"]);
+    let head = git(remote, &["rev-parse", "HEAD"]);
+
+    let response = json!({"baseRefOid":base,"headRefOid":head,"state":"OPEN","title":"Improve parser",
+        "body":"PR details","baseRefName":"release","headRefName":"topic","additions":1,"deletions":1,"changedFiles":1});
+    let script = format!(
+        r#"
+        case "$1" in
+          pr) echo '{response}' ;;
+          api) cat >/dev/null; echo '{{"state":"APPROVED","id":45,"commit_id":"{head}"}}' ;;
+          *) exit 1 ;;
+        esac"#
+    );
+    git(
+        root,
+        &[
+            "config",
+            &format!("url.file://{}.insteadOf", remote.display()),
+            "https://x-access-token@github.com/AfterShip/clickhouse-sql-parser.git",
+        ],
+    );
+    fs::write(root.join("src/data"), "staged\n").unwrap();
+    git(root, &["add", "src/data"]);
+    fs::write(root.join("src/data"), "local\n").unwrap();
+    let refs = git(root, &["show-ref", "--head"]);
+    let worktrees = git(root, &["worktree", "list", "--porcelain"]);
+    let output = with_gh(root, &script)
+        .args([
+            "run",
+            "--type",
+            "code-review",
+            "--goal",
+            "https://github.com/AfterShip/clickhouse-sql-parser/pull/373",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let server = Server::start(with_gh(root, &script));
+    let url = "https://github.com/AfterShip/clickhouse-sql-parser/pull/373";
+    let preview = server
+        .post(
+            "github-preview",
+            &json!({"url":format!("{url}/files?diff=split")}),
+        )
+        .await;
+    assert_eq!(preview["source"]["url"], url);
+    assert_eq!(preview["source"]["headRefOid"], head);
+    assert_eq!(preview["changedFiles"], 1);
+    let ws = server.get("workspace").await;
+    let launch = json!({"workflow":"code-review","goal":"Focus on parsing","source":preview["source"],
+        "branch":"main","baseSha":ws["baseSha"],"workflowDigest":ws["workflowDigest"]});
+    let started = server.post("runs", &launch).await;
+    let id = started["runId"].as_str().unwrap();
+    let task = server.wait(id).await;
+    assert_eq!(task["status"]["state"], "PASSED", "{task}");
+    assert_eq!(task["status"]["goal"], "Improve parser");
+    assert_eq!(task["trace"]["githubInstructions"], "Focus on parsing");
+    assert_eq!(task["trace"]["pullRequest"]["url"], url);
+    let result = server.post(&format!("runs/{id}/github-reviews"), &json!({
+        "revision":task["revision"], "headRefOid":head, "event":"APPROVE", "body":"", "findings":[]
+    })).await;
+    assert_eq!(result["reviewId"], 45);
+    assert_eq!(git(root, &["show-ref", "--head"]), refs);
+    assert_eq!(git(root, &["worktree", "list", "--porcelain"]), worktrees);
+    assert_eq!(git(root, &["show", ":src/data"]), "staged");
+    assert_eq!(
+        fs::read_to_string(root.join("src/data")).unwrap(),
+        "local\n"
+    );
 }
 
 #[tokio::test]
@@ -183,11 +515,14 @@ async fn fixes_requires_reproduction_before_research_and_implementation() {
         .unwrap()
         .to_serde_json();
     let fixes = &workflow["workflows"]["fixes"];
+    assert_eq!(workflow["workflows"]["feature"]["type"], "feature");
+    assert_eq!(workflow["workflows"]["code-review"]["type"], "code-review");
+    assert_eq!(fixes["type"], "fixes");
     assert_eq!(fixes["reproduce"]["requires"], json!([]));
     assert_eq!(fixes["research"]["requires"], json!(["reproduce"]));
     assert_eq!(fixes["implement"]["requires"], json!(["research"]));
     assert_eq!(fixes["verify"]["requires"], json!(["implement"]));
-    assert_eq!(fixes.as_object().unwrap().len(), 4);
+    assert_eq!(fixes.as_object().unwrap().len(), 5);
 
     workflow["roles"]["codebase"]["command"] = json!({"run": r#"
         grep -q 'Observed stale data' && echo '{"summary":"Missing update"}'
@@ -336,6 +671,39 @@ async fn fixes_requires_reproduction_before_research_and_implementation() {
     }
     assert_eq!(rounds[2]["state"], "PASSED");
     assert!(root.join("src/test_data.sh").is_file());
+    let server = Server::new(root);
+    let stopped = server
+        .get(&format!(
+            "runs/{}",
+            not_reproduced["runId"].as_str().unwrap()
+        ))
+        .await;
+    let attempt = &stopped["trace"]["activities"][0]["response"];
+    assert_eq!(attempt["attemptedScript"], "true");
+    assert_eq!(attempt["reproduced"], false);
+    assert!(attempt.get("regressionScript").is_none());
+    assert_eq!(attempt["commands"][0]["exitCode"], 0);
+    assert_eq!(attempt["commands"][0]["stdout"], "");
+    assert_eq!(attempt["commands"][0]["stderr"], "");
+    for (run, before, after) in [
+        (&ineffective, "passed", None),
+        (&broken_test, "error", None),
+        (&still_red, "failed", Some("failed")),
+        (&status, "failed", Some("passed")),
+    ] {
+        let task = server
+            .get(&format!("runs/{}", run["runId"].as_str().unwrap()))
+            .await;
+        let verify = task["trace"]["activities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["stage"] == "verify" && a["shard"].is_string())
+            .unwrap();
+        let replay = &verify["response"]["replay"];
+        assert_eq!(replay["beforeFix"][0]["status"], before);
+        assert_eq!(replay["afterFix"][0]["status"].as_str(), after);
+    }
     for (summary, evidence) in [
         (
             &rounds[2]["verifySummary"],
@@ -363,14 +731,14 @@ async fn fixes_retries_verification_with_feedback_within_one_round_limit() {
         "defaults":{"runtime":"custom","shardEnv":{"SHARD":"${SHARD_ID}"}},
         "roles":{
             "reproducer":{"command":{"run":r#"
-                echo '{"summary":"Stale data","reproduced":true,"regressionScript":"grep -qx fixed src/data"}'
+                echo '{"summary":"Stale data","reproduced":true,"regressionScript":"cat src/data; echo checking >&2; grep -qx fixed src/data"}'
             "#}},
             "researcher":{"command":{"run":r#"echo '{"summary":"Missing update"}'"#}},
             "developer":{"writablePaths":["src/**"],"command":{"run":r#"
                 request=$(cat)
                 case "$request" in
                   *'"round":1'*)
-                    echo 'if grep -qx fixed src/data; then echo fresh_data_pass; else echo fresh_data_fail; exit 1; fi' > src/test.sh
+                    echo 'echo test_log >&2; if grep -qx fixed src/data; then echo fresh_data_pass; else echo fresh_data_fail; exit 1; fi' > src/test.sh
                     git add src/test.sh
                     echo incomplete >src/data ;;
                   *'"round":2'*)
@@ -391,9 +759,9 @@ async fn fixes_retries_verification_with_feedback_within_one_round_limit() {
             "reproduce":{"kind":"research","roles":["reproducer"]},
             "research":{"requires":["reproduce"],"roles":["researcher"]},
             "implement":{"requires":["research"],"roles":["developer"]},
-            "verify":{"requires":["implement"],"checks":[{"id":"index","script":{"run":r#"
+            "verify":{"requires":["implement"],"mode":"parallel","checks":[{"id":"index","script":{"run":r#"
                 if [ "$SHARD" = integrated ] && [ ! -s src/index ]; then echo 'missing index' >&2; exit 1; fi
-            "#}}]}
+            "#}},{"id":"parallel","script":{"run":"echo separate; echo diagnostic >&2"}}]}
         }}
     });
     for limit in [2, 3] {
@@ -469,6 +837,74 @@ async fn fixes_retries_verification_with_feedback_within_one_round_limit() {
                 activities[3]["response"]["failures"],
                 rounds[0]["blockingFindings"]
             );
+            assert_eq!(
+                activities[0]["response"]["regressionScript"],
+                "cat src/data; echo checking >&2; grep -qx fixed src/data"
+            );
+            for (i, data, code) in [
+                (0, "initial\n", 1),
+                (3, "incomplete\n", 1),
+                (5, "fixed\n", 0),
+            ] {
+                let cmd = &activities[i]["response"]["commands"][0];
+                assert_eq!(
+                    cmd["command"],
+                    activities[0]["response"]["regressionScript"]
+                );
+                assert_eq!(cmd["stdout"], data);
+                assert_eq!(cmd["stderr"], "checking\n");
+                assert_eq!(cmd["exitCode"], code);
+            }
+            assert_eq!(
+                activities[3]["response"]["commands"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            for (i, phase, output, code) in [
+                (1, "beforeFix", "fresh_data_fail\n", 1),
+                (2, "afterFix", "fresh_data_pass\n", 0),
+            ] {
+                let cmd = &activities[5]["response"]["commands"][i];
+                assert_eq!(cmd["phase"], phase);
+                assert_eq!(cmd["command"], "sh src/test.sh");
+                assert_eq!(cmd["stdout"], output);
+                assert_eq!(cmd["stderr"], "test_log\n");
+                assert_eq!(cmd["exitCode"], code);
+            }
+            let integrated = &activities[6]["response"]["commands"];
+            assert_eq!(integrated[1]["stdout"], "fresh_data_pass\n");
+            assert_eq!(integrated[2]["name"], "index");
+            assert_eq!(integrated[2]["stderr"], "missing index\n");
+            assert_eq!(integrated[3]["name"], "parallel");
+            assert_eq!(integrated[3]["stdout"], "separate\n");
+            assert_eq!(integrated[3]["stderr"], "diagnostic\n");
+            assert_eq!(activities[9]["response"]["commands"][2]["stderr"], "");
+            let passed = json!({"status":"passed"});
+            let failed = json!({"status":"failed","exitCode":1});
+            assert_eq!(
+                activities[3]["response"]["replay"],
+                json!({
+                    "reproduction":[failed], "beforeFix":[], "afterFix":[]
+                })
+            );
+            for i in [5, 8] {
+                assert_eq!(
+                    activities[i]["response"]["replay"],
+                    json!({
+                        "reproduction":[passed], "beforeFix":[failed], "afterFix":[passed]
+                    })
+                );
+            }
+            for i in [6, 9] {
+                assert_eq!(
+                    activities[i]["response"]["replay"],
+                    json!({
+                        "reproduction":[passed], "beforeFix":[], "afterFix":[passed]
+                    })
+                );
+            }
             assert!(
                 activities[5]["response"]["summary"]
                     .as_str()
@@ -491,16 +927,142 @@ async fn fixes_retries_verification_with_feedback_within_one_round_limit() {
 }
 
 #[tokio::test]
-async fn web_bundles_colored_runtime_icons_and_markdown() {
+async fn fixes_streams_each_check_before_the_command_finishes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let workflow = json!({
+        "apiVersion":"spectl/v1alpha1","kind":"Workflows",
+        "defaults":{"runtime":"custom","shardEnv":{"SYNC":temp.path(),"TEST_API_KEY":"private-value"}},
+        "roles":{
+            "reproducer":{"command":{"run":r#"
+                echo '{"summary":"Stale data","reproduced":true,"regressionScript":"sh src/repro.sh"}'
+            "#}},
+            "researcher":{"command":{"run":r#"echo '{"summary":"Missing update"}'"#}},
+            "developer":{"writablePaths":["src/**"],"command":{"run":r#"
+                echo 'echo testing >&2; if grep -qx fixed src/data; then echo fresh_pass; else echo fresh_fail; exit 1; fi' >src/test.sh
+                git add src/test.sh
+                echo fixed >src/data
+                echo '{"summary":"Refresh","assumptions":[],"selfVerified":true,"regressionTests":[{"file":"src/test.sh","name":"fresh","command":"sh src/test.sh","failure":"fresh_fail","success":"fresh_pass"}]}'
+            "#}}
+        },
+        "workflows":{"fixes":{
+            "reproduce":{"kind":"research","roles":["reproducer"]},
+            "research":{"requires":["reproduce"],"roles":["researcher"]},
+            "implement":{"requires":["research"],"roles":["developer"]},
+            "verify":{"requires":["implement"],"mode":"parallel","checks":[
+                {"id":"one","script":{"run":r#"printf one; printf first >&2; while test -f "$SYNC/checks"; do sleep 0.1; done"#}},
+                {"id":"two","script":{"run":r#"printf two; printf second >&2; while test -f "$SYNC/checks"; do sleep 0.1; done"#}}
+            ]}
+        }}
+    });
+    fs::write(root.join("workflows.yaml"), workflow.to_string()).unwrap();
+    fs::write(
+        root.join("src/repro.sh"),
+        r#"
+        echo start >&2
+        sleep 0.1
+        cat src/data
+        sleep 0.1
+        printf diagnosticprivate- >&2
+        while test -f "$SYNC/$(cat src/data)"; do sleep 0.1; done
+        echo value >&2
+        sleep 0.1
+        printf done
+        grep -qx fixed src/data
+    "#,
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "Pause running checks"]);
+    for gate in ["initial", "fixed", "checks"] {
+        fs::write(temp.path().join(gate), "").unwrap();
+    }
+    let server = Server::new(root);
+    let ws = server.get("workspace").await;
+    let launch = json!({"branch":"main","baseSha":ws["baseSha"],"workflow":"fixes",
+        "goal":"Refresh data","workflowDigest":ws["workflowDigest"]});
+    let started = server.post("runs", &launch).await;
+    let id = started["runId"].as_str().unwrap();
+    let path = format!("runs/{id}");
+    for gate in ["initial", "fixed", "checks"] {
+        let active = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let task = server.get(&path).await;
+                let activities = task["trace"]["activities"].as_array().unwrap();
+                if let Some(a) = activities.last() {
+                    let cmds = &a["liveChecks"];
+                    let ready = if gate == "checks" {
+                        cmds[3]["stderr"] == "first" && cmds[4]["stderr"] == "second"
+                    } else {
+                        cmds[0]["stdout"] == format!("{gate}\n")
+                            && cmds[0]["stderr"] == "start\ndiagnostic"
+                    };
+                    if ready {
+                        break a.clone();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("no command output while the script was paused");
+        assert!(active["endMs"].is_null() && active.get("response").is_none());
+        let cmds = &active["liveChecks"];
+        if gate == "checks" {
+            assert_eq!(cmds[0]["exitCode"], 0);
+            assert_eq!(cmds[1]["stdout"], "fresh_fail\n");
+            assert_eq!(cmds[2]["stdout"], "fresh_pass\n");
+            assert_eq!(cmds[3]["stdout"], "one");
+            assert_eq!(cmds[4]["stdout"], "two");
+            assert_eq!(cmds[3]["running"], true);
+            assert_eq!(cmds[4]["running"], true);
+        } else {
+            assert_eq!(cmds[0]["running"], true);
+            assert_eq!(cmds[0]["output"], format!("start\n{gate}\ndiagnostic"));
+        }
+        fs::remove_file(temp.path().join(gate)).unwrap();
+    }
+    let task = server.wait(id).await;
+    assert_eq!(task["status"]["state"], "PASSED");
+    let activities = &task["trace"]["activities"];
+    assert_eq!(
+        activities[0]["response"]["commands"][0]["stderr"],
+        "start\ndiagnostic[masked-secret]\n"
+    );
+    for (i, value) in [(0, "initial"), (3, "fixed")] {
+        let cmd = &activities[i]["response"]["commands"][0];
+        assert_eq!(
+            cmd["output"],
+            format!("start\n{value}\ndiagnostic[masked-secret]\ndone")
+        );
+        assert_eq!(cmd["stdout"], format!("{value}\ndone"));
+    }
+    assert!(!activities.to_string().contains("liveChecks"));
+    assert_eq!(activities[3]["response"]["commands"][4]["stderr"], "second");
+}
+
+#[tokio::test]
+async fn web_bundles_runtime_icons_markdown_and_syntax_highlighting() {
     let temp = tempfile::tempdir().unwrap();
     let server = Server::new(&repo(&temp));
     for (path, expected) in [
         ("/claude.svg", "#D97757"),
         ("/codex.svg", "#3941FF"),
-        ("/", r#"src="/marked.umd.js""#),
+        ("/", r#"type="module""#),
+        ("/", r#"src="/app.js""#),
+        ("/", r#"href="/app.css""#),
         ("/", r#"<aside id="tasks" aria-label="Tasks">"#),
-        ("/marked.umd.js", "marked v"),
+        ("/app.js", "/api/v1/"),
+        ("/app.js", ".languages.bash"),
+        ("/app.js", ".languages.log"),
+        ("/app.css", ".token.keyword"),
+        ("/app.css", ".hljs-keyword"),
+        ("/app.css", ".d2h-file-wrapper"),
+        ("/licenses.txt", "highlight.js"),
+        ("/licenses.txt", "LobeHub"),
         ("/licenses.txt", "MarkedJS"),
+        ("/licenses.txt", "Lea Verou"),
+        ("/licenses.txt", "2015 PrismJS"),
     ] {
         let response = server
             .client
@@ -513,8 +1075,8 @@ async fn web_bundles_colored_runtime_icons_and_markdown() {
     }
 }
 
-#[test]
-fn claude_design_uses_the_structured_plan_instead_of_free_text() {
+#[tokio::test]
+async fn claude_design_uses_the_structured_plan_instead_of_free_text() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::tempdir().unwrap();
@@ -546,6 +1108,10 @@ case "$*" in
   *--json-schema*designNotes*) ;;
   *) echo 'Missing FlowPlan schema' >&2; exit 1 ;;
 esac
+cat <<'EVENTS'
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","id":"plan","input":{"command":"cat src/data"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"plan","content":"initial"}]},"tool_use_result":{"stdout":"initial","stderr":"plan warning"}}
+EVENTS
 cat "$0.json"
 "#,
     )
@@ -591,6 +1157,92 @@ cat "$0.json"
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    let status: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let task = Server::new(root)
+        .get(&format!("runs/{}", status["runId"].as_str().unwrap()))
+        .await;
+    let design = &task["trace"]["activities"][1]["response"];
+    assert_eq!(design["summary"], "Plan");
+    assert_eq!(
+        design["commands"],
+        json!([{"command":"cat src/data","stdout":"initial","stderr":"plan warning",
+            "output":"initial\nplan warning","orderUnavailable":true,"passed":true}])
+    );
+}
+
+#[tokio::test]
+async fn trace_preserves_the_reviewers_assigned_to_a_shard() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let path = root.join("workflows.yaml");
+    let mut workflow = spectl_core::loader::load_document_file(&path, "workflows.yaml")
+        .unwrap()
+        .to_serde_json();
+    let reviewers = json!(["correctness", "security"]);
+    let plan = json!({
+        "apiVersion":"spectl/v1alpha1", "kind":"FlowPlan", "goal":"Update data",
+        "design":{"summary":"Plan", "contracts":[]},
+        "shards":[{
+            "id":"data", "role":"developer", "title":"Data", "reviewRoles":reviewers,
+            "ownedPaths":["src/data"], "designNotes":"Update data", "acceptanceCriteria":["Updated"]
+        }]
+    });
+    let roles = &mut workflow["roles"];
+    roles["planner"] = json!({"command":{"run":format!("cat >/dev/null; echo '{plan}'")}});
+    roles["correctness"] = roles["reviewer"].clone();
+    roles["security"] = roles["reviewer"].clone();
+    // Keep each adapter running until the web server has published both streams.
+    let watched = ["planner", "correctness", "security"];
+    for role in watched {
+        let gate = temp.path().join(role);
+        fs::write(&gate, "").unwrap();
+        let script = &mut roles[role]["command"]["run"];
+        *script = json!(format!(
+            "{}\nprintf '{role}' >&2\nwhile [ -f '{}' ]; do sleep 0.1; done",
+            script.as_str().unwrap(),
+            gate.display()
+        ));
+    }
+    let feature = &mut workflow["workflows"]["feature"];
+    feature["design"] = json!({"roles":["planner"], "requires":["research"]});
+    feature["implement"]["requires"] = json!(["design"]);
+    feature["review"]["roles"] = json!(["reviewer", "correctness", "security"]);
+    feature["review"]["mode"] = json!("parallel");
+    fs::write(path, workflow.to_string()).unwrap();
+    git(root, &["commit", "-am", "Assign a subset of reviewers"]);
+
+    let server = Server::new(root);
+    let ws = server.get("workspace").await;
+    let launch = json!({
+        "branch":"main", "baseSha":git(root, &["rev-parse", "HEAD"]),
+        "workflow":"feature", "goal":"Update data", "workflowDigest":ws["workflowDigest"]
+    });
+    let started = server.post("runs", &launch).await;
+    let id = started["runId"].as_str().unwrap();
+    for role in watched {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let task = server.get(&format!("runs/{id}")).await;
+                let turns = task["trace"]["activities"].as_array().unwrap();
+                if let Some(turn) = turns.iter().find(|a| a["role"] == role) {
+                    let cmd = &turn["liveCommands"][0];
+                    if cmd["stderr"].as_str().is_some_and(|s| s.ends_with(role))
+                        && cmd["stdout"].as_str().is_some_and(|s| s.contains('{'))
+                    {
+                        assert!(turn["endMs"].is_null());
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        fs::remove_file(temp.path().join(role)).unwrap();
+    }
+    let task = server.wait(id).await;
+    assert_eq!(task["status"]["state"], "PASSED", "{task}");
+    assert_eq!(task["trace"]["shards"][0]["reviewRoles"], reviewers);
 }
 
 #[tokio::test]
@@ -648,6 +1300,15 @@ async fn shared_history_rework_and_confirmed_delivery() {
         }
     }
     let research = &activities[0]["response"];
+    let cmd = &research["commands"][0];
+    assert!(
+        cmd["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("Checked **existing** behavior")
+    );
+    assert_eq!(cmd["stderr"], "");
+    assert_eq!(cmd["exitCode"], 0);
     assert_eq!(research["citations"], json!(["src/data"]));
     assert_eq!(research["constraints"], json!(["Keep the format"]));
     for (round, value) in [(1, "first"), (2, "revised")] {
@@ -657,6 +1318,23 @@ async fn shared_history_rework_and_confirmed_delivery() {
             .unwrap();
         assert_eq!(turn["response"]["assumptions"], json!([value]));
         assert_eq!(turn["response"]["selfVerified"], true);
+        let cmd = &turn["response"]["commands"][0];
+        assert_eq!(cmd["stderr"], format!("{value}\n"));
+        assert!(cmd["stdout"].as_str().unwrap().contains(value));
+        assert_eq!(
+            cmd["command"],
+            "bash --noprofile --norc -eo pipefail agent.sh"
+        );
+        let review = activities
+            .iter()
+            .find(|a| a["role"] == "reviewer" && a["round"] == round)
+            .unwrap();
+        let cmd = &review["response"]["commands"][0];
+        assert_eq!(cmd["stderr"], format!("{value}\n"));
+        assert_eq!(cmd["exitCode"], 0);
+        let verdict: Value = serde_json::from_str(cmd["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(verdict["approved"], round == 2);
+        assert_eq!(review["passed"], round == 2);
     }
     assert!(!task["trace"].to_string().contains("$(cat)"));
     assert_eq!(
@@ -706,6 +1384,213 @@ async fn shared_history_rework_and_confirmed_delivery() {
     assert_eq!(server.post(&land, &expected).await["delivery"], "landed");
     assert_eq!(git(root, &["rev-parse", "HEAD"]), sha);
     assert!(git(root, &["for-each-ref", "refs/spectl/candidates"]).is_empty());
+}
+
+#[tokio::test]
+async fn follow_up_starts_from_reviewed_code_and_keeps_the_original_candidate() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let workflow = WORKFLOW.replace(
+        "case \"$request\" in *'\"round\":1'*) echo first ;; *) echo revised ;; esac > src/data",
+        r#"case "$request" in
+          *"Change the new value"*)
+            grep -qx revised src/data || exit 1
+            echo "$request" | grep -q 'Keep the old format' || exit 1
+            echo "$request" | grep -q '"path":"src/data"' || exit 1
+            echo "$request" | grep -q '"side":"LEFT"' || exit 1
+            echo adjusted > src/data ;;
+          *"Add an index"*)
+            grep -qx adjusted src/data || exit 1
+            echo "$request" | grep -q '"originalGoal":"Update data"' || exit 1
+            echo ready > src/index ;;
+          *) echo revised > src/data ;;
+        esac"#,
+    );
+    fs::write(root.join("workflows.yaml"), workflow).unwrap();
+    git(root, &["commit", "-am", "Handle user feedback"]);
+    let server = Server::new(root);
+    let ws = server.get("workspace").await;
+    let mut launch = json!({"branch":"main","baseSha":ws["baseSha"],"workflow":"feature",
+        "goal":"Update data","workflowDigest":ws["workflowDigest"]});
+    let run = server.post("runs", &launch).await;
+    let id = run["runId"].as_str().unwrap();
+    let original = server.wait(id).await;
+    let sha = &original["candidateSha"];
+    launch["goal"] = json!("");
+    launch["followUp"] = json!({"runId":id,"candidateSha":sha,"comments":[]});
+    for (key, value) in [
+        ("empty", json!([])),
+        (
+            "blank",
+            json!([{"path":"src/data","side":"RIGHT","line":1,"body":"  "}]),
+        ),
+        (
+            "missing",
+            json!([{"path":"src/other","side":"RIGHT","line":1,"body":"edit"}]),
+        ),
+        (
+            "outside",
+            json!([{"path":"src/data","side":"LEFT","line":2,"body":"edit"}]),
+        ),
+    ] {
+        launch["followUp"]["comments"] = value;
+        server
+            .keyed_request("runs", Some(&launch), StatusCode::CONFLICT, key)
+            .await;
+    }
+    launch["followUp"]["comments"] = json!([
+        {"path":"src/data","side":"LEFT","line":1,"body":"Keep the old format"},
+        {"path":"src/data","side":"RIGHT","line":1,"body":"Change the new value"}
+    ]);
+    let mut stale = launch.clone();
+    stale["followUp"]["candidateSha"] = ws["baseSha"].clone();
+    server
+        .keyed_request("runs", Some(&stale), StatusCode::CONFLICT, "stale")
+        .await;
+    assert_eq!(server.get("runs").await.as_array().unwrap().len(), 1);
+
+    fs::write(root.join("src/data"), "local edits\n").unwrap();
+    let next = server
+        .keyed_request("runs", Some(&launch), StatusCode::OK, "inline")
+        .await;
+    assert_eq!(
+        next,
+        server
+            .keyed_request("runs", Some(&launch), StatusCode::OK, "inline")
+            .await
+    );
+    let child = next["runId"].as_str().unwrap();
+    assert_ne!(child, id);
+    let adjusted = server.wait(child).await;
+    assert_eq!(adjusted["delivery"], "pending_review", "{adjusted}");
+    assert_eq!(adjusted["trace"]["followUp"]["runId"], id);
+    assert_eq!(
+        adjusted["trace"]["followUp"]["comments"],
+        launch["followUp"]["comments"]
+    );
+    assert_eq!(adjusted["trace"]["reviews"][0]["verdict"]["approved"], true);
+    assert_eq!(adjusted["status"]["integratedVerify"]["passed"], true);
+    assert_eq!(server.get(&format!("runs/{id}")).await, original);
+    assert_eq!(
+        git(
+            root,
+            &[
+                "rev-parse",
+                &format!("{}^", adjusted["candidateSha"].as_str().unwrap())
+            ]
+        ),
+        *sha
+    );
+
+    launch["goal"] = json!("Add an index");
+    launch["followUp"] =
+        json!({"runId":child,"candidateSha":adjusted["candidateSha"],"comments":[]});
+    let next = server
+        .keyed_request("runs", Some(&launch), StatusCode::OK, "message")
+        .await;
+    let last = next["runId"].as_str().unwrap();
+    let finished = server.wait(last).await;
+    assert_eq!(finished["delivery"], "pending_review", "{finished}");
+    let changes = server.get(&format!("runs/{last}/changes")).await;
+    assert_eq!(changes["baseSha"], ws["baseSha"]);
+    let delta = server.get(&format!("runs/{last}/follow-up-diff")).await;
+    let delta = delta["patch"].as_str().unwrap();
+    assert!(delta.contains("+ready") && !delta.contains("src/data"));
+    let patch = changes["patch"].as_str().unwrap();
+    assert!(patch.contains("-initial") && patch.contains("+adjusted") && patch.contains("+ready"));
+    assert_eq!(
+        fs::read_to_string(root.join("src/data")).unwrap(),
+        "local edits\n"
+    );
+    git(root, &["restore", "src/data"]);
+    server
+        .post(
+            &format!("runs/{last}/landings"),
+            &json!({
+                "branch":"main","baseSha":ws["baseSha"],"candidateSha":finished["candidateSha"]
+            }),
+        )
+        .await;
+    assert_eq!(git(root, &["show", "HEAD:src/data"]), "adjusted");
+    assert_eq!(git(root, &["show", "HEAD:src/index"]), "ready");
+    launch["followUp"] =
+        json!({"runId":last,"candidateSha":finished["candidateSha"],"comments":[]});
+    server
+        .keyed_request("runs", Some(&launch), StatusCode::CONFLICT, "landed")
+        .await;
+}
+
+#[tokio::test]
+async fn follow_up_replays_the_original_fix_checks_without_reproducing_on_fixed_code() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &init_repo(&temp);
+    fs::write(root.join("workflows.yaml"), r#"apiVersion: spectl/v1alpha1
+kind: Workflows
+defaults:
+  runtime: custom
+roles:
+  reproducer:
+    command:
+      run: |
+        grep -qx initial src/data || exit 1
+        echo '{"summary":"Stale data","reproduced":true,"regressionScript":"grep -qx fixed src/data"}'
+  developer:
+    writablePaths: ["src/**"]
+    command:
+      run: |
+        request=$(cat)
+        case "$request" in
+          *'"followUp"'*)
+            test -f src/test.sh || exit 1
+            if echo "$request" | grep -q '"round":1'; then
+              echo broken > src/data
+            else
+              echo "$request" | grep -q 'Bug still reproduces' || exit 1
+              echo fixed > src/data
+              echo ready > src/index
+            fi
+            echo '{"summary":"Added index","assumptions":[],"selfVerified":true}' ;;
+          *)
+            echo 'if grep -qx fixed src/data; then echo fresh_pass; else echo fresh_fail; exit 1; fi' > src/test.sh
+            git add src/test.sh
+            echo fixed > src/data
+            echo '{"summary":"Fixed data","assumptions":[],"selfVerified":true,"regressionTests":[{"file":"src/test.sh","name":"fresh","command":"sh src/test.sh","failure":"fresh_fail","success":"fresh_pass"}]}' ;;
+        esac
+workflows:
+  fixes:
+    type: fixes
+    reproduce: {kind: research, roles: [reproducer]}
+    implement: {requires: [reproduce], roles: [developer]}
+    verify:
+      requires: [implement]
+      checks:
+        - id: exists
+          script: { run: "test -s src/data" }
+"#).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "initial"]);
+    let server = Server::new(root);
+    let ws = server.get("workspace").await;
+    let mut launch = json!({"branch":"main","baseSha":ws["baseSha"],"workflow":"fixes",
+        "goal":"Fix stale data","workflowDigest":ws["workflowDigest"]});
+    let run = server.post("runs", &launch).await;
+    let id = run["runId"].as_str().unwrap();
+    let parent = server.wait(id).await;
+    assert_eq!(parent["delivery"], "pending_review", "{parent}");
+    launch["goal"] = json!("Add the index");
+    launch["followUp"] = json!({"runId":id, "candidateSha":parent["candidateSha"]});
+    let next = server
+        .keyed_request("runs", Some(&launch), StatusCode::OK, "fix")
+        .await;
+    let task = server.wait(next["runId"].as_str().unwrap()).await;
+    assert_eq!(task["delivery"], "pending_review", "{task}");
+    assert_eq!(task["status"]["shards"][0]["round"], 2);
+    let activities = task["trace"]["activities"].as_array().unwrap();
+    assert_eq!(activities[0]["stage"], "implement");
+    let replay = &activities.last().unwrap()["response"]["replay"];
+    assert_eq!(replay["reproduction"][0]["status"], "passed");
+    assert_eq!(replay["afterFix"][0]["status"], "passed");
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
 }
 
 #[tokio::test]
@@ -984,7 +1869,7 @@ async fn selected_branch_with_a_different_tip_requires_its_own_verification() {
 }
 
 #[tokio::test]
-async fn live_commands_pair_with_outputs_and_leave_only_the_final_reply() {
+async fn live_commands_pair_with_outputs_and_survive_the_final_reply() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::tempdir().unwrap();
@@ -1006,7 +1891,7 @@ async fn live_commands_pair_with_outputs_and_leave_only_the_final_reply() {
             r#"{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Checking files"}}
 {"type":"item.started","item":{"type":"command_execution","id":"a","command":"cat src/data"}}
 {"type":"item.started","item":{"type":"command_execution","id":"b","command":"echo test-key"}}
-{"type":"item.completed","item":{"type":"command_execution","id":"b","aggregated_output":"test-key","exit_code":1,"status":"failed"}}
+{"type":"item.completed","item":{"type":"command_execution","id":"b","stdout":"before failure","stderr":"test-key","exit_code":1,"status":"failed"}}
 {"type":"item.updated","item":{"type":"command_execution","id":"a","aggregated_output":"partial"}}
 {"type":"item.completed","item":{"type":"command_execution","id":"a","aggregated_output":"full output","exit_code":0,"status":"completed"}}"#,
             r#"{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"{\"summary\":\"Codex answer\"}"}}
@@ -1015,7 +1900,7 @@ async fn live_commands_pair_with_outputs_and_leave_only_the_final_reply() {
         (
             "claude",
             r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"private"},{"type":"tool_use","name":"Bash","id":"c","input":{"command":"ls -l"}}]}}
-{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c","content":[{"type":"text","text":"file list"}]}]}}"#,
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c","content":[{"type":"text","text":"warning\nfile list"}]}]},"tool_use_result":{"stdout":"file list","stderr":"warning"}}"#,
             r#"{"type":"result","result":"{\"summary\":\"Claude answer\"}"}"#,
         ),
     ] {
@@ -1067,19 +1952,29 @@ ANSWER
     assert_eq!(
         commands("explorer"),
         &json!([
-            {"command":"cat src/data","output":"full output","passed":true},
-            {"command":"echo [masked-secret]","output":"[masked-secret]","passed":false}
+            {"command":"cat src/data","output":"full output","exitCode":0,"passed":true},
+            {"command":"echo [masked-secret]","stdout":"before failure","stderr":"[masked-secret]",
+             "output":"before failure\n[masked-secret]","orderUnavailable":true,"exitCode":1,"passed":false}
         ])
     );
     assert_eq!(
         commands("analyst"),
-        &json!([{"command":"ls -l","output":"file list","passed":true}])
+        &json!([{"command":"ls -l","stdout":"file list","stderr":"warning","output":"warning\nfile list","passed":true}])
     );
     assert!(!live.to_string().contains("private"));
-    let done = server.wait(live["status"]["runId"].as_str().unwrap()).await;
+    drop(server);
+    let done = Server::new(root)
+        .wait(live["status"]["runId"].as_str().unwrap())
+        .await;
+    for activity in &done["trace"]["activities"].as_array().unwrap()[..2] {
+        assert_eq!(
+            &activity["response"]["commands"],
+            commands(activity["role"].as_str().unwrap())
+        );
+    }
     let trace = done["trace"].to_string();
     assert!(trace.contains("Codex answer") && trace.contains("Claude answer"));
-    for transient in ["liveCommands", "Checking files", "full output", "file list"] {
+    for transient in ["liveCommands", "Checking files", "private", "test-key"] {
         assert!(!trace.contains(transient), "{transient}");
     }
 }
@@ -1111,6 +2006,14 @@ async fn web_cancels_cli_run_without_delivering_changes() {
                     assert!(turn["endMs"].is_null());
                     assert!(turn.get("response").is_none());
                     assert!(!output.contains("synthetic-test-key"));
+                    let command = &turn["liveCommands"][0];
+                    assert_eq!(command["stdout"], r#"{"summary":"Started"#);
+                    assert_eq!(command["stderr"], "Reading files [masked-secret]\n");
+                    assert_eq!(command["output"], output);
+                    assert_eq!(
+                        output,
+                        "Reading files [masked-secret]\n{\"summary\":\"Started"
+                    );
                     break id.to_owned();
                 }
             }
@@ -1124,6 +2027,14 @@ async fn web_cancels_cli_run_without_delivering_changes() {
         .await;
     let stopped = server.wait(&active).await;
     assert_eq!(stopped["status"]["state"], "CANCELLED");
+    let command = &stopped["trace"]["activities"][0]["response"]["commands"][0];
+    assert_eq!(command["stdout"], r#"{"summary":"Started"#);
+    assert_eq!(command["stderr"], "Reading files [masked-secret]\n");
+    assert_eq!(
+        command["output"],
+        "Reading files [masked-secret]\n{\"summary\":\"Started"
+    );
+    assert!(command["passed"].is_null());
     assert!(
         stopped["trace"]["activities"][0]
             .get("liveOutput")
@@ -1175,6 +2086,55 @@ async fn read_only_status_then_import_legacy_history_once() {
     fs::remove_file(path).unwrap();
     let server = Server::new(root);
     assert_eq!(server.get("runs/wf-old").await, item);
+}
+
+#[test]
+fn freshly_initialized_workflow_runs_without_committing_the_scaffold() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = &init_repo(&temp);
+    git(root, &["add", "src"]);
+    git(root, &["commit", "-m", "initial"]);
+    let base = git(root, &["rev-parse", "HEAD"]);
+    assert!(cli(root).arg("init").output().unwrap().status.success());
+    let untracked = git(root, &["ls-files", "--others"]);
+
+    for name in ["claude", "codex"] {
+        let path = temp.path().join(name);
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+request="$(cat)"
+case "$request" in
+  *"name: spectl-orchestrator"*)
+    echo '{"type":"result","structured_output":{"apiVersion":"spectl/v1alpha1","kind":"FlowPlan","goal":"Update data","design":{"summary":"Plan","contracts":[]},"shards":[{"id":"data","role":"backend","title":"Data","ownedPaths":["src/data"],"designNotes":"Update data","acceptanceCriteria":["Updated"]}]}}' ;;
+  *"name: spectl-backend"*)
+    echo updated > src/data
+    printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"{\"summary\":\"Updated\",\"assumptions\":[],\"selfVerified\":true}"}}' ;;
+  *"name: spectl-codebase"*|*"name: spectl-contracts"*)
+    echo '{"type":"result","structured_output":{"summary":"Checked data"}}' ;;
+  *)
+    echo '{"type":"result","structured_output":{"approved":true,"findings":[],"verificationNote":"Checked"}}' ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let output = cli(root)
+        .env("PATH", format!("{}:/usr/bin:/bin", temp.path().display()))
+        .args(["run", "--goal", "Update data"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("src/data")).unwrap(),
+        "updated\n"
+    );
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), base);
+    assert_eq!(git(root, &["ls-files", "--others"]), untracked);
+    assert_eq!(git(root, &["diff", "--cached", "--name-only"]), "");
 }
 
 #[test]
@@ -1320,10 +2280,17 @@ echo '{"type":"result","result":"I finished the read-only review."}'
     assert_eq!(status["diagnostics"][0]["code"], "AGENT_OUTPUT_INVALID");
     let rejected = run(json!({
         "approved": false, "verificationNote": "Missing update",
-        "findings": [{"severity":"P1","file":"src/data","title":"Missing","detail":"Update data"}]
+        "findings": [{"severity":"P1","file":"src/data","title":"Missing","detail":"Data is stale.",
+                      "suggestedFix":"Update data"}]
     }));
     let status: Value = serde_json::from_slice(&rejected.stdout).unwrap();
     assert_eq!(status["state"], "FAST_FAIL");
+    assert!(
+        status["shards"][0]["rounds"][0]["blockingFindings"][0]
+            .as_str()
+            .unwrap()
+            .contains("Data is stale.\nSuggested fix: Update data")
+    );
     let verdict = json!({"approved": true, "findings": [], "verificationNote": "Checked"});
     let valid = run(verdict.clone());
     assert!(

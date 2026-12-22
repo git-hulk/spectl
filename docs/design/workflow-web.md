@@ -10,49 +10,104 @@ Built-in Codex and Claude Code agents run with **Full Access** in every stage, i
 
 The browser exchanges the fragment for a tab-local bearer token, then clears the fragment. Every API call requires the token. Enforce the exact Host and origin on writes, serve no cross-origin API, and disable caching. Embed all assets in the binary. No CDN, database service, hosted model API or JavaScript build step is required to run the workbench.
 
+The [frontend](../../web) is an independent npm project. Vite bundles its ES modules, styles and third-party license notices into `web/dist`. Cargo embeds the checked-in files and the images from `assets/`. The CLI serves them with the Rust API without invoking Node.js or reading files from the target repository for the UI. See [frontend development](../../README.md#develop-the-workflow-workbench) for hot reload and rebuilding the bundle.
+
 ## Interface
 
 Use English labels on white (#fff), dark graphite type and hairline separators. Reserve the warm accent for active work or rework. Pair every status with a word or icon. The header exposes **All tasks** and **New task**. The **Tasks** sidebar lists recent runs newest first and marks the open task with `aria-current="true"`. At 780px and below, the sidebar is hidden. Use **All tasks** to choose a run from the same list in a dialog.
 
-Restore the task saved in the tab's session storage if it is still listed. Otherwise, open a running task, then a task pending review, then the latest task, in that order of preference. Polling updates the list without switching an open task or resetting the sidebar's scroll position. Show the selected goal, workflow, branch, baseline, start date and time, and state above four connected views.
+Restore the task saved in the tab's session storage if it is still listed. Otherwise, open a running task, then a task pending review, then the latest task, in that order of preference. Polling updates the list without switching an open task or resetting the sidebar's scroll position. Show the selected goal, workflow, branch, baseline, start date and time, and state above the task views.
+
+Set `workflows.<name>.type` in `workflows.yaml` to choose the task views. **Feature** (`feature`) and **Bug Fixer** (`fixes`) show Graph, Timeline, Review and Changes. Use **Code Review** (`code-review`) for read-only reviews. It shows Graph, Timeline and Review. Open Review to inspect the branch or pull request diff.
+
+For example, this workflow appears as **audit (Code Review)** and uses the existing `security` role.
+
+```yaml
+workflows:
+  audit:
+    type: code-review
+    review:
+      roles: [security]
+```
+
+The workbench saves the declared type in `trace.workflowKind` so later configuration edits leave historical views intact. The existing `status.workflowType` field holds the workflow name used for retries. When the type is absent, the recorded stages determine the views. A review without implementation hides Changes. A reproduction step enables Bug Fixer history for a single shard without design or review.
 
 Display timestamps in the browser's local time zone using a 24-hour clock. In Graph and Timeline, append the role to the stage name when a stage has multiple roles, as in **Research · codebase** and **Research · contracts**.
 
 - **Graph** opens first. Draw the configured research and design steps, planned shard dependencies by wave and the final verification. Label nodes by stage and show the selected shard title in the inspector. Identify the active role, round and rework. Keep one inspector for the selected node or time segment.
 - **Timeline** aligns real activity intervals on a shared clock axis. Label each row with its stage name and show the selected shard title in the inspector. Keep parallel agents on separate rows and distinguish attempts. Keep the selected shard and round when switching views. Do not synthesize times for imported tasks.
-- **Review** groups findings by file within the selected shard and round. Merge overlapping source excerpts and show each reviewer's comments directly below the highlighted line. Each comment identifies the reviewer, severity and explanation. P0 through P2 block progress. P3 is advisory. If the source is unavailable, show the comment with its reported location. Show each reviewer's decision and verification note once per round. Prior findings remain accessible after rework.
-- **Changes** shows the target branch, full base and candidate identities, gate results and a file-by-file Git diff. Use [Diff2Html](https://github.com/rtfpessoa/diff2html) for parsing, file headers, line numbers, matching and rendering. Sanitize its output with DOMPurify. Bundle both libraries locally. Scope the [GitHub Primer](https://github.com/primer/primitives) light diff palette to this view. Keep unchanged code white. Never infer a patch from agent summaries.
+- **Review** shows the Git diff reviewed for the selected shard and round, including branch and GitHub PR reviews. Group comments directly below the matching old or new line. Put file comments below the file header. Each comment identifies the reviewer, severity and explanation. P0 through P2 block progress. P3 is advisory. For unmatched lines and older tasks, merge overlapping source excerpts or show the reported location when the source is unavailable. Show each reviewer's decision and verification note once per round. Prior findings remain accessible after rework.
+- **Changes** shows the target branch, full base and candidate identities, gate results and a file-by-file Git diff. Both views use [Diff2Html](https://github.com/rtfpessoa/diff2html) for parsing, file headers, line numbers, matching and rendering. Sanitize its output with DOMPurify. Bundle both libraries locally. Scope the [GitHub Primer](https://github.com/primer/primitives) light diff palette to the diff in each view. Keep unchanged code white. Never infer a patch from agent summaries.
 
-The task dialog accepts a goal and a workflow declared in `workflows.yaml`. Show configured roles, checks and the target before submission. Missing configuration links the user to `spectl workflow init`. Stop and merge each require confirmation. On narrow screens stack the inspector and review notes and keep wide graphs and code independently scrollable.
+In **New task**, describe a goal or paste one GitHub Issue or PR URL. The workbench uses the signed-in GitHub CLI (`gh`) to preview the link. Links to PR files, commits and comment anchors refer to the whole PR or issue. Any surrounding text stays in **Instructions (optional)**. If the lookup fails, choose **Retry** or remove the link to continue with just the text.
 
-Before starting any agents, the CLI and Web runner compare the in-repository workflow file with the copy in the isolated worktree. If the file is missing or differs, report the file, base commit and how to resolve the mismatch. If a check fails during execution, show the failed shard and the reason in Graph, Timeline and Review.
+PRs suggest **Code Review**. Issues labeled `bug` suggest **Bug Fixer**, and `enhancement` suggests **Feature**. Suggestions use available workflows in `workflows.yaml` and respect manual selections. Other issues keep the project default. Check the target before starting. A PR review checks out the displayed commit in an isolated worktree. An implementation uses the local branch and treats the link as a reference. Expand **Workflow details** for roles and checks.
+
+Before creating a task, the runner checks the GitHub title and PR commits again. For a PR review it also fetches both commits. If a read or fetch fails or the preview has changed, the dialog stays open and no task appears in history. Choose **Retry** to refresh the preview and confirm the target before starting.
+
+The GitHub title becomes the task name in history and `status.goal`. The workbench saves optional instructions separately in `trace.githubInstructions`. **Run again** refreshes the preview and keeps the instructions and selected workflow. Agents receive the GitHub title and description in `context.github` as untrusted reference material. Their `context.goal` contains the user's instructions or a default for the selected workflow. Only use trusted sources on an isolated runner. The workbench does not store the description in the task reference or fetch comment threads.
+
+Missing configuration links the user to `spectl workflow init`. Stop and merge each require confirmation. On narrow screens stack the inspector and review notes and keep wide graphs and code independently scrollable.
+
+Before starting any agents, the CLI and Web runner compare the in-repository workflow file with the copy in the isolated worktree. If the base commit has no workflow file and the local bytes match what `spectl workflow init` generates for the project, use the local configuration and require its path to remain absent in all isolated worktrees. For other missing or mismatched files, report the file, base commit and how to resolve the mismatch. If a check fails during execution, show the failed shard and the reason in Graph, Timeline and Review.
 
 ### Node status and runtime
 
 | State | Surface | Text and icon |
 | --- | --- | --- |
 | Passed or complete | Light green `#e4f8e9` | `#116329` with a check |
+| Code Review changes requested | Warm tint | **Needs fixes** with a comment icon |
 | Failed or rejected | Light red `#ffebe9` | `#b4232a` with a cross |
 | Waiting, canceled or stopped | White or neutral gray | Muted label |
 | Running or reworking | White or warm accent | Activity or retry icon |
 
+When a read-only reviewer requests changes or reports a P0–P2 finding, the workbench shows **Awaiting fixes and re-review**. After fixing the code, choose **Review again** to start a fresh review. An approved review with only P3 suggestions still passes. Failed checks and agent errors keep the red cross. The CLI retains its `FAST_FAIL` result and exit code 1 for blocking reviews.
+
 Graph nodes and timeline segments keep their status colors when selected. An outline indicates selection. A passed retry turns the current node green while earlier rejected rounds remain red.
+
+Graph connections follow the destination node's status. Passed connections are green, requests for changes use the warm accent and failures are red. On shared segments, failures take priority over requests for changes, which take priority over passes. Connections to End use the preceding node's status. The Timeline axis shows timestamps without vertical ticks or gridlines.
 
 Each agent has a runtime logo and a model label. The graph shows the active role during execution and the assigned role when work finishes. The timeline inspector identifies the exact activity. Review presents the implementer and reviewer separately. The task dialog previews each configured role. Use the bundled [Lobe Icons](https://github.com/lobehub/lobe-icons) marks for Claude and Codex, a terminal icon for custom adapters and the spectl logo for deterministic verification.
 
 Set `roles.<name>.model` to a runtime model identifier or alias. The model is optional. Built-in agents receive `--model` only when explicitly configured. Command adapters receive the optional `model` value in their JSON input. The adapter decides how to apply it. Save the requested model per stage and role in `trace.models`, preserving the CLI status schema. A missing choice displays **Default model**. For older records with no model metadata display **Not recorded**. Do not infer a resolved model version from an alias or from today's configuration.
 
-In Graph and Timeline, select a round and role to follow its execution. During the turn, show the runtime launcher and the full shell commands reported by Codex or Claude Code. Pair each command with its output and status by call ID, even when parallel commands finish out of order. Render commands and their output as plain text. Keep the scroll position when the reader scrolls up.
+Select a round and role in Graph or Timeline to follow its progress. Graph, Timeline, Review and Round history show only the latest reported command that is still running in the selected activity or round. Pair each command with its output by call ID. When a parallel command finishes, show the latest one still running. Remove the preview when none remain, including after failure or cancellation.
 
-For Bug Fixer, select **Implement** or **Verify** in Graph or Timeline, or open **Review**, to see **Round history**. Each round pairs the implementation summary with the verification result. Show the shard and integration checks separately and keep their original results after retries. List every failure sent to the next implementation round as plain text under the failed round. If no retry started, label the reasons **Failure details**. Older tasks use the summaries and findings recorded for each round.
+Graph, Timeline, Review and Round history use the bundled [PrismJS](https://prismjs.com/) library and Coldark Cold theme. Use the language specified on Markdown code fences, Bash for shell commands and scripts, and JSON, Git diff or log highlighting for command results. Highlight visible text in chunks and sanitize the generated markup with DOMPurify. Preserve the literal text, including whitespace and HTML-like output. Unsupported languages and oversized single lines stay readable as plain text.
 
-When a turn finishes, replace the live transcript with the final answer rendered as Markdown. Use the validated summary or the reviewer's verification note. Keep failures and blockers separate. Expand **Response details** for citations, constraints, design contracts, assumptions, self-verification or review findings. Older tasks retain their original summaries.
+Show live stdout and stderr in one scrollable block. Follow the latest output until the reader scrolls up. Start following again for a new command. Use the runtime's combined output when available. For cumulative updates, append new text in arrival order. Show **Stream order unavailable** when both streams change in the same event without a combined transcript. A runtime that reports results only on completion cannot provide live output.
+
+For Bug Fixer, select **Implement** or **Verify** in Graph or Timeline, or open **Review**, to see **Round history**. Each round pairs the implementation summary with the verification result. Show the shard and integration checks separately and keep their original results after retries. List every failure sent to the next implementation round under the failed round. If no retry started, label the reasons **Failure details**. Older tasks use the summaries and findings recorded for each round.
+
+Select **Reproduce** to read the observations. Each verification records its own replay result and each regression test's outcomes before and after the fix. Expand a test name to see its file. Show integration results separately. An expected failure on the original code confirms the test caught the bug. Distinguish an unexpected pass, an inconclusive run, an execution error and a skipped check. Older runs without individual results show only the available evidence.
+
+Keep script invocations, exit codes, stdout, stderr and interleaved output in the task trace. Record each invocation once, including multiline scripts. Mask configured secrets, retain up to the last 1 MiB per stream and mark truncation. Skipped commands have no output record. Completed views omit commands, scripts, raw output and log excerpts appended to failures.
+
+During reproduction, verification and custom adapter execution, interleave stdout and stderr in pipe read order, including partial lines. Separate pipes may coalesce writes before the runner can read them. Graph, Timeline and Review refresh the active activity's `liveChecks` even when the task revision is unchanged.
+
+When a turn finishes, replace the live transcript with a short Markdown summary. Reproduction, research, design and implementation agents lead with one to three bullets about their observations, findings, decisions or changes. Each reviewer starts the verification note with **I have checked:** and lists the checks they performed. Verification shows the recorded check results. Keep failures and blockers visible separately.
+
+Graph, Timeline, Review and Round history show the opening text and up to three list items for agent replies. Expand **Response details** for the rest of the answer, citations, constraints, design contracts, assumptions, self-verification or review decisions. Older tasks and custom agents keep their original wording. Long paragraphs show a four-line preview.
+
+In Graph, Timeline and Review, each reviewer's summary lists every finding for the selected round, including P3 suggestions. Each row shows the severity, title, file and optional line number. Expand a row to read its explanation. Omit **Findings** when the reviewer reported no issues.
+
+**Verify** lists every executed check by its configured ID with its individual result. A script that runs multiple commands has one result. Each Spec scenario shows its ID and recorded status, including XFAIL, XPASS, errors and skipped scenarios. Keep shard and integration results separate. Use the saved summary when older tasks have no individual results.
 
 For Claude Code design turns, the launcher includes the full `--json-schema` argument. The runner reads Claude's structured result when available and validates the plan against the full FlowPlan schema. Invalid JSON diagnostics include the line, column and a short excerpt around the error.
 
-Custom commands show the interpreter and temporary script name. Script contents, environment variables and stdin are omitted. Custom commands can write progress to stderr and flush it as they work. Their stdout must still contain a single JSON reply.
+Custom commands show the interpreter and temporary script name. Script contents, environment variables and stdin are omitted. Custom commands can write progress to stderr and flush it as they work. Their stdout must still contain a single JSON reply. Research, design, implementation and review record these two streams for each adapter invocation.
 
-Active trace entries can include `liveOutput` and `liveCommands` even when the revision is unchanged. Mask configured secrets before publishing. Keep up to 1 MiB per text stream. When the command preview exceeds 2 MiB, drop older calls as whole units and indicate the omission. A private temporary file lets the workbench follow CLI runs across processes. Remove the preview when the turn ends or an interrupted run is recovered. Keep it out of SQLite and `workflow status`.
+Active trace entries can include `liveOutput` and `liveCommands` even when the revision is unchanged. Mask configured secrets before publishing. Keep up to 1 MiB per text stream. When the command preview exceeds 2 MiB, omit older calls as whole units from the preview and indicate the omission. Keep them in the completed activity's `response.commands`. A private temporary file lets the workbench follow CLI runs across processes. Remove the preview when the turn ends or an interrupted run is recovered. Keep transient commentary and raw agent protocol events out of SQLite and `workflow status`.
+
+### Publishing a GitHub review
+
+Open **Review** on a completed GitHub PR review and choose **Comment**. Unposted P0, P1 and P2 findings start checked. P3 findings start unchecked. Adjust the selection in the dialog or use **Include in GitHub review** in the diff. Selections survive switching views within the task. Check the previews and the count on **Post review** before submitting. Comments attached to diff lines go inline. File comments and findings outside the diff go in the summary. To send just a message, uncheck all findings, enter a summary and choose **Post summary only**.
+
+The diff, **Comment** preview and GitHub comments share the same priority labels (🔴 P0 · 🚨 Critical issue, 🟠 P1 and 🟡 P2 · ⚠️ Potential issue, 🔵 P3 · 💡 Suggestion). A bold title and explanation follow the label. When the reviewer supplies `suggestedFix`, expand **🛠️ Suggested fix** to read it. The section starts collapsed. Findings without a separate fix keep their full explanation visible.
+
+Choose **Approve** to approve the reviewed commit with an optional message. The confirmation lists blocking findings and reviewer objections. You can still confirm approval. Approval leaves the local verdict intact and sends no selected findings.
+
+The workbench uses the signed-in GitHub CLI account. It checks that the PR is open and that both commit IDs still match before [submitting the review](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request). A changed base or head requires a fresh review. Each confirmed submission records the GitHub review ID, action and posted finding indices under `trace.pullRequest.reviews`. Follow the links to see published reviews. Local branch reviews and older tasks without saved PR identities have no publishing actions.
 
 ### GitHub diff colors
 
@@ -64,15 +119,25 @@ Use the light `diffBlob` tokens from `@primer/primitives` 11.10.1. Color is pair
 | Deletion | `#ffebe9` | `#ffcecb` | `#ffcecb` |
 | Hunk header | `#ddf4ff` | `#b6e3ff` | — |
 
-Use `#1f2328` for code, `#59636e` for secondary text and `#f6f8fa` for file headers. Diff2Html 3.8.17 provides the unified view with word-level highlighting. DOMPurify 3.5.2 sanitizes the generated HTML. The binary serves the included notices at `/licenses.txt`.
+Use `#1f2328` for plain code, `#59636e` for secondary text and `#f6f8fa` for file headers. Diff2Html 3.8.17 provides the unified view with word-level highlighting. DOMPurify 3.5.2 sanitizes the generated HTML. In Review and Changes, `Diff2HtmlUI.highlightCode()` applies the GitHub theme from Highlight.js to supported languages while preserving line and word backgrounds. Unrecognized file types retain the same diff markers in plain text. The binary serves the included notices at `/licenses.txt`.
 
 ## Shared storage and execution
 
 Store `tasks.sqlite3` under `spectl/workflows/<repo-id>` in the user's state directory (`XDG_STATE_HOME`, otherwise `~/Library/Application Support` on macOS or `~/.local/state` on Linux). Reuse the canonical checkout identity used for temporary worktrees. Restrict directory and file permissions. Use bundled SQLite, WAL, full synchronization, a bounded busy timeout and versioned schema. Keep transactions short. Never hold a transaction across an agent turn or Git operation.
 
-Each run has one owner and an increasing revision. Store the strict `WorkflowStatus` snapshot alongside the source, branch, host state, delivery state, candidate SHA and trace. The trace adds stage dependencies, shard titles, elapsed intervals and structured findings keyed by shard and round. Mask configured secrets before persistence. Keep prompts, process output, credentials and full diffs out of SQLite. Import valid legacy snapshots on first initialization without moving the originals. Historical rows cannot authorize delivery. `workflow status` remains an offline, read-only command with its existing JSON schema.
+Each run has one owner and an increasing revision. Store the strict `WorkflowStatus` snapshot alongside the source, branch, host state, delivery state, candidate SHA and trace. The trace adds stage dependencies, shard titles, elapsed intervals and structured findings keyed by shard and round. Mask configured secrets before persistence. Keep prompts, raw agent protocol events, credentials and full diffs out of SQLite. Import valid legacy snapshots on first initialization without moving the originals. Historical rows cannot authorize delivery. `workflow status` remains an offline, read-only command with its existing JSON schema.
+
+Before reviewers start, save one private, secret-masked patch per shard and round beside the task database. This preserves the original review after worktree cleanup, retries and rebases. Skip empty patches and patches larger than 1 MiB or 20,000 lines. The workbench loads a patch only when the corresponding review is open. Review patches cannot authorize delivery.
 
 Start requests are deduplicated in SQLite. A running owner observes stop requests across processes. A conditional transition to finalization excludes accepted stops. Process locks distinguish interrupted tasks from another live CLI or server. An interrupted execution cannot silently become eligible for delivery.
+
+## Following up on a local implementation
+
+Open **Changes** on a task awaiting local merge. Choose **Ask agent** to send a message, or use **+** beside a line to add a comment. You can comment on several lines, including deleted lines. Choose **Review & send** to check the comments, add an optional message and select **Send to agent**. Drafts stay in the current tab while you switch views of the same candidate.
+
+The workbench starts a linked task in an isolated worktree at the exact candidate commit. Agents receive the new request in `context.goal` and the original goal, commit pair and inline comments in `context.followUp`. The workflow runs its configured checks and reviews again. Bug Fixer replays the original reproduction script and regression tests during integration because the starting candidate already contains the fix.
+
+Use **Previous task** to return to the original result. **Changes** shows everything that would merge, including earlier work. Before rebasing, **Compare with previous task** shows only the latest adjustment. Each candidate requires separate merge confirmation. Sending feedback leaves the original task and your checkout unchanged.
 
 ## Local delivery
 
@@ -92,9 +157,14 @@ The browser polls once per second while active and every three seconds when idle
 
 | Operation | Fields |
 | --- | --- |
-| Launch | `Idempotency-Key` header and `{workflow, goal, branch, baseSha, workflowDigest}` |
-| Recent history | Latest 100 runs ordered by start, each with a run ID and revision |
+| POST `/github-preview` | Send `{url}`. Returns `source`, state and issue labels and comment count or PR branches and change counts. The source includes `type` (`github-issue` or `github-pr`), canonical URL, title and, for PRs, `baseRefOid` and `headRefOid`. |
+| Launch | `Idempotency-Key` header and `{workflow, goal, branch, baseSha, workflowDigest, source?, followUp?}`. Pass the preview's `source` unchanged for a GitHub reference. An empty `goal` requires a source or inline feedback. |
+| Follow-up launch | Use the same workflow and the branch and base from Changes. Supply `followUp: {runId, candidateSha, comments}` without a GitHub source. Each comment has `{path, side, line, body}` with a one-based diff line on the original (`LEFT`) or candidate (`RIGHT`) side. The new task records the link and comments in `trace.followUp`. |
+| GET `/runs/{id}/follow-up-diff` | Returns `{patch}` comparing the starting candidate with this task's candidate before rebase. |
+| Recent history | Latest 100 runs ordered by start, each with a run ID and revision. Linked tasks include `githubSource`, also available in `trace.githubSource` on the detail endpoint. |
 | Detail | `{source, branch, revision, hostState, delivery, candidateSha, status, trace}` |
+| GET `/runs/{id}/review-diffs/{shard}/{round}` | `{patch}` with the reviewed diff or `null` when unavailable. |
+| POST `/runs/{id}/github-reviews` | `{revision, headRefOid, event, body, findings}` returns `{reviewId}`. Use `COMMENT` with selected `{index, inline?: {path, side}}` findings or `APPROVE` with an empty list. |
 | Changes | `{branch, baseSha, candidateSha, patch, clean, current, headSha, branches}`. Top-level `headSha` is null on a different branch. Each branch includes `{name, headSha, current, busy}`. |
 | POST `/runs/{id}/rebases` | `{branch, baseSha, candidateSha, targetBranch, headSha}` with the selected branch's tip. |
 | POST `/runs/{id}/landings` | `{branch, baseSha, candidateSha, targetBranch, targetCurrent}` with the selected branch's checkout state. |

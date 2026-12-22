@@ -4,7 +4,7 @@ use crate::guardrail::{
     verify_write_scope,
 };
 use crate::model::{CompiledStage, ExecutionMode};
-use crate::runtime::RegressionTest;
+use crate::runtime::{OutputOrder, RegressionTest, publish_preview, recorded_stream};
 use crate::sandbox::WorktreeSandbox;
 use crate::status::next_workflow_run_id;
 use crate::tasks::diagnostic;
@@ -13,18 +13,18 @@ use spectl_core::error::DiagnosticCode;
 use spectl_core::evidence::{
     GateScenarioStatus, MAX_EVIDENCE_VALUE_BYTES, mask_secrets_and_controls,
 };
-use spectl_core::loader::resolve_contained_path;
+use spectl_core::loader::{MAX_DOCUMENT_BYTES, resolve_contained_path};
 use spectl_core::model::{
     CompiledScenario, ConfigScriptConfig, ProfileHookConfig, ScriptShell, StringOrEnv,
 };
 use spectl_core::profile::resolve_profile_for_scenarios;
 use spectl_core::runner::{RunOptions, run_suite};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -75,10 +75,111 @@ pub(crate) enum CheckExecResult {
     Cancelled,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
 pub(crate) struct RegressionChecks {
     pub scripts: Vec<String>,
     pub tests: Vec<RegressionTest>,
+}
+
+// Checks run in declaration order and stop at the first blocker. A missing entry
+// means that command was never run, even if the round has a final verdict.
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReplayResults {
+    reproduction: Vec<CheckResult>,
+    before_fix: Vec<CheckResult>,
+    after_fix: Vec<CheckResult>,
+    #[serde(skip)]
+    pub commands: CommandLog,
+    #[serde(skip)]
+    pub scenarios: Vec<serde_json::Value>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct CommandLog {
+    secrets: Vec<String>,
+    path: Option<PathBuf>,
+    next: usize,
+    entries: Arc<Mutex<BTreeMap<usize, CommandOutput>>>,
+}
+
+impl CommandLog {
+    pub fn new(secrets: &[String], path: &Path) -> Self {
+        Self {
+            secrets: secrets.to_vec(),
+            path: Some(path.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    fn record(&self, entry: CommandOutput) {
+        // Parallel checks share one atomic preview, ordered by declaration, not completion.
+        let mut entries = self.entries.lock().unwrap();
+        entries.insert(self.next, entry);
+        if let Some(path) = &self.path {
+            let checks = entries.values().collect::<Vec<_>>();
+            let _ = publish_preview(path, &serde_json::json!({"liveChecks": checks}));
+        }
+    }
+
+    pub fn attach(self, response: &mut Option<serde_json::Value>) {
+        let entries = self.entries.lock().unwrap();
+        if !entries.is_empty() {
+            response.get_or_insert_with(|| serde_json::json!({}))["commands"] =
+                serde_json::json!(entries.values().collect::<Vec<_>>());
+        }
+    }
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum CommandPhase {
+    Reproduction,
+    BeforeFix,
+    AfterFix,
+    Check,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CommandOutput {
+    phase: CommandPhase,
+    name: String,
+    command: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    running: bool,
+    exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
+    stdout: String,
+    stderr: String,
+    output: String,
+    output_truncated: bool,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "status", content = "exitCode", rename_all = "camelCase")]
+enum CheckResult {
+    Passed,
+    Failed(i32),
+    Inconclusive,
+    Error,
+    Cancelled,
+}
+
+impl CheckExecResult {
+    fn recorded_result(&self) -> CheckResult {
+        match self {
+            Self::Passed(_) => CheckResult::Passed,
+            Self::Failed {
+                code: Some(code), ..
+            } => CheckResult::Failed(*code),
+            Self::Failed { code: None, .. } | Self::RuntimeError(_) => CheckResult::Error,
+            Self::Cancelled => CheckResult::Cancelled,
+        }
+    }
 }
 
 const TOOLCHAIN_ENV_ALLOWLIST: &[&str] = &[
@@ -102,12 +203,18 @@ const TOOLCHAIN_ENV_ALLOWLIST: &[&str] = &[
 
 /// Execute deterministic guardrails, white-box `verify.checks`, and optional `spectl-core` black-box scenarios.
 pub async fn run_verify_stage(req: &VerifyRequest<'_>) -> VerifyOutcome {
-    run_verify_with_replay(req, &RegressionChecks::default()).await
+    run_verify_with_replay(
+        req,
+        &RegressionChecks::default(),
+        &mut ReplayResults::default(),
+    )
+    .await
 }
 
 pub(crate) async fn run_verify_with_replay(
     req: &VerifyRequest<'_>,
     checks: &RegressionChecks,
+    replay: &mut ReplayResults,
 ) -> VerifyOutcome {
     if req.cancel_flag.load(Ordering::SeqCst) {
         return VerifyOutcome::Cancelled;
@@ -152,11 +259,19 @@ pub(crate) async fn run_verify_with_replay(
             Ok(hash) => hash,
             Err(d) => return VerifyOutcome::RuntimeError(vec![d]),
         };
-        let result =
-            run_reproduction(script, req.worktree_root, req.shard_env, req.cancel_flag).await;
+        let result = run_reproduction(
+            script,
+            req.worktree_root,
+            req.shard_env,
+            req.cancel_flag,
+            &mut replay.commands,
+        )
+        .await;
         if let Err(d) = verify_readonly_unchanged(&before, req.worktree_root, "reproduction") {
+            replay.reproduction.push(CheckResult::Error);
             return VerifyOutcome::GuardrailOrScopeViolation(vec![d]);
         }
+        replay.reproduction.push(result.recorded_result());
         match result {
             CheckExecResult::Passed(_) => {}
             CheckExecResult::Failed { message, .. } => {
@@ -170,7 +285,7 @@ pub(crate) async fn run_verify_with_replay(
     }
 
     if !checks.tests.is_empty()
-        && let Err(outcome) = verify_regression_tests(req, &checks.tests).await
+        && let Err(outcome) = verify_regression_tests(req, &checks.tests, replay).await
     {
         return outcome;
     }
@@ -180,7 +295,7 @@ pub(crate) async fn run_verify_with_replay(
         Err(d) => return VerifyOutcome::RuntimeError(vec![d]),
     };
 
-    let checks_outcome = execute_whitebox_checks(req).await;
+    let checks_outcome = execute_whitebox_checks(req, &mut replay.commands).await;
     clean_transient_untracked(req.worktree_root, &pre_untracked);
 
     if let Err(diags) = req
@@ -203,7 +318,7 @@ pub(crate) async fn run_verify_with_replay(
 
     let mut ran_scenarios = 0usize;
     if let Some(ref profile_name) = req.stage.profile {
-        match execute_blackbox_scenarios(req, profile_name).await {
+        match execute_blackbox_scenarios(req, profile_name, &mut replay.scenarios).await {
             BlackboxResult::Passed(count) => ran_scenarios = count,
             BlackboxResult::Failed(msgs) => return VerifyOutcome::Failed { failures: msgs },
             BlackboxResult::RuntimeError(diags) => return VerifyOutcome::RuntimeError(diags),
@@ -298,6 +413,7 @@ fn regression_baseline(
 async fn verify_regression_tests(
     req: &VerifyRequest<'_>,
     tests: &[RegressionTest],
+    replay: &mut ReplayResults,
 ) -> Result<(), VerifyOutcome> {
     if matches!(req.target, VerifyTarget::Shard { .. }) {
         let baseline = regression_baseline(req, tests)?;
@@ -310,7 +426,7 @@ async fn verify_regression_tests(
             );
         }
         for test in tests {
-            run_regression_test(test, root, &env, req.cancel_flag, true).await?;
+            run_regression_test(test, root, &env, req.cancel_flag, true, replay).await?;
         }
     }
     for test in tests {
@@ -320,6 +436,7 @@ async fn verify_regression_tests(
             req.shard_env,
             req.cancel_flag,
             false,
+            replay,
         )
         .await?;
     }
@@ -332,17 +449,35 @@ async fn run_regression_test(
     env: &BTreeMap<String, String>,
     cancel: &Arc<AtomicBool>,
     before_fix: bool,
+    replay: &mut ReplayResults,
 ) -> Result<(), VerifyOutcome> {
     let hash =
         compute_worktree_state_hash(root).map_err(|d| VerifyOutcome::RuntimeError(vec![d]))?;
-    let result = run_bash_check("regression", &test.command, root, env, cancel).await;
-    verify_readonly_unchanged(&hash, root, &test.name)
-        .map_err(|d| VerifyOutcome::GuardrailOrScopeViolation(vec![d]))?;
+    let (phase, results) = if before_fix {
+        (CommandPhase::BeforeFix, &mut replay.before_fix)
+    } else {
+        (CommandPhase::AfterFix, &mut replay.after_fix)
+    };
+    let result = run_single_check(
+        &bash_check(&test.name, &test.command),
+        root,
+        env,
+        cancel,
+        phase,
+        &mut replay.commands,
+    )
+    .await;
+    if let Err(d) = verify_readonly_unchanged(&hash, root, &test.name) {
+        results.push(CheckResult::Error);
+        return Err(VerifyOutcome::GuardrailOrScopeViolation(vec![d]));
+    }
+    let mut observed = result.recorded_result();
     let name = &test.name;
-    match result {
+    let verdict = match result {
         CheckExecResult::Passed(output)
             if !output.contains(name) || !output.contains(&test.success) =>
         {
+            observed = CheckResult::Inconclusive;
             Err(regression_failure(format!(
                 "No passing result for regression test '{name}'. Run the named case with visible output."
             )))
@@ -364,6 +499,7 @@ async fn run_regression_test(
             ..
         } if output.contains(name) && output.contains(&test.failure) => Ok(()),
         CheckExecResult::Failed { message, .. } => {
+            observed = CheckResult::Error;
             Err(VerifyOutcome::RuntimeError(vec![WorkflowDiagnostic::new(
                 WorkflowDiagnosticCode::ProfileHookFailed,
                 format!("Could not confirm the expected assertion for '{name}'. {message}"),
@@ -371,7 +507,9 @@ async fn run_regression_test(
         }
         CheckExecResult::RuntimeError(d) => Err(VerifyOutcome::RuntimeError(vec![d])),
         CheckExecResult::Cancelled => Err(VerifyOutcome::Cancelled),
-    }
+    };
+    results.push(observed);
+    verdict
 }
 
 enum CheckBatchResult {
@@ -381,14 +519,26 @@ enum CheckBatchResult {
     Cancelled,
 }
 
-async fn execute_whitebox_checks(req: &VerifyRequest<'_>) -> CheckBatchResult {
+async fn execute_whitebox_checks(
+    req: &VerifyRequest<'_>,
+    commands: &mut CommandLog,
+) -> CheckBatchResult {
     if req.stage.checks.is_empty() {
         return CheckBatchResult::Passed;
     }
 
     if req.stage.mode == ExecutionMode::Sequential || req.stage.checks.len() == 1 {
         for hook in &req.stage.checks {
-            match run_single_check(hook, req.worktree_root, req.shard_env, req.cancel_flag).await {
+            match run_single_check(
+                hook,
+                req.worktree_root,
+                req.shard_env,
+                req.cancel_flag,
+                CommandPhase::Check,
+                commands,
+            )
+            .await
+            {
                 CheckExecResult::Passed(_) => {}
                 CheckExecResult::Failed { message, .. } => {
                     return CheckBatchResult::Failed(vec![message]);
@@ -407,20 +557,31 @@ async fn execute_whitebox_checks(req: &VerifyRequest<'_>) -> CheckBatchResult {
         let wt = req.worktree_root.to_path_buf();
         let env_cl = req.shard_env.clone();
         let cancel_cl = Arc::clone(req.cancel_flag);
+        let mut logs = commands.clone();
+        commands.next += 1;
         handles.push(tokio::spawn(async move {
             let _permit = sem_cl.acquire_owned().await.ok();
-            run_single_check(&hook, &wt, &env_cl, &cancel_cl).await
+            run_single_check(
+                &hook,
+                &wt,
+                &env_cl,
+                &cancel_cl,
+                CommandPhase::Check,
+                &mut logs,
+            )
+            .await
         }));
     }
 
     let mut failures = Vec::new();
     let mut errors = Vec::new();
+    let mut cancelled = false;
     for handle in handles {
         match handle.await {
             Ok(CheckExecResult::Passed(_)) => {}
             Ok(CheckExecResult::Failed { message, .. }) => failures.push(message),
             Ok(CheckExecResult::RuntimeError(d)) => errors.push(d),
-            Ok(CheckExecResult::Cancelled) => return CheckBatchResult::Cancelled,
+            Ok(CheckExecResult::Cancelled) => cancelled = true,
             Err(e) => errors.push(WorkflowDiagnostic::new(
                 WorkflowDiagnosticCode::ProfileHookFailed,
                 format!("verify check task panicked: {e}"),
@@ -428,7 +589,9 @@ async fn execute_whitebox_checks(req: &VerifyRequest<'_>) -> CheckBatchResult {
         }
     }
 
-    if !errors.is_empty() {
+    if cancelled {
+        CheckBatchResult::Cancelled
+    } else if !errors.is_empty() {
         CheckBatchResult::RuntimeError(errors)
     } else if !failures.is_empty() {
         CheckBatchResult::Failed(failures)
@@ -442,8 +605,18 @@ pub(crate) async fn run_reproduction(
     root: &Path,
     env: &BTreeMap<String, String>,
     cancel: &Arc<AtomicBool>,
+    commands: &mut CommandLog,
 ) -> CheckExecResult {
-    match run_bash_check("reproduction", script, root, env, cancel).await {
+    match run_single_check(
+        &bash_check("reproduction", script),
+        root,
+        env,
+        cancel,
+        CommandPhase::Reproduction,
+        commands,
+    )
+    .await
+    {
         // Only exit 1 means the bug was observed. Inconclusive runs cannot establish a baseline.
         CheckExecResult::Failed { code, message, .. } if code != Some(1) => {
             CheckExecResult::RuntimeError(WorkflowDiagnostic::new(
@@ -455,14 +628,8 @@ pub(crate) async fn run_reproduction(
     }
 }
 
-async fn run_bash_check(
-    id: &str,
-    script: &str,
-    root: &Path,
-    env: &BTreeMap<String, String>,
-    cancel: &Arc<AtomicBool>,
-) -> CheckExecResult {
-    let hook = ProfileHookConfig {
+fn bash_check(id: &str, script: &str) -> ProfileHookConfig {
+    ProfileHookConfig {
         id: id.into(),
         script: ConfigScriptConfig {
             shell: ScriptShell::Bash,
@@ -471,8 +638,7 @@ async fn run_bash_check(
             run: script.into(),
         },
         timeout: None,
-    };
-    run_single_check(&hook, root, env, cancel).await
+    }
 }
 
 async fn run_single_check(
@@ -480,6 +646,8 @@ async fn run_single_check(
     worktree_root: &Path,
     shard_env: &BTreeMap<String, String>,
     cancel_flag: &Arc<AtomicBool>,
+    phase: CommandPhase,
+    commands: &mut CommandLog,
 ) -> CheckExecResult {
     if cancel_flag.load(Ordering::SeqCst) {
         return CheckExecResult::Cancelled;
@@ -612,35 +780,112 @@ async fn run_single_check(
     };
 
     let pid = child.id();
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_task = tokio::spawn(drain_check_tail(stdout_pipe));
-    let err_task = tokio::spawn(drain_check_tail(stderr_pipe));
-
+    let mut stdout_pipe = child.stdout.take().unwrap();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let mut secrets = commands.secrets.clone();
+    secrets.extend(
+        child_env
+            .iter()
+            .filter(|(key, _)| key.ends_with("_API_KEY") || hook.script.env.contains_key(*key))
+            .map(|(_, value)| value.clone()),
+    );
+    // Keep enough overlap to recognize a secret crossing the start of the visible tail.
+    let window = MAX_DOCUMENT_BYTES + secrets.iter().map(String::len).max().unwrap_or(0).max(1);
+    let mut stdout = VecDeque::new();
+    let mut stderr = VecDeque::new();
+    let mut order = OutputOrder::default();
+    let snapshot = |order: &OutputOrder,
+                    stdout: &mut VecDeque<u8>,
+                    stderr: &mut VecDeque<u8>,
+                    running,
+                    exit_code| {
+        let (stdout, stderr) = (stdout.make_contiguous(), stderr.make_contiguous());
+        let (output, output_truncated) = order.render(stdout, stderr, &secrets, running);
+        let (out, stdout_truncated) = recorded_stream(stdout, &secrets, running);
+        let (err, stderr_truncated) = recorded_stream(stderr, &secrets, running);
+        CommandOutput {
+            phase,
+            name: hook.id.clone(),
+            command: mask_secrets_and_controls(&hook.script.run, &secrets),
+            running,
+            exit_code,
+            status: None,
+            stdout: out,
+            stderr: err,
+            output,
+            output_truncated,
+            stdout_truncated,
+            stderr_truncated,
+        }
+    };
     let timeout_ms = hook.timeout.unwrap_or(300_000);
+    // Drain both pipes while waiting. Publish partial lines too, even if the next read blocks.
+    let run = async {
+        let mut out = vec![0; MAX_EVIDENCE_VALUE_BYTES];
+        let mut err = vec![0; MAX_EVIDENCE_VALUE_BYTES];
+        let (mut read_out, mut read_err) = (true, true);
+        let mut status = None;
+        let mut dirty = true;
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while status.is_none() || read_out || read_err {
+            tokio::select! {
+                result = child.wait(), if status.is_none() => status = Some(result?),
+                n = stdout_pipe.read(&mut out), if read_out => {
+                    let n = n?;
+                    order.record(false, n, window);
+                    read_out = append_tail(&mut stdout, &out[..n], window);
+                    dirty |= read_out;
+                }
+                n = stderr_pipe.read(&mut err), if read_err => {
+                    let n = n?;
+                    order.record(true, n, window);
+                    read_err = append_tail(&mut stderr, &err[..n], window);
+                    dirty |= read_err;
+                }
+                _ = tick.tick(), if dirty && commands.path.is_some() => {
+                    commands.record(snapshot(&order, &mut stdout, &mut stderr, true, None));
+                    dirty = false;
+                }
+            }
+        }
+        Ok::<_, std::io::Error>(status.unwrap())
+    };
     let wait_res = tokio::select! {
-        res = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()) => Some(res),
+        res = tokio::time::timeout(Duration::from_millis(timeout_ms), run) => Some(res),
         _ = wait_until_cancelled(cancel_flag) => None,
     };
-
-    let Some(timed_res) = wait_res else {
+    if !matches!(wait_res, Some(Ok(Ok(_)))) {
         kill_pg(pid);
         let _ = child.wait().await;
-        return CheckExecResult::Cancelled;
+    }
+    let code = match &wait_res {
+        Some(Ok(Ok(st))) => st.code(),
+        _ => None,
     };
-
-    let status = match timed_res {
-        Ok(Ok(st)) => st,
-        Ok(Err(e)) => {
-            kill_pg(pid);
+    let mut log = snapshot(&order, &mut stdout, &mut stderr, false, code);
+    if code.is_none() {
+        log.status = Some(match &wait_res {
+            None => "cancelled",
+            Some(Err(_)) => "timedOut",
+            _ => "error",
+        });
+    }
+    // Match test markers against the original output, but shorten diagnostics only after masking.
+    let output = summarize_streams(stdout.make_contiguous(), stderr.make_contiguous());
+    let tail = summarize_streams(log.stdout.as_bytes(), log.stderr.as_bytes());
+    commands.record(log);
+    commands.next += 1;
+    let status = match wait_res {
+        None => return CheckExecResult::Cancelled,
+        Some(Ok(Ok(st))) => st,
+        Some(Ok(Err(e))) => {
             return CheckExecResult::RuntimeError(WorkflowDiagnostic::new(
                 WorkflowDiagnosticCode::ProfileHookFailed,
                 format!("failed waiting on verify check '{}': {e}", hook.id),
             ));
         }
-        Err(_) => {
-            kill_pg(pid);
-            let _ = child.wait().await;
+        Some(Err(_)) => {
             return CheckExecResult::Failed {
                 code: None,
                 message: format!("verify check '{}' timed out after {timeout_ms}ms", hook.id),
@@ -649,14 +894,10 @@ async fn run_single_check(
         }
     };
 
-    let stdout_bytes = out_task.await.unwrap_or_default();
-    let stderr_bytes = err_task.await.unwrap_or_default();
-
     if status.success() {
-        CheckExecResult::Passed(summarize_streams(&stdout_bytes, &stderr_bytes))
+        CheckExecResult::Passed(output)
     } else {
         let code = status.code().unwrap_or(-1);
-        let tail = summarize_streams(&stdout_bytes, &stderr_bytes);
         let msg = if tail.is_empty() {
             format!("verify check '{}' exited with code {code}", hook.id)
         } else {
@@ -664,8 +905,8 @@ async fn run_single_check(
         };
         CheckExecResult::Failed {
             code: status.code(),
-            message: mask_secrets_and_controls(&msg, &[]),
-            output: tail,
+            message: msg,
+            output,
         }
     }
 }
@@ -677,7 +918,11 @@ enum BlackboxResult {
     Cancelled,
 }
 
-async fn execute_blackbox_scenarios(req: &VerifyRequest<'_>, profile_name: &str) -> BlackboxResult {
+async fn execute_blackbox_scenarios(
+    req: &VerifyRequest<'_>,
+    profile_name: &str,
+    scenarios: &mut Vec<serde_json::Value>,
+) -> BlackboxResult {
     let cfg_rel = req
         .manifest
         .config_rel_path
@@ -781,6 +1026,12 @@ async fn execute_blackbox_scenarios(req: &VerifyRequest<'_>, profile_name: &str)
     )
     .await;
 
+    scenarios.extend(
+        report
+            .scenarios
+            .iter()
+            .map(|sc| serde_json::json!({ "specId": sc.spec_id, "status": sc.status })),
+    );
     match report.exit_code {
         0 => BlackboxResult::Passed(selected.len()),
         130 => BlackboxResult::Cancelled,
@@ -879,26 +1130,19 @@ pub(crate) async fn wait_until_cancelled(cancel_flag: &AtomicBool) {
     }
 }
 
-async fn drain_check_tail(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> Vec<u8> {
-    let Some(mut reader) = pipe else {
-        return Vec::new();
-    };
-    let mut tail = Vec::new();
-    let mut chunk = [0; MAX_EVIDENCE_VALUE_BYTES];
-    while let Ok(n) = reader.read(&mut chunk).await {
-        if n == 0 {
-            break;
-        }
-        tail.extend_from_slice(&chunk[..n]);
-        tail.drain(..tail.len().saturating_sub(MAX_EVIDENCE_VALUE_BYTES));
-    }
-    tail
+fn append_tail(tail: &mut VecDeque<u8>, bytes: &[u8], window: usize) -> bool {
+    tail.extend(bytes);
+    tail.drain(..tail.len().saturating_sub(window));
+    !bytes.is_empty()
 }
 
 fn summarize_streams(stdout_bytes: &[u8], stderr_bytes: &[u8]) -> String {
     // Cargo writes test assertions to stdout and build diagnostics to stderr.
-    let stdout = String::from_utf8_lossy(stdout_bytes);
-    let stderr = String::from_utf8_lossy(stderr_bytes);
+    fn diagnostic(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(MAX_EVIDENCE_VALUE_BYTES)..])
+    }
+    let stdout = diagnostic(stdout_bytes);
+    let stderr = diagnostic(stderr_bytes);
     match (stdout.trim(), stderr.trim()) {
         ("", err) => err.to_string(),
         (out, "") => out.to_string(),
@@ -937,7 +1181,16 @@ mod tests {
             timeout: None,
         };
         let cancel = Arc::new(AtomicBool::new(false));
-        let result = run_single_check(&hook, root.path(), &BTreeMap::new(), &cancel).await;
+        let mut logs = CommandLog::default();
+        let result = run_single_check(
+            &hook,
+            root.path(),
+            &BTreeMap::new(),
+            &cancel,
+            CommandPhase::Check,
+            &mut logs,
+        )
+        .await;
         let CheckExecResult::Failed { message, .. } = result else {
             panic!("expected a failed check");
         };
@@ -945,5 +1198,64 @@ mod tests {
         assert!(message.contains("assertion failed"));
         assert!(message.contains("test failed"));
         assert!(!message.contains("early"));
+        let entries = logs.entries.lock().unwrap();
+        assert!(entries[&0].stdout.starts_with("early stdout"));
+        assert!(entries[&0].stderr.starts_with("early stderr"));
+        assert_eq!(entries[&0].exit_code, Some(101));
+    }
+
+    #[tokio::test]
+    async fn command_streams_mask_secrets_even_at_the_truncation_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let mut hook = bash_check(
+            "unit",
+            r#"printf '%s%1048568s' "$TOKEN" done
+                                             echo "$TOKEN" >&2"#,
+        );
+        hook.script.env.insert(
+            "TOKEN".into(),
+            StringOrEnv::Literal("private-credential".into()),
+        );
+        let mut logs = CommandLog::default();
+        let result = run_single_check(
+            &hook,
+            root.path(),
+            &BTreeMap::new(),
+            &Arc::new(AtomicBool::new(false)),
+            CommandPhase::Check,
+            &mut logs,
+        )
+        .await;
+        assert!(matches!(result, CheckExecResult::Passed(_)));
+        let entries = logs.entries.lock().unwrap();
+        assert!(entries[&0].stdout_truncated);
+        assert!(entries[&0].stdout.ends_with("done"));
+        assert!(!entries[&0].stdout.contains("dential"));
+        assert!(entries[&0].output_truncated);
+        assert!(!entries[&0].output.contains("dential"));
+        assert!(!entries[&0].stderr_truncated);
+        assert_eq!(entries[&0].stderr, "[masked-secret]\n");
+    }
+
+    #[tokio::test]
+    async fn timed_out_check_keeps_partial_output() {
+        let root = tempfile::tempdir().unwrap();
+        let mut hook = bash_check("slow", "echo started; echo waiting >&2; sleep 10");
+        hook.timeout = Some(500);
+        let mut logs = CommandLog::default();
+        let result = run_single_check(
+            &hook,
+            root.path(),
+            &BTreeMap::new(),
+            &Arc::new(AtomicBool::new(false)),
+            CommandPhase::Check,
+            &mut logs,
+        )
+        .await;
+        assert!(matches!(result, CheckExecResult::Failed { code: None, .. }));
+        let entries = logs.entries.lock().unwrap();
+        assert_eq!(entries[&0].stdout, "started\n");
+        assert_eq!(entries[&0].stderr, "waiting\n");
+        assert_eq!(entries[&0].exit_code, None);
     }
 }

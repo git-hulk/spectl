@@ -169,6 +169,7 @@ roles:
 # 2. Multi-workflow orchestration: compose shared roles above, controlling concurrency and order via mode and requires
 workflows:
   feature:
+    type: feature
     research:
       mode: parallel
       requires: []
@@ -202,6 +203,7 @@ workflows:
       roles: [design, correctness, security]
 
   fixes:
+    type: fixes
     reproduce:
       kind: research
       requires: []
@@ -220,6 +222,7 @@ workflows:
           script: { run: "cargo test --workspace --locked" }
 
   code-review:
+    type: code-review
     review:
       mode: parallel
       requires: []
@@ -244,9 +247,11 @@ The runner executes the script and test commands from the worktree root under Ba
 | `1` | Reported bug confirmed. Continue to research. | Bug still present. Fail verification. |
 | Other exit or timeout | Stop with a runtime error. | Stop with a runtime error. |
 
-When a workflow has a `review` stage and no `implement` stage, the reviewers run once on the committed branch diff (`git diff <main-branch>...HEAD`). This includes changes since the merge base and excludes uncommitted edits and changes made only on the main branch. The runner checks local Git refs in order (`origin/HEAD`, `main`, `origin/main`, `master`, `origin/master`) without fetching. A missing base or empty diff stops the run before any reviewer starts.
+When a workflow has a `review` stage and no `implement` stage, the reviewers run once. For a text goal, the runner reviews the committed branch diff (`git diff <main-branch>...HEAD`). This includes changes since the merge base and excludes uncommitted edits and changes made only on the main branch. The runner checks local Git refs in order (`origin/HEAD`, `main`, `origin/main`, `master`, `origin/master`) without fetching.
 
-The goal sets the review focus. The CLI and workbench show findings for a single `branch` shard. Rejection or a P0–P2 finding fails the run immediately after review. P3 suggestions are advisory. There is no rework or patch to land.
+To review a GitHub pull request, sign in with `gh auth login` and use the full `https://github.com/OWNER/REPO/pull/NUMBER` URL as the goal in the workbench or CLI. The runner reads the PR base and head commit IDs with `gh pr view`, fetches both commits, and checks out the head in the isolated worktree. Reviewers receive `git diff <base>...<head>`, including for fork PRs. The local checkout, index and tracking branches stay unchanged. The workflow and role skills come from the launching checkout. The PR worktree must pass the same workflow file check. Only review trusted code on an isolated runner because built-in agents have full access. A failed lookup, fetch, missing base or empty diff stops the review before any reviewer starts.
+
+The goal sets the review focus. The CLI and workbench show findings for a single `branch` shard. Rejection or a P0–P2 finding fails the run immediately after review. P3 suggestions are advisory. There is no rework or patch to land. For GitHub PRs, the trace retains the URL and full base and head commit IDs so you can [post comments or approve from the workbench](workflow-web.md#publishing-a-github-review). Running the workflow alone never publishes a review.
 
 Field constraints and static/runtime semantics:
 
@@ -258,7 +263,8 @@ Field constraints and static/runtime semantics:
   - Centrally declares each role's `runtime` (`"claude" | "codex" | "custom"`), optional `model`, `command` (`configScriptBlock`), `description`, `skills`, `instructions`, `writablePaths` (enforced only in `implement` stages), and `timeout`.
   - An explicit `model` is passed as `--model` for built-in agents or as the optional `model` field in the JSON input of a role command. A stage can override the role model. Changing the runtime clears an inherited model. Omitting the model preserves runtime defaults. The [workbench](workflow-web.md#node-status-and-runtime) records the requested identifier with the run.
   - Built-in agents run with **Full Access** in every stage. Codex uses `--dangerously-bypass-approvals-and-sandbox` and Claude Code uses `--dangerously-skip-permissions`. A role with a custom `command` controls its own permissions. Use a trusted repository and an isolated runner. Worktree checks cannot prevent changes elsewhere on the host.
-- **`workflows.<name>.<stage>`** (flat stage map where each key is a stage name):
+- **`workflows.<name>.type`** optionally selects the [workbench views](workflow-web.md#interface). Use `feature`, `fixes` or `code-review`. Multiple workflows can share a type. For example, a workflow named `audit` can declare `type: code-review` and run with `spectl workflow run --type audit --goal "Review the branch"`. The CLI flag still selects the workflow by name. The declared type only affects presentation. Each workflow needs at least one stage.
+- **`workflows.<name>.<stage>`** (stage definitions alongside the optional type declaration):
   - **Automatic stage-kind inference and custom stages**: Built-in stage names `research`, `design`, `implement`, `verify`, and `review` select the corresponding worktree checks automatically; custom stages (such as `proto_implement` or `security_review`) simply declare `kind: research | design | implement | verify | review` explicitly to inherit the matching checks.
   - **`requires`** (array of upstream stage names): Forms a stage-level directed acyclic graph (DAG). The engine performs cycle detection and unlocks stages in topological order—for example, when both `verify` and `review` declare `requires: ["implement"]`, **deterministic verification and multi-role reviews run concurrently** as soon as implementation finishes; when `review` declares `requires: ["verify"]`, review waits until deterministic verification is completely green to save tokens.
   - **`mode`** (`"parallel" | "sequential"`, default `"parallel"`, except `design` which defaults to `"sequential"`):
@@ -294,7 +300,7 @@ Add three Draft 2020-12 JSON Schemas under `schemas/v1alpha1/`:
 2. **`flow-agent-io.schema.json`**:
    - A research stage named `reproduce` returns `{ reproduced: boolean, summary: string, regressionScript?: string, citations?: string[], constraints?: string[] }`. Include `regressionScript` exactly when `reproduced` is `true`. Otherwise, explain what prevented reproduction in `summary`.
    - `CoderOutput` contains `{ summary: string, assumptions: string[], selfVerified: boolean, regressionTests?: [{ file: string, name: string, command: string, failure: string, success: string }] }`. A shard with a reproduction script must report at least one test. Use the repository-relative file path, the exact new case name, a focused Bash command and distinct failure and success markers from the test runner.
-   - `ReviewVerdict`: `{ approved: boolean, findings: [{ severity: "P0"|"P1"|"P2"|"P3", title: string, file: string, line?: integer, detail: string }], verificationNote: string }`. A review passes if and only if `approved == true` and zero `P0`, `P1`, or `P2` findings are present.
+   - `ReviewVerdict`: `{ approved: boolean, findings: [{ severity: "P0"|"P1"|"P2"|"P3", title: string, file: string, line?: integer, side?: "LEFT"|"RIGHT", detail: string, suggestedFix?: string }], verificationNote: string }`. Use `detail` for the problem and its impact. Put the concrete correction in `suggestedFix` when available. Use the repository-relative path and one-based line number in the reviewed diff. `RIGHT` identifies the new version and `LEFT` the original. An omitted side defaults to the new version for existing files and the original for deleted files. Omit the line for file comments. A review passes if and only if `approved == true` and zero `P0`, `P1`, or `P2` findings are present.
 3. **`workflow-status.schema.json`** (`WorkflowStatus` / `FlowReport`, read live by `spectl workflow status` and emitted when `run` finishes):
    - Records `runId`, `workflowType`, `goal`, `state` (`RUNNING | PASSED | FAST_FAIL | ERROR | CANCELLED`), `startedAt` / `elapsedMs`, `baseGitSha`, `baselineManifestDigest`, per-stage and per-role live states and round trajectories (`PENDING | RUNNING | PASSED | REJECTED | FAST_FAIL`, per-round `verify` summaries, resolved blocking findings, `P3` suggestions, integrated commit SHAs), final full-suite verification results, `diagnostics`, and `exitCode`.
 
@@ -307,6 +313,7 @@ spectl workflow init                                      # Detect repo stack an
 spectl workflow list                                      # Validate offline and list available workflows with stage & role topology
 spectl workflow run --type "feature" --goal "..."         # Run the selected workflow through verification, review, and landing
 spectl workflow run --type code-review --goal "Check error handling on this branch"
+spectl workflow run --type code-review --goal "https://github.com/OWNER/REPO/pull/123"
 spectl workflow status                                    # Inspect live stage, role, and round status of the active or latest run
 spectl workflow runtime list                              # Detect local agent runtimes, versions, and authentication status
 ```

@@ -77,7 +77,9 @@
         "title": { "type": "string", "minLength": 1 },
         "file": { "type": "string", "minLength": 1 },
         "line": { "type": "integer", "minimum": 1 },
-        "detail": { "type": "string", "minLength": 1 }
+        "side": { "enum": ["LEFT", "RIGHT"] },
+        "detail": { "type": "string", "minLength": 1 },
+        "suggestedFix": { "type": "string", "pattern": "\\S" }
       }
     },
     "reviewVerdict": {

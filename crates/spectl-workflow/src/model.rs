@@ -158,9 +158,28 @@ pub struct CompiledStage {
     pub checks: Vec<ProfileHookConfig>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkflowKind {
+    Feature,
+    Fixes,
+    CodeReview,
+}
+
+impl WorkflowKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Feature => "feature",
+            Self::Fixes => "fixes",
+            Self::CodeReview => "code-review",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledWorkflow {
     pub name: String,
+    pub kind: Option<WorkflowKind>,
     pub stages: Vec<CompiledStage>,
 }
 

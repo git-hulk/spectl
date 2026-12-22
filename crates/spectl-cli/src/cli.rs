@@ -231,7 +231,7 @@ pub struct WorkflowRunCliArgs {
     #[arg(long = "type")]
     pub workflow_type: Option<String>,
 
-    /// Target engineering goal or defect description
+    /// Engineering goal, defect description or GitHub PR URL for code-review
     #[arg(long)]
     pub goal: String,
 

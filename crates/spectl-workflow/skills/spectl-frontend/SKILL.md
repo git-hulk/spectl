@@ -1,28 +1,38 @@
 ---
 name: spectl-frontend
-description: Implement or fix a user-facing flow, including its state, component boundaries, responsive layout and accessible interactions.
+description: Implement, refine or fix a user-facing screen or component. Use for visual hierarchy, responsive layout, accessible interaction and state changes across a complete user flow.
 ---
 
-# Implement a user interaction
+# Build the user flow
 
-## Follow an existing flow
+## Decide what the screen must do
 
-Start with the action the user takes and the visible result that confirms success. Trace a similar screen from navigation through event handling, state updates and data loading to rendering. Reuse its terminology, components, design tokens and error conventions.
+Identify who arrives here, what they need to notice first and what confirms success. Inspect the current screen and a neighboring flow. Read the relevant product brief and design guidance when available. For a refinement, preserve the product's identity, terminology and behavior outside the requested change.
 
-Check whether an existing component already supports the interaction. Keep state local to its owner. Before adding a shared property or variant, identify the caller that needs it and the behavior it selects.
+Choose the layout for the task on this screen.
 
-## Model the transitions
+- **Tools and dashboards** put the work first. Keep filters beside the data they affect, align comparable values and make selection and pending changes obvious.
+- **Reading pages** use a clear heading structure, comfortable line length and navigation that helps readers resume.
+- **Landing pages** connect a concrete benefit to evidence and a clear next action. Use approved copy and assets.
+- **Galleries and showcases** let the work lead. Keep controls discoverable without obscuring the subject.
 
-- Identify the source of truth for persisted data, pending edits and selection. Derive display values where possible. Decide what survives navigation, refresh and a failed submission.
-- Distinguish initial loading, refresh, empty results and recoverable errors. Keep useful content visible during refresh and preserve edits on failure.
-- Trace rapid or overlapping actions. If the user selects A, then B, and A finishes last, verify the screen still shows B. Check duplicate submissions, cancellation and late updates after leaving the screen.
+## Shape the hierarchy with real content
 
-## Preserve the interaction across layouts
+Reuse the project's components, tokens and icon family. For a new visual direction, choose type, color and density that suit the audience and setting. Let the content suggest the composition. A schedule benefits from a shared time axis where separate cards would hide overlaps.
 
-Use native controls with accessible names. Check that keyboard users can reach and dismiss the interaction and that focus returns to a useful target. Test narrow layouts, long labels and zoomed text for clipped content or inaccessible actions.
+Group related elements with spacing and alignment. Use type size and weight to distinguish primary content from supporting detail. Keep status colors consistent across themes. Use a modal only when the task needs uninterrupted focus.
 
-## Verify the whole flow
+At narrow widths, keep the main task reachable and move secondary details behind disclosure when necessary. Try long translated labels, zoomed text and realistic data. Check for clipped actions, lost context and controls that depend on hover.
 
-Enter through the actual route or control and check the result after the relevant state transition. For persisted changes, reload or revisit the view. Exercise an error followed by recovery.
+## Implement the transitions
 
-For a defect, reproduce the original interaction and protect the observable result with a focused regression test. Run the project's checks. When a browser is available, verify the rendered result, keyboard order and focus. Report any behavior checked only in isolation.
+- Trace the entry point through events, state and data loading to rendering. Keep drafts and selection with their owner. Derive display values and extend shared components only for a concrete caller.
+- Distinguish first load, refresh, no data and no matches. Offer the appropriate next action, such as creating the first item or clearing filters. Preserve useful content during refresh and edits after a failed save. Explain how to recover.
+- Check repeated submission, cancellation and late responses. If the user selects A then B and A finishes last, B must remain selected with its own data.
+- Use native controls with accessible names, visible focus and logical keyboard order. Restore focus after dismissal. Convey state beyond color and respect reduced motion.
+
+## Verify the rendered result
+
+For a fix, reproduce the original interaction and add a regression test for the visible outcome. Confirm it fails before the fix and passes afterward. Run the project's checks.
+
+Walk the actual route at narrow, intermediate and wide sizes where supported. Inspect the render for hierarchy, contrast and wrapping. Exercise keyboard and touch where applicable, recover from an error and revisit saved changes. Fix observed defects and recheck. Report the states and sizes inspected. If you cannot render the UI, state what remains visually unverified.

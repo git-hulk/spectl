@@ -1,5 +1,7 @@
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
 use crate::glob::path_matches_any;
+use crate::init::scaffold_workflows_yaml;
+use crate::sandbox::run_git;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spectl_core::compiler::{load_and_compile_project, sha256_prefixed};
@@ -32,6 +34,22 @@ impl BaselineManifest {
         config_path: Option<&Path>,
         extra_protected: &[String],
     ) -> Result<Self, Vec<WorkflowDiagnostic>> {
+        Self::capture_at(
+            repo_root,
+            workflows_path,
+            config_path,
+            extra_protected,
+            None,
+        )
+    }
+
+    pub(crate) fn capture_at(
+        repo_root: &Path,
+        workflows_path: &Path,
+        config_path: Option<&Path>,
+        extra_protected: &[String],
+        candidate: Option<&str>,
+    ) -> Result<Self, Vec<WorkflowDiagnostic>> {
         let canon_repo = fs::canonicalize(repo_root).map_err(|e| {
             vec![WorkflowDiagnostic::new(
                 WorkflowDiagnosticCode::WorktreeError,
@@ -42,7 +60,10 @@ impl BaselineManifest {
             )]
         })?;
 
-        let base_git_sha = git_rev_parse_head(&canon_repo).map_err(|d| vec![d])?;
+        let base_git_sha = match candidate {
+            Some(sha) => sha.to_owned(),
+            None => git_rev_parse_head(&canon_repo).map_err(|d| vec![d])?,
+        };
 
         let wf_display = workflows_path.to_string_lossy();
         let wf_bytes =
@@ -113,8 +134,25 @@ impl BaselineManifest {
         }
 
         let protected_globs: Vec<String> = protected_set.into_iter().collect();
-        let protected_files =
+        let mut protected_files =
             snapshot_protected_files(&canon_repo, &protected_globs).map_err(|d| vec![d])?;
+        if let Some(path) = &workflows_rel_path {
+            // A fresh scaffold is local input. Protect its absence in every worktree
+            // so it cannot become part of a shard commit or the delivered patch.
+            if wf_bytes == scaffold_workflows_yaml(&canon_repo, config_path).as_bytes()
+                && run_git(
+                    &canon_repo,
+                    &["--literal-pathspecs", "ls-tree", &base_git_sha, "--", path],
+                    "check the workflow file in the base commit",
+                )
+                .map_err(|d| vec![d])?
+                .is_empty()
+            {
+                protected_files.remove(path);
+            } else {
+                protected_files.insert(path.clone(), workflows_sha256.clone());
+            }
+        }
 
         let mut manifest = Self {
             base_git_sha,
@@ -136,15 +174,27 @@ impl BaselineManifest {
         let Some(path) = &self.workflows_rel_path else {
             return Ok(());
         };
-        let message = match fs::read(root.join(path)) {
-            Ok(bytes) if sha256_prefixed(&bytes) == self.workflows_sha256 => return Ok(()),
-            Ok(_) => format!(
-                "Workflow file '{path}' in the isolated worktree differs from the local configuration."
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                format!("Workflow file '{path}' is missing from the isolated worktree.")
+        let message = if !self.protected_files.contains_key(path) {
+            match fs::symlink_metadata(root.join(path)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    format!("Cannot inspect workflow file '{path}' in the isolated worktree ({e}).")
+                }
+                Ok(_) => format!("Workflow file '{path}' was created in the isolated worktree."),
             }
-            Err(e) => format!("Cannot read workflow file '{path}' in the isolated worktree ({e})."),
+        } else {
+            match fs::read(root.join(path)) {
+                Ok(bytes) if sha256_prefixed(&bytes) == self.workflows_sha256 => return Ok(()),
+                Ok(_) => format!(
+                    "Workflow file '{path}' in the isolated worktree differs from the local configuration."
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    format!("Workflow file '{path}' is missing from the isolated worktree.")
+                }
+                Err(e) => {
+                    format!("Cannot read workflow file '{path}' in the isolated worktree ({e}).")
+                }
+            }
         };
         Err(
             WorkflowDiagnostic::new(WorkflowDiagnosticCode::GuardrailViolation, message)
@@ -241,7 +291,9 @@ impl BaselineManifest {
                     }
                 }
                 for path in current_protected.keys() {
-                    if !self.protected_files.contains_key(path) {
+                    if !self.protected_files.contains_key(path)
+                        && self.workflows_rel_path.as_ref() != Some(path)
+                    {
                         diags.push(
                             WorkflowDiagnostic::new(
                                 WorkflowDiagnosticCode::GuardrailViolation,

@@ -1,7 +1,7 @@
 //! Only a retained, reviewed commit can be fast-forwarded from the workbench.
 use crate::status::{RebaseVerification, next_workflow_run_id};
 use crate::tasks::{Task, TaskDb};
-use crate::verify::run_verify_with_replay;
+use crate::verify::{RegressionChecks, ReplayResults, run_verify_with_replay};
 use crate::{
     BaselineManifest, StageKind, VerifyOutcome, VerifyRequest, VerifyTarget, WorkflowRunState,
     WorktreeSandbox, compile_workflows, expand_shard_env, lease_ports,
@@ -14,7 +14,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, atomic::AtomicBool};
 
-fn git(root: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .current_dir(root)
         .arg("--no-replace-objects")
@@ -151,7 +151,9 @@ pub fn delivery_base(task: &Task) -> &str {
     task.trace
         .rebase
         .as_ref()
-        .map_or(&task.status.base_git_sha, |v| &v.base_sha)
+        .map(|r| &r.base_sha)
+        .or_else(|| task.trace.follow_up.as_ref().map(|f| &f.base_sha))
+        .unwrap_or(&task.status.base_git_sha)
 }
 
 fn candidate(task: &Task) -> Result<&str> {
@@ -178,41 +180,181 @@ fn candidate(task: &Task) -> Result<&str> {
     Ok(sha)
 }
 
+const PATCH_LIMIT: usize = 1024 * 1024;
+
+pub(crate) fn patch_fits(bytes: &[u8]) -> bool {
+    bytes.len() <= PATCH_LIMIT && bytes.iter().filter(|b| **b == b'\n').count() <= 20000
+}
+
 pub fn patch(root: &Path, task: &Task) -> Result<String> {
     let sha = candidate(task)?;
+    read_patch(root, delivery_base(task), sha)
+}
+
+pub fn follow_up_patch(root: &Path, task: &Task) -> Result<String> {
+    let sha = candidate(task)?;
+    ensure!(
+        task.trace.follow_up.is_some() && task.trace.rebase.is_none(),
+        "The previous candidate is not on this base."
+    );
+    read_patch(root, &task.status.base_git_sha, sha)
+}
+
+fn read_patch(root: &Path, base: &str, sha: &str) -> Result<String> {
     let mut child = Command::new("git")
         .current_dir(root)
         .args([
             "--no-replace-objects",
+            "-c",
+            "core.quotePath=false",
             "diff",
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
             "--src-prefix=a/",
             "--dst-prefix=b/",
-            delivery_base(task),
+            base,
             sha,
             "--",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    const LIMIT: u64 = 1024 * 1024;
     let mut bytes = Vec::new();
     let read = child
         .stdout
         .take()
         .unwrap()
-        .take(LIMIT + 1)
+        .take(PATCH_LIMIT as u64 + 1)
         .read_to_end(&mut bytes);
     let status = child.wait()?;
     read?;
     ensure!(
-        bytes.len() <= LIMIT as usize && bytes.iter().filter(|b| **b == b'\n').count() <= 20000,
+        patch_fits(&bytes),
         "The diff exceeds 1 MiB or 20,000 lines. Review the commits in Git."
     );
     ensure!(status.success(), "The reviewed commits are unavailable.");
     String::from_utf8(bytes).context("The patch contains non-UTF-8 text. Review it in Git.")
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Feedback {
+    pub run_id: String,
+    pub candidate_sha: String,
+    #[serde(default)]
+    pub comments: Vec<LineComment>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineComment {
+    path: String,
+    side: String,
+    line: usize,
+    body: String,
+}
+
+// Only the stored task can supply the delivery base and commands to replay.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FollowUp {
+    #[serde(flatten)]
+    pub feedback: Feedback,
+    pub base_sha: String,
+    pub original_goal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regression: Option<RegressionChecks>,
+}
+
+impl LineComment {
+    fn matches(&self, patch: &str) -> bool {
+        let (header, prefix, column) = match self.side.as_str() {
+            "LEFT" => ("--- ", "a/", 0),
+            "RIGHT" => ("+++ ", "b/", 1),
+            _ => return false,
+        };
+        let mut file = false;
+        let mut in_hunk = false;
+        for line in patch.lines() {
+            if line.starts_with("diff --git ") {
+                file = false;
+                in_hunk = false;
+            } else if let Some(hunk) = line.strip_prefix("@@ ") {
+                in_hunk = true;
+                if file && let Some(range) = hunk.split_whitespace().nth(column) {
+                    let mut numbers = range[1..].split(',');
+                    let start = numbers
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let count = numbers.next().map_or(1, |s| s.parse().unwrap_or(0));
+                    if (start..start.saturating_add(count)).contains(&self.line) {
+                        return true;
+                    }
+                }
+            } else if !in_hunk && let Some(path) = line.strip_prefix(header) {
+                let path = path.trim_end_matches('\t');
+                let decoded = serde_json::from_str::<String>(path).ok();
+                file = decoded.as_deref().unwrap_or(path).strip_prefix(prefix) == Some(&self.path);
+            }
+        }
+        false
+    }
+}
+
+pub(crate) fn follow_up(
+    root: &Path,
+    db: &TaskDb,
+    launch: &crate::orchestrator::Launch,
+    feedback: &Feedback,
+) -> Result<FollowUp> {
+    let id = &feedback.run_id;
+    let _lock = db.delivery_lock()?;
+    let task = db.get(id)?.context("Unknown task.")?;
+    let sha = candidate(&task)?;
+    let base = delivery_base(&task);
+    ensure!(
+        task.delivery == "pending_review"
+            && task.status.stages.iter().any(|s| s.kind == "implement")
+            && launch.source.is_none()
+            && launch.workflow == task.status.workflow_type
+            && launch.branch == task.branch
+            && launch.base_sha == base
+            && feedback.candidate_sha == sha,
+        "The implementation changed or is no longer pending review. Refresh Changes."
+    );
+    check_ref(root, id, base, sha)?;
+    if !feedback.comments.is_empty() {
+        let patch = patch(root, &task)?;
+        for comment in &feedback.comments {
+            ensure!(!comment.body.trim().is_empty(), "Enter a comment.");
+            ensure!(
+                comment.matches(&patch),
+                "Invalid diff location. Refresh Changes."
+            );
+        }
+    }
+    let checks = task
+        .trace
+        .regression_checks(None)
+        .map_err(|d| anyhow::anyhow!(d.message))?;
+    Ok(FollowUp {
+        feedback: feedback.clone(),
+        base_sha: base.to_owned(),
+        original_goal: if let Some(previous) = task.trace.follow_up {
+            previous.original_goal
+        } else if let Some(source) = task.trace.github_source {
+            // A linked task's display title can come from an external author.
+            task.trace
+                .github_instructions
+                .filter(|s| !s.is_empty())
+                .unwrap_or(source.url)
+        } else {
+            task.status.goal
+        },
+        regression: (!checks.scripts.is_empty()).then_some(checks),
+    })
 }
 
 fn check_ref(root: &Path, id: &str, base: &str, sha: &str) -> Result<String> {
@@ -302,6 +444,7 @@ async fn replay_and_verify(
             cancel_flag: &Arc::new(AtomicBool::new(false)),
         },
         &checks,
+        &mut ReplayResults::default(),
     )
     .await
     {

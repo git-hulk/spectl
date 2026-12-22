@@ -506,7 +506,11 @@ fn is_working_tree_dirty(repo_root: &Path) -> Result<bool, WorkflowDiagnostic> {
     Ok(!String::from_utf8_lossy(&out.stdout).trim().is_empty())
 }
 
-fn run_git(cwd: &Path, args: &[&str], context: &str) -> Result<String, WorkflowDiagnostic> {
+pub(crate) fn run_git(
+    cwd: &Path,
+    args: &[&str],
+    context: &str,
+) -> Result<String, WorkflowDiagnostic> {
     let out = Command::new("git")
         .args(args)
         .current_dir(cwd)

@@ -1,6 +1,7 @@
 use crate::compiler::compile_workflows;
 use crate::delivery;
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
+use crate::github::{self, Source};
 use crate::guardrail::{BaselineManifest, compute_worktree_state_hash, verify_readonly_unchanged};
 use crate::model::{
     CompiledStage, CompiledWorkflow, ExecutionMode, StageKind, StageRoleBinding, WorkflowDefaults,
@@ -8,6 +9,7 @@ use crate::model::{
 use crate::plan::{
     CompiledFlowPlan, FlowDesign, PlanValidationContext, ShardPlan, compile_flow_plan,
 };
+use crate::pull_request::{self, PullRequest};
 use crate::runtime::{
     AgentCallError, AgentTurnRequest, REPRODUCE_STAGE, RegressionTest, ResearchOutput,
     ReviewVerdict, run_design_turn, run_implement_turn,
@@ -17,7 +19,7 @@ use crate::status::{
     ItemState, RoundRecord, StatusStore, VerifySummary, WorkflowRunState, WorkflowStatus,
     next_workflow_run_id,
 };
-use crate::tasks::{Reservation, RunOwner, diagnostic};
+use crate::tasks::{Reservation, RunOwner, TaskDb, diagnostic};
 use crate::verify::{VerifyOutcome, VerifyRequest, VerifyTarget};
 use anyhow::{Result as AnyResult, ensure};
 use chrono::Utc;
@@ -44,6 +46,9 @@ pub struct WorkflowRunOptions {
 }
 
 struct SharedRunEnv {
+    goal: String,
+    github: Option<Arc<github::Reference>>,
+    follow_up: Option<serde_json::Value>,
     repo_root: PathBuf,
     defaults: WorkflowDefaults,
     manifest: BaselineManifest,
@@ -53,6 +58,20 @@ struct SharedRunEnv {
     allow_protected_plan: bool,
     status: Arc<StatusStore>,
     cancel_flag: Arc<AtomicBool>,
+}
+
+impl SharedRunEnv {
+    fn context(&self, mut value: serde_json::Value) -> serde_json::Value {
+        if let Some(item) = &self.github {
+            value["goal"] = self.goal.as_str().into();
+            value["github"] = serde_json::json!({"source":item.source, "body":item.body});
+        }
+        if let Some(feedback) = &self.follow_up {
+            value["goal"] = self.goal.as_str().into();
+            value["followUp"] = feedback.clone();
+        }
+        value
+    }
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -67,8 +86,13 @@ struct DesignStageInput<'a> {
     stage: &'a CompiledStage,
     workflow: &'a CompiledWorkflow,
     worktree_dir: &'a Path,
-    goal: &'a str,
     research_notes: &'a [ResearchNote],
+}
+
+enum ReviewDiff<'a> {
+    WorkingTree(&'a str),
+    Branch,
+    PullRequest(&'a PullRequest),
 }
 
 struct ReviewBatchInput<'a> {
@@ -76,7 +100,7 @@ struct ReviewBatchInput<'a> {
     shard: &'a ShardPlan,
     design: &'a FlowDesign,
     shard_dir: &'a Path,
-    wave_base_sha: Option<&'a str>,
+    diff: ReviewDiff<'a>,
     round: usize,
     enforce_per_role_hash: bool,
 }
@@ -146,7 +170,12 @@ impl ShardLoopResult {
     }
 }
 
-fn reserve(opts: &WorkflowRunOptions, request: Option<(&str, &str)>) -> AnyResult<Reservation> {
+fn reserve(
+    opts: &WorkflowRunOptions,
+    request: Option<(&str, &str, &Launch)>,
+    github: Option<Arc<github::Reference>>,
+    follow_up: Option<delivery::FollowUp>,
+) -> AnyResult<Reservation> {
     let id = next_workflow_run_id();
     let started = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut initial = preflight_failed_status(
@@ -161,8 +190,19 @@ fn reserve(opts: &WorkflowRunOptions, request: Option<(&str, &str)>) -> AnyResul
     );
     initial.state = WorkflowRunState::Running;
     let secrets = project_secrets(&opts.config_path);
-    let branch = delivery::branch(&opts.repo_root).unwrap_or_default();
-    RunOwner::reserve(&opts.repo_root, &initial, branch, request, secrets)
+    let branch = match request {
+        Some((_, _, launch)) if follow_up.is_some() => launch.branch.clone(),
+        _ => delivery::branch(&opts.repo_root).unwrap_or_default(),
+    };
+    RunOwner::reserve(
+        &opts.repo_root,
+        &initial,
+        branch,
+        request.map(|(k, h, _)| (k, h)),
+        github,
+        follow_up,
+        secrets,
+    )
 }
 
 pub fn project_secrets(config: &Path) -> Vec<String> {
@@ -174,12 +214,25 @@ pub fn project_secrets(config: &Path) -> Vec<String> {
 pub struct Launch {
     pub workflow: String,
     pub goal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<delivery::Feedback>,
     pub branch: String,
     pub base_sha: String,
     pub workflow_digest: String,
 }
 
-pub fn start_web_run(
+fn review_only(workflow: &CompiledWorkflow) -> bool {
+    workflow.stages.iter().any(|s| s.kind == StageKind::Review)
+        && !workflow
+            .stages
+            .iter()
+            .any(|s| s.kind == StageKind::Implement)
+}
+
+pub async fn start_web_run(
+    db: &TaskDb,
     repo_root: PathBuf,
     workflows_path: PathBuf,
     config_path: PathBuf,
@@ -187,27 +240,73 @@ pub fn start_web_run(
     launch: Launch,
     key: &str,
 ) -> AnyResult<(String, Option<tokio::task::JoinHandle<WorkflowStatus>>)> {
+    if let Some(source) = &launch.source {
+        source.validate()?;
+    }
+    let inline = launch
+        .follow_up
+        .as_ref()
+        .is_some_and(|f| !f.comments.is_empty());
     ensure!(
-        !launch.goal.trim().is_empty() && launch.goal.len() <= 8192,
-        "Provide a goal of up to 8192 bytes."
-    );
-    ensure!(
-        delivery::branch(&repo_root)? == launch.branch
-            && delivery::head(&repo_root)? == launch.base_sha,
-        "The target branch changed. Reopen the task dialog."
+        (launch.source.is_some() || inline || !launch.goal.trim().is_empty())
+            && launch.goal.len() <= 8192,
+        "Provide a goal of up to 8192 bytes or add an inline comment."
     );
     let hash = spectl_core::compiler::sha256_prefixed(&serde_json::to_vec(&launch)?);
+    let goal = launch.goal.trim();
+    // Repeated submissions need neither a GitHub lookup nor a still-pending parent.
+    // Reservation rechecks the key atomically.
+    if let Some(id) = db.previous_run(key, &hash)? {
+        return Ok((id, None));
+    }
+    let follow_up = launch
+        .follow_up
+        .as_ref()
+        .map(|f| delivery::follow_up(&repo_root, db, &launch, f))
+        .transpose()?;
+    let linked = launch.source.is_some() || github::parse_url(goal).is_some();
+    let github = if follow_up.is_none() && linked {
+        let compiled = compile_workflows(&workflows_path)
+            .map_err(|_| anyhow::anyhow!("Cannot load workflows. Reopen the task dialog."))?;
+        let workflow = compiled
+            .workflows
+            .get(&launch.workflow)
+            .filter(|_| compiled.digest == launch.workflow_digest)
+            .ok_or_else(|| anyhow::anyhow!("The workflow changed. Reopen the task dialog."))?;
+        let item = github::resolve(
+            &repo_root,
+            launch.source.as_ref(),
+            goal,
+            review_only(workflow),
+            &cancel_flag,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+        Some(Arc::new(item))
+    } else {
+        None
+    };
+    ensure!(
+        follow_up.is_some()
+            || (delivery::branch(&repo_root)? == launch.branch
+                && delivery::head(&repo_root)? == launch.base_sha),
+        "The target branch changed. Reopen the task dialog."
+    );
     let opts = WorkflowRunOptions {
         repo_root,
         workflows_path,
         config_path,
         cancel_flag,
         workflow_type: Some(launch.workflow.clone()),
-        goal: launch.goal.trim().to_string(),
+        goal: if inline && goal.is_empty() {
+            "Address the inline comments".to_owned()
+        } else {
+            github.as_ref().map_or(goal, |g| &g.source.title).to_owned()
+        },
         commit: false,
         allow_protected_plan: false,
     };
-    match reserve(&opts, Some((key, &hash)))? {
+    match reserve(&opts, Some((key, &hash, &launch)), github, follow_up)? {
         Reservation::Existing(id) => Ok((id, None)),
         Reservation::New(owner) => {
             let id = owner.id.clone();
@@ -218,7 +317,7 @@ pub fn start_web_run(
 }
 
 pub async fn run_workflow(opts: WorkflowRunOptions) -> WorkflowStatus {
-    match reserve(&opts, None) {
+    match reserve(&opts, None, None, None) {
         Ok(Reservation::New(owner)) => run_owned(opts, owner, None).await,
         Ok(Reservation::Existing(_)) => unreachable!(),
         Err(e) => preflight_failed_status(
@@ -312,7 +411,7 @@ async fn execute(
         }
     };
 
-    let Some(workflow) = compiled_wfs.workflows.get(&selected_name).cloned() else {
+    let Some(mut workflow) = compiled_wfs.workflows.get(&selected_name).cloned() else {
         return preflight_failed_status(
             PreflightFailure {
                 run_id: &run_id,
@@ -328,6 +427,19 @@ async fn execute(
         );
     };
 
+    let inherited_checks = owner
+        .follow_up
+        .as_ref()
+        .is_some_and(|f| f.regression.is_some());
+    if inherited_checks {
+        // The original run already reproduced this bug on the unfixed base.
+        workflow
+            .stages
+            .retain(|stage| stage.name != REPRODUCE_STAGE);
+        for stage in &mut workflow.stages {
+            stage.requires.retain(|name| name != REPRODUCE_STAGE);
+        }
+    }
     let uses_profile = workflow
         .stages
         .iter()
@@ -359,11 +471,16 @@ async fn execute(
     let (forbidden_env_vars, secret_values, known_spec_ids) =
         inspect_project_auth_and_specs(cfg_opt);
 
-    let manifest = match BaselineManifest::capture(
+    let candidate = owner
+        .follow_up
+        .as_ref()
+        .map(|f| f.feedback.candidate_sha.as_str());
+    let manifest = match BaselineManifest::capture_at(
         &opts.repo_root,
         &opts.workflows_path,
         cfg_opt,
         &compiled_wfs.defaults.protected_paths,
+        candidate,
     ) {
         Ok(m) => m,
         Err(diags) => {
@@ -420,7 +537,11 @@ async fn execute(
         }
     };
 
-    let mut sandbox = match WorktreeSandbox::create(&opts.repo_root, &run_id, opts.commit) {
+    let sandbox = match candidate {
+        Some(sha) => WorktreeSandbox::create_at(&opts.repo_root, &run_id, sha),
+        None => WorktreeSandbox::create(&opts.repo_root, &run_id, opts.commit),
+    };
+    let mut sandbox = match sandbox {
         Ok(sb) => sb,
         Err(d) => {
             let code = if d.code == WorkflowDiagnosticCode::GuardrailViolation {
@@ -433,11 +554,11 @@ async fn execute(
     };
 
     if sandbox.base_git_sha() != manifest.base_git_sha
+        || compiled_wfs.digest != manifest.workflows_sha256
         || launch.as_ref().is_some_and(|input| {
-            input.base_sha != manifest.base_git_sha
+            candidate.unwrap_or(&input.base_sha) != manifest.base_git_sha
                 || input.branch != owner.branch
                 || input.workflow_digest != compiled_wfs.digest
-                || input.workflow_digest != manifest.workflows_sha256
         })
     {
         return status.finish(
@@ -457,7 +578,29 @@ async fn execute(
         return status.finish(WorkflowRunState::Error, ExitCode::Invalid.as_i32(), vec![d]);
     }
 
+    // Only user instructions and fixed defaults are trusted as agent goals.
+    let goal = match owner.github.as_deref() {
+        None => opts.goal,
+        Some(item) if !item.instructions.is_empty() => item.instructions.clone(),
+        Some(item) => match (item.source.kind, review_only(&workflow)) {
+            (github::Kind::Issue, false) => "Address the linked GitHub issue.",
+            (github::Kind::Issue, true) => "Review the branch against the linked GitHub issue.",
+            (github::Kind::Pr, false) => {
+                "Implement the change described by the linked pull request in this repository."
+            }
+            (github::Kind::Pr, true) => "Review the linked GitHub pull request.",
+        }
+        .to_owned(),
+    };
     let env = Arc::new(SharedRunEnv {
+        goal,
+        github: owner.github.clone(),
+        follow_up: owner.follow_up.as_ref().map(|f| {
+            serde_json::json!({
+                "originalGoal": f.original_goal, "baseSha": f.base_sha,
+                "candidateSha": f.feedback.candidate_sha, "comments": f.feedback.comments,
+            })
+        }),
         repo_root: opts.repo_root.clone(),
         defaults: compiled_wfs.defaults,
         manifest,
@@ -490,7 +633,6 @@ async fn execute(
                 match execute_research_stage(
                     stage,
                     sandbox.integration_dir(),
-                    &opts.goal,
                     &research_notes,
                     &env,
                 )
@@ -509,7 +651,6 @@ async fn execute(
                         stage,
                         workflow: &workflow,
                         worktree_dir: sandbox.integration_dir(),
-                        goal: &opts.goal,
                         research_notes: &research_notes,
                     },
                     &env,
@@ -551,14 +692,15 @@ async fn execute(
         && implement_stage.is_some()
         && verify_stage.is_some()
         && review_stage.is_none()
-        && research_notes
-            .iter()
-            .any(|note| note.output.regression_script.is_some());
+        && (inherited_checks
+            || research_notes
+                .iter()
+                .any(|note| note.output.regression_script.is_some()));
     if let Some(ref impl_st) = implement_stage {
         let plan = match flow_plan {
             Some(p) => p,
             None => {
-                let synth = synthesize_default_plan(&opts.goal, impl_st);
+                let synth = synthesize_default_plan(&env.goal, impl_st);
                 status.register_plan(&synth, env.defaults.max_rounds);
                 synth
             }
@@ -715,8 +857,9 @@ async fn execute(
 
     let branch_review = review_stage.as_ref().filter(|_| implement_stage.is_none());
     if let Some(stage) = branch_review {
-        let outcome =
-            execute_branch_review(stage, sandbox.integration_dir(), &opts.goal, &env).await;
+        let outcome = execute_branch_review(stage, sandbox.integration_dir(), &env).await;
+        // Review-only runs have nothing to deliver. Clean up before reporting completion.
+        sandbox.cleanup();
         if let Some(failure) = outcome.finish_if_failed(&status, &stage.name) {
             return failure;
         }
@@ -799,7 +942,6 @@ fn agent_response<T: serde::Serialize>(value: &T) -> Option<serde_json::Value> {
 async fn execute_research_stage(
     stage: &CompiledStage,
     worktree_dir: &Path,
-    goal: &str,
     research_notes: &[ResearchNote],
     env: &Arc<SharedRunEnv>,
 ) -> Result<Vec<ResearchNote>, (WorkflowRunState, i32, Vec<WorkflowDiagnostic>)> {
@@ -812,7 +954,7 @@ async fn execute_research_stage(
         )
     })?;
 
-    let mut ctx_json = serde_json::json!({ "goal": goal });
+    let mut ctx_json = env.context(serde_json::json!({ "goal": env.goal }));
     let upstream: Vec<_> = research_notes
         .iter()
         .filter(|note| stage.requires.contains(&note.stage))
@@ -821,9 +963,9 @@ async fn execute_research_stage(
         ctx_json["research"] = serde_json::json!(upstream);
     }
     let prompt = if stage.name == REPRODUCE_STAGE {
-        "Reproduce the bug locally without changing the worktree. Emit JSON { \"reproduced\": boolean, \"summary\": string, \"regressionScript\"?: string, \"citations\"?: string[], \"constraints\"?: string[] }. If you observed the reported failure, return true and include the exact steps as a repeatable, read-only Bash regressionScript run from the repository root with -eo pipefail. Assert the expected behavior. Exit 0 only when correct, 1 only for the reported bug, and 2 or higher for setup errors or inconclusive results. Use no credentials. The same script runs before and after the fix. If you cannot reproduce the bug reliably, return false, omit regressionScript and explain why."
+        "Reproduce the bug locally without changing the worktree. Emit JSON { \"reproduced\": boolean, \"summary\": string, \"regressionScript\"?: string, \"citations\"?: string[], \"constraints\"?: string[] }. If you observed the reported failure, return true and include the exact steps as a repeatable, read-only Bash regressionScript run from the repository root with -eo pipefail. Assert the expected behavior. Exit 0 only when correct, 1 only for the reported bug, and 2 or higher for setup errors or inconclusive results. Use no credentials. The same script runs before and after the fix. If you cannot reproduce the bug reliably, return false, omit regressionScript and explain why. Start summary with \"I observed:\" and a Markdown list of 1-3 short bullets covering the trigger and actual outcome. Put supporting evidence in a separate paragraph."
     } else {
-        "Research the repository in read-only mode for the given goal and emit JSON { \"summary\": string, \"citations\"?: string[], \"constraints\"?: string[] }."
+        "Research the repository in read-only mode for the given goal and emit JSON { \"summary\": string, \"citations\"?: string[], \"constraints\"?: string[] }. Start summary with \"I found:\" and a Markdown list of 1-3 short bullets about the goal. Keep references in citations and limitations in constraints."
     };
     let mut collected = Vec::with_capacity(stage.roles.len());
     let mut record = |role: String, output: ResearchOutput| {
@@ -1075,15 +1217,15 @@ async fn execute_design_stage(
                 note: None,
             },
         );
-        let ctx_json = serde_json::json!({
-            "goal": input.goal,
+        let ctx_json = env.context(serde_json::json!({
+            "goal": env.goal,
             "implementRoles": implement_roles,
             "reviewRoles": review_roles,
             "knownSpecIds": env.known_spec_ids,
             "research": input.research_notes,
-        });
+        }));
         let prompt = r#"Synthesize research in read-only mode. Emit a JSON object with apiVersion "spectl/v1alpha1", kind "FlowPlan", the original goal, design and a nonempty shards array.
-Include design.summary (string), design.contracts (string array) and optional design.assumptions (string array).
+Include design.summary (string), design.contracts (string array) and optional design.assumptions (string array). Start design.summary with "I propose:" and a Markdown list of 1-3 short bullets describing the main decisions. Keep implementation details in the shards.
 Give each shard a unique id, title, role from implementRoles, nonempty ownedPaths within that role's writable paths, designNotes (one string) and acceptanceCriteria (nonempty string array).
 Use requires for prerequisite shard IDs. Keep ownedPaths disjoint per parallel wave and exclude protected files. Use only knownSpecIds for specIds. Omit reviewRoles unless selecting a subset of the supplied reviewers."#;
         let req = AgentTurnRequest {
@@ -1444,7 +1586,10 @@ async fn run_single_shard_loop(
         .research_notes
         .iter()
         .any(|note| note.output.regression_script.is_some());
-    let mut impl_prompt = "Implement the assigned shard inside the current isolated worktree, staying strictly within shard.ownedPaths ∩ role.writablePaths without touching protected files. Address any reworkFeedback. Emit JSON { \"summary\": string, \"assumptions\": string[], \"selfVerified\": boolean }. Include checks run in summary and set selfVerified to true only after verifying the required behavior.".to_owned();
+    let mut impl_prompt = "Implement the assigned shard inside the current isolated worktree, staying strictly within shard.ownedPaths ∩ role.writablePaths without touching protected files. Address any reworkFeedback. Emit JSON { \"summary\": string, \"assumptions\": string[], \"selfVerified\": boolean }. Start summary with \"I changed:\" and a Markdown list of 1-3 short bullets describing the changes and checks run. Put supporting evidence in a separate paragraph. Set selfVerified to true only after verifying the required behavior.".to_owned();
+    if env.follow_up.is_some() {
+        impl_prompt.push_str(" Continue the existing implementation in this worktree. Address the user's goal and followUp.comments within this shard. LEFT refers to baseSha and RIGHT to candidateSha. Preserve previous work and regression tests.");
+    }
     if needs_regression {
         impl_prompt.push_str(
             r#" Turn research[].output.regressionScript into a permanent regression test in the project's normal suite. In this isolated worktree, git add ONLY the test changes before editing production code, even for inline tests. Keep that test-only snapshot staged on retries and leave the fix unstaged. On each retry, address the previous verification failures in context.reworkFeedback in the same worktree. Do not commit. Run each new test before and after the fix. Include "regressionTests": [{"file":"repository-relative test path","name":"exact new case name","command":"focused Bash command to run this case","failure":"literal output identifying the expected test failure","success":"literal output identifying the test pass"}]. The same command must print the case name and the corresponding distinct marker, exit nonzero for the reported failure and zero for success. Use normal test runner output, no credentials or worktree edits."#,
@@ -1467,7 +1612,7 @@ async fn run_single_shard_loop(
             },
         );
 
-        let impl_context = serde_json::json!({
+        let impl_context = env.context(serde_json::json!({
             "wave": ctx.wave_number,
             "round": round,
             "maxRounds": max_rounds,
@@ -1475,7 +1620,7 @@ async fn run_single_shard_loop(
             "shard": ctx.shard,
             "research": ctx.research_notes,
             "reworkFeedback": rework_feedback,
-        });
+        }));
         let impl_req = AgentTurnRequest {
             stage_name: &ctx.impl_stage.name,
             stage_kind: StageKind::Implement,
@@ -1581,7 +1726,7 @@ async fn run_single_shard_loop(
                     shard: &ctx.shard,
                     design: &ctx.plan_design,
                     shard_dir: &ctx.shard_dir,
-                    wave_base_sha: Some(&ctx.wave_base_sha),
+                    diff: ReviewDiff::WorkingTree(&ctx.wave_base_sha),
                     round,
                     enforce_per_role_hash: false,
                 };
@@ -1698,7 +1843,7 @@ async fn run_single_shard_loop(
                         shard: &ctx.shard,
                         design: &ctx.plan_design,
                         shard_dir: &ctx.shard_dir,
-                        wave_base_sha: Some(&ctx.wave_base_sha),
+                        diff: ReviewDiff::WorkingTree(&ctx.wave_base_sha),
                         round,
                         enforce_per_role_hash: true,
                     };
@@ -1802,13 +1947,31 @@ async fn run_single_shard_loop(
 async fn execute_branch_review(
     stage: &CompiledStage,
     worktree: &Path,
-    goal: &str,
     env: &Arc<SharedRunEnv>,
 ) -> ShardLoopResult {
     mark_stage_state(&env.status, &stage.name, ItemState::Running);
 
     // The whole branch is one review round, with no implementation or rework.
-    let plan = synthesize_default_plan(goal, stage);
+    let mut plan = synthesize_default_plan(&env.goal, stage);
+    let pr = match pull_request::checkout(
+        worktree,
+        &env.goal,
+        env.github.as_ref().map(|g| &g.source),
+        &env.cancel_flag,
+    )
+    .await
+    {
+        Ok(pr) => pr,
+        Err(d) if d.code == WorkflowDiagnosticCode::Cancelled => return ShardLoopResult::Cancelled,
+        Err(d) => return ShardLoopResult::RuntimeError(vec![d]),
+    };
+    if let Some(pr) = &pr {
+        if let Err(d) = env.manifest.verify_workflow_file(worktree) {
+            return ShardLoopResult::GuardrailViolation(vec![d]);
+        }
+        plan.waves[0][0].title = format!("PR {:.9}...{:.9}", pr.base_ref_oid, pr.head_ref_oid);
+        env.status.record_pull_request(pr);
+    }
     let shard = &plan.waves[0][0];
     env.status.register_plan(&plan, 1);
     update_shard_round_start(
@@ -1827,7 +1990,9 @@ async fn execute_branch_review(
         shard,
         design: &plan.design,
         shard_dir: worktree,
-        wave_base_sha: None,
+        diff: pr
+            .as_ref()
+            .map_or(ReviewDiff::Branch, ReviewDiff::PullRequest),
         round: 1,
         enforce_per_role_hash: true,
     };
@@ -1885,8 +2050,10 @@ async fn execute_fresh_reviews(
         return Ok((Vec::new(), Vec::new()));
     }
 
-    let diff_text = capture_review_diff(input.shard_dir, input.wave_base_sha)
+    let diff_text = capture_review_diff(input.shard_dir, input.diff)
         .map_err(|d| ShardLoopResult::RuntimeError(vec![d]))?;
+    env.status
+        .record_review_diff(&input.shard.id, input.round, &diff_text);
     let before_hash = if input.enforce_per_role_hash {
         Some(
             compute_worktree_state_hash(input.shard_dir)
@@ -2045,13 +2212,13 @@ async fn invoke_single_reviewer(
     input: SingleReviewerInput<'_>,
     env: &Arc<SharedRunEnv>,
 ) -> Result<ReviewVerdict, ShardLoopResult> {
-    let ctx_json = serde_json::json!({
+    let ctx_json = env.context(serde_json::json!({
         "round": input.round,
         "design": input.design,
         "shard": input.shard,
         "gitDiff": input.diff_text,
-    });
-    let prompt = "Conduct a fresh, read-only adversarial code review of gitDiff against shard acceptanceCriteria and design contracts. Do NOT modify any files. Emit JSON { \"approved\": boolean, \"findings\": [{ \"severity\": \"P0\"|\"P1\"|\"P2\"|\"P3\", \"title\": string, \"file\": string, \"line\"?: integer, \"detail\": string }], \"verificationNote\": string }. P0 (critical), P1 (high) and P2 (medium) block approval. P3 suggestions are advisory. Use verificationNote to describe what you checked and any gaps.";
+    }));
+    let prompt = r#"Conduct a fresh, read-only adversarial code review of gitDiff against shard acceptanceCriteria and design contracts. Do NOT modify any files. Emit JSON { "approved": boolean, "findings": [{ "severity": "P0"|"P1"|"P2"|"P3", "title": string, "file": string, "line"?: integer, "side"?: "LEFT"|"RIGHT", "detail": string, "suggestedFix"?: string }], "verificationNote": string }. Use a short title without priority labels or icons. Explain the problem, evidence and impact in detail. Put the smallest concrete correction in suggestedFix, separate from detail. Omit suggestedFix only when no reliable correction is known. Use Markdown without HTML or section labels. Anchor findings to a changed line in gitDiff. Use the repository-relative path without the diff prefix and the 1-based new line number (RIGHT). For a deletion use the old path, old line number and LEFT. Omit line and side only for file-level comments. P0 (critical), P1 (high) and P2 (medium) block approval. P3 suggestions are advisory. Start verificationNote with "I have checked:" followed by a blank line and 1-3 short Markdown bullets naming checks you actually performed. Put supporting evidence and any coverage gaps in a separate paragraph after the list. Keep individual issues in findings."#;
     let req = AgentTurnRequest {
         stage_name: input.stage_name,
         stage_kind: StageKind::Review,
@@ -2100,25 +2267,52 @@ fn collect_verdict_findings(
 
 fn capture_review_diff(
     worktree: &Path,
-    wave_base_sha: Option<&str>,
+    diff: ReviewDiff<'_>,
 ) -> Result<String, WorkflowDiagnostic> {
-    let revision = match wave_base_sha {
-        Some(sha) => sha.to_owned(),
-        None => format!(
+    let mut git = Command::new("git");
+    git.current_dir(worktree);
+    let temp;
+    let revision = match diff {
+        ReviewDiff::WorkingTree(sha) => {
+            // Include new files without staging anything in the implementer's index.
+            if !crate::guardrail::list_untracked_files(worktree)?.is_empty() {
+                temp = tempfile::tempdir().map_err(diagnostic)?;
+                let index = temp.path().join("index");
+                let original = delivery::git(worktree, &["rev-parse", "--git-path", "index"])
+                    .map_err(diagnostic)?;
+                std::fs::copy(worktree.join(original), &index).map_err(diagnostic)?;
+                let add = Command::new("git")
+                    .current_dir(worktree)
+                    .env("GIT_INDEX_FILE", &index)
+                    .args(["add", "--intent-to-add", "--", "."])
+                    .output()
+                    .map_err(diagnostic)?;
+                if !add.status.success() {
+                    return Err(diagnostic(String::from_utf8_lossy(&add.stderr)));
+                }
+                git.env("GIT_INDEX_FILE", index);
+            }
+            sha.to_owned()
+        }
+        ReviewDiff::PullRequest(pr) => format!("{}...{}", pr.base_ref_oid, pr.head_ref_oid),
+        ReviewDiff::Branch => format!(
             "{}...HEAD",
             delivery::main_branch(worktree).map_err(diagnostic)?
         ),
     };
-    let out = Command::new("git")
+    let out = git
         .args([
+            "-c",
+            "core.quotePath=false",
             "diff",
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             &revision,
             "--",
         ])
-        .current_dir(worktree)
         .output()
         .map_err(|e| diagnostic(format!("failed to capture git diff: {e}")))?;
     if !out.status.success() {
@@ -2128,7 +2322,7 @@ fn capture_review_diff(
             reason.trim()
         )));
     }
-    if wave_base_sha.is_none() && out.stdout.is_empty() {
+    if !matches!(diff, ReviewDiff::WorkingTree(_)) && out.stdout.is_empty() {
         return Err(diagnostic(format!(
             "No committed changes to review in {revision}."
         )));

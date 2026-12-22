@@ -354,9 +354,17 @@ fn compile_single_workflow(
     diags: &mut Vec<WorkflowDiagnostic>,
 ) -> CompiledWorkflow {
     let stages_obj = wf_val.as_object().expect("validated workflow stages");
+    // An object named "type" is still a custom stage in older configurations.
+    let kind = stages_obj
+        .get("type")
+        .filter(|v| v.as_str().is_some())
+        .map(|v| serde_json::from_value(v.to_serde_json()).expect("validated workflow type"));
     let mut stage_map: BTreeMap<String, CompiledStage> = BTreeMap::new();
 
     for (stage_name, stage_val) in stages_obj {
+        if stage_name == "type" && kind.is_some() {
+            continue;
+        }
         if let Some(compiled) = compile_stage(wf_name, stage_name, stage_val, env, diags) {
             stage_map.insert(stage_name.clone(), compiled);
         }
@@ -366,6 +374,7 @@ fn compile_single_workflow(
 
     CompiledWorkflow {
         name: wf_name.to_string(),
+        kind,
         stages: ordered,
     }
 }

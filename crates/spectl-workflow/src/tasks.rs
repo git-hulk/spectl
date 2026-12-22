@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use spectl_core::evidence::mask_secrets_and_controls;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -90,7 +91,28 @@ fn connect(path: &Path, write: bool) -> Result<Connection> {
     Ok(conn)
 }
 
+fn existing_request(conn: &Connection, key: &str, digest: &str) -> Result<Option<String>> {
+    let previous = conn
+        .query_row(
+            "SELECT id,request_digest FROM runs WHERE request_key=?1",
+            [key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((id, hash)) = previous else {
+        return Ok(None);
+    };
+    ensure!(
+        digest == hash,
+        "The request key was already used with different inputs."
+    );
+    Ok(Some(id))
+}
+
 impl TaskDb {
+    pub(crate) fn previous_run(&self, key: &str, digest: &str) -> Result<Option<String>> {
+        existing_request(&connect(&self.0, false)?, key, digest)
+    }
     pub fn open(root: &Path, secrets: &[String]) -> Result<Self> {
         let path = database_path(root)?;
         let parent = path.parent().unwrap();
@@ -173,23 +195,49 @@ impl TaskDb {
         let mut stmt = conn.prepare(
             "SELECT id,source,host,delivery,revision,
             json_extract(status,'$.goal'),json_extract(status,'$.workflowType'),
-            json_extract(status,'$.state'),json_extract(status,'$.startedAt')
+            json_extract(status,'$.state'),json_extract(status,'$.startedAt'),
+            json_extract(trace,'$.workflowKind'),json_extract(trace,'$.githubSource'),
+            (SELECT json_extract(value,'$.state') FROM json_each(status,'$.stages')
+             WHERE json_extract(value,'$.kind')='review' LIMIT 1)
             FROM runs ORDER BY started_ms DESC,id DESC LIMIT 100",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let mut rows = stmt.query([])?;
+        let mut tasks = Vec::new();
+        while let Some(row) = rows.next()? {
             let s = |i| row.get::<_, String>(i);
-            Ok(
-                serde_json::json!({"runId":s(0)?,"source":s(1)?,"hostState":s(2)?,
-                "delivery":s(3)?,"revision":row.get::<_,i64>(4)?,"goal":s(5)?,
-                "workflowType":s(6)?,"state":s(7)?,"startedAt":s(8)?}),
-            )
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            let mut task = serde_json::json!({
+                "runId":s(0)?, "source":s(1)?, "hostState":s(2)?,
+                "delivery":s(3)?, "revision":row.get::<_,i64>(4)?, "goal":s(5)?,
+                "workflowType":s(6)?, "state":s(7)?, "startedAt":s(8)?,
+                "workflowKind":row.get::<_, Option<String>>(9)?,
+                "reviewState":row.get::<_, Option<String>>(11)?
+            });
+            if let Some(source) = row.get::<_, Option<String>>(10)? {
+                task["githubSource"] = serde_json::from_str(&source)?;
+            }
+            tasks.push(task);
+        }
+        Ok(tasks)
     }
 
     // Only the current preview is shared across processes. Never put it in the history.
     pub(crate) fn live_path(&self, id: &str, index: usize) -> PathBuf {
         self.0.with_file_name(format!("{id}.{index}.live"))
+    }
+
+    pub(crate) fn review_path(&self, id: &str, shard: &str, round: usize) -> PathBuf {
+        // Keep arbitrary shard names out of paths, including on case-insensitive filesystems.
+        let key = Sha256::digest(shard);
+        self.0.with_file_name(format!("{id}.{round}.{key:x}.patch"))
+    }
+
+    pub fn review_patch(&self, id: &str, shard: &str, round: usize) -> Result<Option<String>> {
+        ensure!(valid_id(id), "Invalid run ID.");
+        let path = self.review_path(id, shard, round);
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return Ok(None);
+        }
+        Ok(Some(fs::read_to_string(path)?))
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Task>> {
@@ -283,7 +331,25 @@ impl TaskDb {
             .context("This candidate is already being verified.")
     }
 
-    fn owner_lock(&self, id: &str) -> Result<File> {
+    pub(crate) fn save_pr_review(
+        &self,
+        id: &str,
+        revision: i64,
+        review: &crate::pull_request::PublishedReview,
+    ) -> Result<()> {
+        let conn = connect(&self.0, true)?;
+        ensure!(
+            conn.execute(
+                "UPDATE runs SET trace=json_insert(trace,'$.pullRequest.reviews[#]',json(?1)),
+                revision=revision+1 WHERE id=?2 AND revision=?3 AND host='finished'",
+                params![serde_json::to_string(review)?, id, revision]
+            )? == 1,
+            "Task changed after submission."
+        );
+        Ok(())
+    }
+
+    pub(crate) fn owner_lock(&self, id: &str) -> Result<File> {
         ensure!(valid_id(id), "Invalid run ID");
         lock(&self.0.with_file_name(format!("{id}.lock")))
     }
@@ -353,7 +419,9 @@ pub(crate) struct RunOwner {
     pub id: String,
     pub branch: String,
     pub web: bool,
-    secrets: Vec<String>,
+    pub github: Option<Arc<crate::github::Reference>>,
+    pub follow_up: Option<crate::delivery::FollowUp>,
+    pub secrets: Vec<String>,
     conn: Mutex<Connection>,
     _lock: File,
 }
@@ -375,6 +443,7 @@ fn masked(value: &impl Serialize, secrets: &[String]) -> Result<String> {
                         key.as_str(),
                         "apiVersion"
                             | "kind"
+                            | "workflowKind"
                             | "runId"
                             | "startedAt"
                             | "baseGitSha"
@@ -403,6 +472,8 @@ impl RunOwner {
         status: &WorkflowStatus,
         branch: String,
         request: Option<(&str, &str)>,
+        github: Option<Arc<crate::github::Reference>>,
+        follow_up: Option<crate::delivery::FollowUp>,
         secrets: Vec<String>,
     ) -> Result<Reservation> {
         let db = TaskDb::open(root, &secrets)?;
@@ -412,23 +483,13 @@ impl RunOwner {
         let mut conn = connect(&db.0, true)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some((key, digest)) = request
-            && let Some((prev, hash)) = tx
-                .query_row(
-                    "SELECT id,request_digest FROM runs WHERE request_key=?1",
-                    [key],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                )
-                .optional()?
+            && let Some(id) = existing_request(&tx, key, digest)?
         {
-            ensure!(
-                digest == hash,
-                "The request key was already used with different inputs."
-            );
-            return Ok(Reservation::Existing(prev));
+            return Ok(Reservation::Existing(id));
         }
         tx.execute(
-            "INSERT INTO runs(id,started_ms,source,branch,host,status,request_key,request_digest)
-            VALUES(?1,?2,?3,?4,'running',?5,?6,?7)",
+            "INSERT INTO runs(id,started_ms,source,branch,host,status,request_key,request_digest,trace)
+            VALUES(?1,?2,?3,?4,'running',?5,?6,?7,?8)",
             params![
                 id,
                 chrono::Utc::now().timestamp_millis(),
@@ -436,7 +497,8 @@ impl RunOwner {
                 branch,
                 masked(status, &secrets)?,
                 request.map(|r| r.0),
-                request.map(|r| r.1)
+                request.map(|r| r.1),
+                masked(&Trace::for_launch(github.as_deref(), follow_up.clone()), &secrets)?,
             ],
         )?;
         tx.commit()?;
@@ -445,6 +507,8 @@ impl RunOwner {
             id,
             branch,
             web,
+            github,
+            follow_up,
             secrets,
             conn: Mutex::new(conn),
             _lock: lease,

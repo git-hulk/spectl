@@ -183,6 +183,7 @@ fn render_workflows(stack: &DetectedStack) -> WorkflowScaffold {
     let _ = writeln!(out);
     let _ = writeln!(out, "workflows:");
     let _ = writeln!(out, "  feature:");
+    let _ = writeln!(out, "    type: feature");
     let _ = writeln!(out, "    research:");
     let _ = writeln!(out, "      mode: parallel");
     let _ = writeln!(out, "      requires: []");
@@ -218,6 +219,7 @@ fn render_workflows(stack: &DetectedStack) -> WorkflowScaffold {
     let _ = writeln!(out, "      roles: [design, correctness, security]");
     let _ = writeln!(out);
     let _ = writeln!(out, "  fixes:");
+    let _ = writeln!(out, "    type: fixes");
     let _ = writeln!(out, "    reproduce:");
     let _ = writeln!(out, "      kind: research");
     let _ = writeln!(out, "      requires: []");
@@ -239,6 +241,7 @@ fn render_workflows(stack: &DetectedStack) -> WorkflowScaffold {
     let _ = writeln!(out, "            run: \"{}\"", stack.fixes_check_cmd);
     let _ = writeln!(out);
     let _ = writeln!(out, "  code-review:");
+    let _ = writeln!(out, "    type: code-review");
     let _ = writeln!(out, "    review:");
     let _ = writeln!(out, "      mode: parallel");
     let _ = writeln!(out, "      requires: []");
