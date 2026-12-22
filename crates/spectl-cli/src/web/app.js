@@ -623,7 +623,9 @@ function inspect() {
     ? button('tab2', 'Open review' + icon('arrow'), '', 'btn step')
     : pending(task)
       ? button('tab3', 'View changes', 'code', 'btn step')
-      : ''
+      : stage.kind === 'verify' && task.delivery === 'landed' && task.candidateSha
+        ? button('tab3', 'View merged changes', 'code', 'btn step')
+        : ''
   return `<div class="between"><div class="group"><h2>${l.name}</h2>
     ${(tab === 0 || failure) && p.round ? roundStatus(l, p) : badge(esc(p.label || p.short), p.type === 'block' ? 'bad' : p.type === 'ok' ? 'good' : 'active', glyphFor(p))}
     <span class="sub role">${esc(role)} ${agent(stage, role)}</span><time class="sub">${p.historical ? '' : interval(p)}</time>
