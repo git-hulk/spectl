@@ -440,10 +440,31 @@ teardown:
     );
 }
 
-/// A forbidden result must fail when it is compared with a captured value.
+/// A forbidden result must fail whether it is compared with a captured value or arrives late.
 #[tokio::test]
-async fn negative_checks_detect_equal_captures() {
-    let app = Router::new().route("/item", get(async || Json(json!({"id": "item-1"}))));
+async fn negative_checks_detect_equal_captures_and_late_effects() {
+    let sink = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let app = Router::new()
+        .route("/item", get(async || Json(json!({"id": "item-1"}))))
+        .route(
+            "/act",
+            post(async move |Query(q): Query<BTreeMap<String, String>>| {
+                if q.contains_key("notify") {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        reqwest::Client::new()
+                            .post(format!("http://{sink}/hook"))
+                            .send()
+                            .await
+                            .unwrap();
+                    });
+                }
+                (StatusCode::ACCEPTED, Json(json!({})))
+            }),
+        );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -457,10 +478,13 @@ async fn negative_checks_detect_equal_captures() {
 apiVersion: spectl/v1alpha1
 kind: Config
 name: negative
+defaults: {{scenarioTimeout: 2000}}
 profiles:
   local:
     services:
       api: {{type: HTTP, baseUrl: "http://{addr}"}}
+    effects:
+      hook: {{type: HTTP_SINK, listen: "http://{sink}"}}
 "#
         ),
     )
@@ -492,6 +516,26 @@ profiles:
             ),
         );
     }
+    for (name, query, duration) in [
+        ("late", "[{name: notify, value: '1'}]", 600),
+        ("quiet", "[]", 300),
+        ("cut_short", "[]", 60000),
+    ] {
+        write_spec(
+            name,
+            &format!(
+                r#"
+  - id: act
+    request: {{method: POST, path: [act], query: {query}}}
+    expect: {{status: 202}}
+    effects:
+      - effect: hook
+        consistently: {{duration: {duration}, interval: 30}}
+        expect: [{{id: silent, path: $.count, op: eq, value: 0}}]
+"#
+            ),
+        );
+    }
 
     let proj = load_and_compile_project(&tmp.path().join("spectl.config.yaml")).unwrap();
     let selected: Vec<_> = proj.scenarios.iter().collect();
@@ -514,9 +558,16 @@ profiles:
     for (id, expected) in [
         ("neg.eq", GateScenarioStatus::Pass),
         ("neg.neq", GateScenarioStatus::Fail),
+        ("neg.late", GateScenarioStatus::Fail),
+        ("neg.quiet", GateScenarioStatus::Pass),
+        ("neg.cut_short", GateScenarioStatus::Error),
     ] {
         assert_eq!(by_id[id].status, expected, "{id}: {:?}", by_id[id].steps);
     }
+    assert_eq!(
+        by_id["neg.cut_short"].steps.as_ref().unwrap()[0].code,
+        Some(DiagnosticCode::Timeout)
+    );
     let compared = &by_id["neg.neq"].steps.as_ref().unwrap()[1].assertions;
     let expected = compared
         .iter()

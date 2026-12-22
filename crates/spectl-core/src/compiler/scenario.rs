@@ -7,10 +7,10 @@ use crate::error::{Diagnostic, DiagnosticCode};
 use crate::jsonpath::{JsonPath, is_sensitive_header_name};
 use crate::model::{
     AssertionOp, CaptureSource, CompiledAssertion, CompiledEffectAssertion, CompiledEffectCheck,
-    CompiledRequest, CompiledScenario, CompiledStep, EventuallyPolicy, GraphqlErrorsPolicy,
-    GraphqlRequestPlan, HeaderSelection, HttpMethod, HttpRequestPlan, ObservationSelector,
-    QueryParamPlan, ResponseMode, ScenarioMetadata, ScriptPlan, ScriptShell, SseOptions,
-    StepOperation, StepPhase, StringOrRef, ValueTemplate,
+    CompiledRequest, CompiledScenario, CompiledStep, ConsistentlyPolicy, EventuallyPolicy,
+    GraphqlErrorsPolicy, GraphqlRequestPlan, HeaderSelection, HttpMethod, HttpRequestPlan,
+    ObservationSelector, QueryParamPlan, ResponseMode, ScenarioMetadata, ScriptPlan, ScriptShell,
+    SseOptions, StepOperation, StepPhase, StringOrRef, ValueTemplate,
 };
 use crate::schema::{SchemaKind, validate_against_schema};
 use crate::value::{SpecNumber, SpecValue};
@@ -1676,6 +1676,47 @@ struct StepEffectsCompileCtx<'a> {
     declared_captures: &'a mut BTreeSet<String>,
 }
 
+/// Returns `(window, interval)` in milliseconds for `eventually` or `consistently`.
+fn compile_effect_window(
+    eff_obj: &BTreeMap<String, SpecValue>,
+    key: &str,
+    window_key: &str,
+    ctx: &StepEffectsCompileCtx<'_>,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<(u64, u64)> {
+    let obj = eff_obj.get(key)?.as_object()?;
+    let effect = eff_obj["effect"].as_str().expect("validated effect name");
+    let millis = |name: &str| {
+        obj.get(name)
+            .and_then(SpecValue::as_number)
+            .and_then(SpecNumber::to_u64_exact)
+    };
+    let window = millis(window_key).expect("validated effect window");
+    let interval = millis("interval").unwrap_or(50);
+
+    let mut reject = |message: String| {
+        diags.push(
+            Diagnostic::new(DiagnosticCode::SchemaError, message)
+                .with_file(ctx.display_file)
+                .with_spec(ctx.spec_id)
+                .with_step(ctx.step_id),
+        );
+    };
+    if !eff_obj.contains_key("expect") {
+        reject(format!(
+            "effect check '{effect}' in step '{}' declares '{key}' without 'expect' assertions",
+            ctx.step_id
+        ));
+    }
+    if interval > window {
+        reject(format!(
+            "effect '{effect}' in step '{}' has {key}.interval ({interval}) greater than {key}.{window_key} ({window})",
+            ctx.step_id
+        ));
+    }
+    Some((window, interval))
+}
+
 fn compile_step_effects(
     effects_opt: Option<&SpecValue>,
     ctx: &mut StepEffectsCompileCtx<'_>,
@@ -1727,46 +1768,23 @@ fn compile_step_effects(
                 map
             });
 
-        let mut eventually = None;
-        if let Some(ev_obj) = eff_obj.get("eventually").and_then(SpecValue::as_object) {
-            if !has_expect {
-                diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::SchemaError,
-                        format!(
-                            "effect check '{effect}' in step '{}' declares 'eventually' without 'expect' assertions",
-                            ctx.step_id
-                        ),
-                    )
-                    .with_file(ctx.display_file)
-                    .with_spec(ctx.spec_id)
-                    .with_step(ctx.step_id),
-                );
-            }
-            let timeout = ev_obj["timeout"]
-                .as_number()
-                .and_then(SpecNumber::to_u64_exact)
-                .expect("validated eventually timeout");
-            let interval = ev_obj
-                .get("interval")
-                .and_then(SpecValue::as_number)
-                .and_then(SpecNumber::to_u64_exact)
-                .unwrap_or(50);
-            if interval > timeout {
-                diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::SchemaError,
-                        format!(
-                            "effect '{effect}' in step '{}' has eventually.interval ({interval}) greater than eventually.timeout ({timeout})",
-                            ctx.step_id
-                        ),
-                    )
-                    .with_file(ctx.display_file)
-                    .with_spec(ctx.spec_id)
-                    .with_step(ctx.step_id),
-                );
-            }
-            eventually = Some(EventuallyPolicy { timeout, interval });
+        let eventually = compile_effect_window(eff_obj, "eventually", "timeout", ctx, diags)
+            .map(|(timeout, interval)| EventuallyPolicy { timeout, interval });
+        let consistently = compile_effect_window(eff_obj, "consistently", "duration", ctx, diags)
+            .map(|(duration, interval)| ConsistentlyPolicy { duration, interval });
+        if eventually.is_some() && consistently.is_some() {
+            diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::SchemaError,
+                    format!(
+                        "effect check '{effect}' in step '{}' cannot combine 'eventually' and 'consistently'; declare two effect checks in order",
+                        ctx.step_id
+                    ),
+                )
+                .with_file(ctx.display_file)
+                .with_spec(ctx.spec_id)
+                .with_step(ctx.step_id),
+            );
         }
 
         let sanitized_eff: String = effect
@@ -1947,6 +1965,7 @@ fn compile_step_effects(
             effect,
             params,
             eventually,
+            consistently,
             expect,
             capture,
             diff,

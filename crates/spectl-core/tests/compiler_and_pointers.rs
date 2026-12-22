@@ -201,6 +201,58 @@ steps:
     }
 }
 
+/// `eventually` returns on the first passing sample, so it cannot observe that a sink stays empty.
+#[test]
+fn rejects_eventually_that_already_passes_on_an_empty_sink() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("specs")).unwrap();
+    fs::write(
+        tmp.path().join("spectl.config.yaml"),
+        r#"
+apiVersion: spectl/v1alpha1
+kind: Config
+name: sink
+profiles:
+  local:
+    services:
+      api: {type: HTTP, baseUrl: http://127.0.0.1:9}
+    effects:
+      hook: {type: HTTP_SINK, listen: http://127.0.0.1:19081}
+"#,
+    )
+    .unwrap();
+    let resolve = |policy: &str, count: u64| {
+        fs::write(
+            tmp.path().join("specs/s1.yaml"),
+            format!(
+                r#"
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata: {{id: orders.sink, title: T, owner: O}}
+rule: R
+steps:
+  - id: s1
+    request: {{method: POST, path: [orders]}}
+    expect: {{status: 202}}
+    effects:
+      - effect: hook
+        {policy}
+        expect: [{{path: $.count, op: eq, value: {count}}}]
+"#
+            ),
+        )
+        .unwrap();
+        let proj = load_and_compile_project(&tmp.path().join("spectl.config.yaml")).unwrap();
+        let selected: Vec<_> = proj.scenarios.iter().collect();
+        resolve_profile_for_scenarios(&proj.config, "local", &selected, |_| None).map(|_| ())
+    };
+    let errs = resolve("eventually: {timeout: 500}", 0).unwrap_err();
+    assert_eq!(errs[0].code, DiagnosticCode::SchemaError);
+    assert!(errs[0].message.contains("consistently"), "{errs:?}");
+    resolve("eventually: {timeout: 500}", 1).unwrap();
+    resolve("consistently: {duration: 500}", 0).unwrap();
+}
+
 /// A05: Missing service or auth in selected profile; missing credential env -> INVALID before any selected request.
 #[test]
 fn a05_missing_target_actor_or_env_fails_preflight() {

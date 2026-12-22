@@ -7,6 +7,7 @@ use crate::compiler::{
     is_json_content_type, is_sensitive_env_name, urls_share_host_port, validate_base_url,
     validate_http_sink_listen_url,
 };
+use crate::effect::passes_on_empty_sink;
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::model::{
     CompiledRequest, CompiledScenario, ConfigScriptConfig, EffectObserverConfig, HttpMethod,
@@ -269,6 +270,22 @@ pub fn validate_logical_profile_bindings(
                                 DiagnosticCode::SchemaError,
                                 format!(
                                     "effect '{}' in profile '{profile_name}' has type 'HTTP_SINK' and does not accept 'params'",
+                                    eff_chk.effect
+                                ),
+                            )
+                            .with_file(&scen.file)
+                            .with_spec(&scen.metadata.id)
+                            .with_step(&step.id),
+                        );
+                    }
+                    Some(EffectObserverConfig::HttpSink { .. })
+                        if eff_chk.eventually.is_some() && passes_on_empty_sink(eff_chk) =>
+                    {
+                        diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::SchemaError,
+                                format!(
+                                    "effect '{}' uses 'eventually', but its assertions already pass before HTTP_SINK receives a request; use 'consistently' to check the whole window",
                                     eff_chk.effect
                                 ),
                             )

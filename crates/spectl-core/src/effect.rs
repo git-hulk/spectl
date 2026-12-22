@@ -1,5 +1,5 @@
 //! Built-in `HTTP_SINK` loopback mock/spy servers, parameterized `SCRIPT` and `HTTP` side-effect
-//! probes, and `testify`-style `eventually` convergence polling.
+//! probes, `testify`-style `eventually` convergence polling and `consistently` windows.
 
 use crate::adapter::http::resolve_value_template;
 use crate::assertion::{evaluate_effect_assertion, expected_evidence};
@@ -8,8 +8,8 @@ use crate::error::{Diagnostic, DiagnosticCode};
 use crate::evidence::{AssertionEvidence, TypedValueEvidence, mask_secrets_and_controls};
 use crate::jsonpath::{JsonPath, Resolved, is_sensitive_header_name};
 use crate::model::{
-    CompiledStep, HttpMethod, HttpSinkRouteConfig, HttpSinkStubBody, ProjectDefaults, StepPhase,
-    ValueTemplate,
+    CompiledEffectCheck, CompiledStep, HttpMethod, HttpSinkRouteConfig, HttpSinkStubBody,
+    ProjectDefaults, StepPhase, ValueTemplate,
 };
 use crate::parser::{MAX_NESTING_DEPTH, parse_json_strict};
 use crate::profile::{ResolvedEffectObserver, ResolvedProfile};
@@ -59,17 +59,27 @@ impl ActiveEffects {
     fn snapshot(&self, effect_name: &str) -> Option<SpecValue> {
         let sink = self.sinks.get(effect_name)?;
         let buf = sink.buffer.lock().ok()?;
-        let mut map = BTreeMap::new();
-        map.insert(
-            "count".to_string(),
-            SpecValue::Number(SpecNumber::from_u64(buf.count)),
-        );
-        map.insert(
-            "requests".to_string(),
-            SpecValue::Array(buf.requests.clone()),
-        );
-        Some(SpecValue::Object(map))
+        Some(sink_snapshot(buf.count, buf.requests.clone()))
     }
+}
+
+fn sink_snapshot(count: u64, requests: Vec<SpecValue>) -> SpecValue {
+    SpecValue::Object(BTreeMap::from([
+        (
+            "count".to_string(),
+            SpecValue::Number(SpecNumber::from_u64(count)),
+        ),
+        ("requests".to_string(), SpecValue::Array(requests)),
+    ]))
+}
+
+/// Whether an `HTTP_SINK` check passes with no captured requests, so `eventually` never waits.
+pub(crate) fn passes_on_empty_sink(check: &CompiledEffectCheck) -> bool {
+    let empty = sink_snapshot(0, Vec::new());
+    check.expect.iter().all(|assertion| {
+        evaluate_effect_assertion(&check.effect, &empty, assertion, &BTreeMap::new())
+            .is_ok_and(|outcome| outcome.passed)
+    })
 }
 
 pub(crate) struct EffectSinkGuard {
@@ -413,10 +423,16 @@ pub(crate) async fn evaluate_step_effects(
         let ev_deadline_opt = eff_chk
             .eventually
             .map(|ev| (Instant::now() + Duration::from_millis(ev.timeout)).min(env.phase_deadline));
-        let ev_interval = eff_chk
-            .eventually
-            .map(|ev| Duration::from_millis(ev.interval))
-            .unwrap_or_default();
+        let hold_until = eff_chk
+            .consistently
+            .map(|policy| Instant::now() + Duration::from_millis(policy.duration));
+        let interval = Duration::from_millis(
+            eff_chk
+                .eventually
+                .map(|policy| policy.interval)
+                .or(eff_chk.consistently.map(|policy| policy.interval))
+                .unwrap_or_default(),
+        );
 
         enum LastAttempt {
             AssertionMismatch(Vec<AssertionEvidence>),
@@ -434,25 +450,14 @@ pub(crate) async fn evaluate_step_effects(
                 );
             }
 
-            let Some(remaining_phase) = env.phase_deadline.checked_duration_since(Instant::now())
-            else {
-                if last_attempt.is_none() {
-                    return StepEffectsOutcome::Error(
-                        DiagnosticCode::Timeout,
-                        format!(
-                            "phase deadline expired before evaluating effect '{}'",
-                            eff_chk.effect
-                        ),
-                    );
-                }
-                break;
-            };
+            let sampled_at = Instant::now();
+            let remaining_phase = env.phase_deadline.saturating_duration_since(sampled_at);
             if remaining_phase.is_zero() {
                 if last_attempt.is_none() {
                     return StepEffectsOutcome::Error(
                         DiagnosticCode::Timeout,
                         format!(
-                            "phase deadline expired before evaluating effect '{}'",
+                            "phase deadline expired before effect '{}' was fully evaluated",
                             eff_chk.effect
                         ),
                     );
@@ -528,11 +533,12 @@ pub(crate) async fn evaluate_step_effects(
                         }
                     }
 
-                    if tick_passed {
+                    if !tick_passed {
+                        last_attempt = Some(LastAttempt::AssertionMismatch(tick_evidences));
+                    } else if hold_until.is_none_or(|end| sampled_at >= end) {
                         converged = Some((snapshot, tick_evidences));
                         break;
                     }
-                    last_attempt = Some(LastAttempt::AssertionMismatch(tick_evidences));
                 }
                 Err((code, msg)) => {
                     if matches!(
@@ -545,16 +551,16 @@ pub(crate) async fn evaluate_step_effects(
                 }
             }
 
-            let Some(ev_deadline) = ev_deadline_opt else {
+            let failed = last_attempt.is_some();
+            let Some(deadline) = ev_deadline_opt.or(hold_until.filter(|_| !failed)) else {
                 break;
             };
-            let Some(rem) = ev_deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            if rem.is_zero() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            // A `consistently` window always ends with a sample taken after it elapsed.
+            if rem.is_zero() && hold_until.is_none() {
                 break;
             }
-            let sleep_dur = ev_interval.min(rem);
+            let sleep_dur = interval.min(rem);
             tokio::select! {
                 _ = tokio::time::sleep(sleep_dur) => {}
                 _ = wait_for_cancel(env.cancel_flag) => {

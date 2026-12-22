@@ -202,6 +202,18 @@ fn effect_check_to_normalized_spec_value(eff: &CompiledEffectCheck, phase: StepP
         );
         m.insert("eventually".to_string(), SpecValue::Object(evm));
     }
+    if let Some(policy) = eff.consistently {
+        let fields = [("duration", policy.duration), ("interval", policy.interval)];
+        m.insert(
+            "consistently".to_string(),
+            SpecValue::Object(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), SpecValue::Number(SpecNumber::from_u64(v))))
+                    .collect(),
+            ),
+        );
+    }
     if !eff.expect.is_empty() {
         m.insert(
             "expect".to_string(),

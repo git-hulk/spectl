@@ -11,7 +11,7 @@ regression ratchet for **HTTP/JSON**, **GraphQL**, and **SSE** services.
 
 Write declarative behavioral scenarios once in YAML or JSON and verify any
 implementation with deterministic assertions, first-class side-effect probes
-(`HTTP_SINK`, `SCRIPT`, `HTTP`) with `eventually` polling, strict
+(`HTTP_SINK`, `SCRIPT`, `HTTP`) with `eventually` and `consistently` checks, strict
 `known-failures.yaml` (`XFAIL`/`XPASS`) regression gates, and `reference` vs
 `candidate` differential comparison (`spectl diff`).
 

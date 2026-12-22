@@ -282,6 +282,15 @@
         "interval": { "type": "integer", "minimum": 10, "maximum": 10000 }
       }
     },
+    "consistentlyPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["duration"],
+      "properties": {
+        "duration": { "type": "integer", "minimum": 1, "maximum": 600000 },
+        "interval": { "type": "integer", "minimum": 10, "maximum": 10000 }
+      }
+    },
     "retryPolicy": {
       "type": "object",
       "additionalProperties": false,
@@ -307,6 +316,7 @@
         "effect": { "type": "string", "minLength": 1 },
         "params": { "type": "object" },
         "eventually": { "$ref": "#/$defs/eventuallyPolicy" },
+        "consistently": { "$ref": "#/$defs/consistentlyPolicy" },
         "expect": {
           "type": "array",
           "minItems": 1,
@@ -324,6 +334,7 @@
         "effect": { "type": "string", "minLength": 1 },
         "params": { "type": "object" },
         "eventually": { "$ref": "#/$defs/eventuallyPolicy" },
+        "consistently": { "$ref": "#/$defs/consistentlyPolicy" },
         "expect": {
           "type": "array",
           "minItems": 1,

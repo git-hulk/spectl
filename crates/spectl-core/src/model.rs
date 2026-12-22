@@ -631,6 +631,13 @@ pub struct EventuallyPolicy {
     pub interval: u64,
 }
 
+/// Every sample taken until `duration` elapses must satisfy `expect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsistentlyPolicy {
+    pub duration: u64,
+    pub interval: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledEffectAssertion {
     pub id: String,
@@ -643,6 +650,7 @@ pub struct CompiledEffectCheck {
     pub effect: String,
     pub params: Option<BTreeMap<String, ValueTemplate>>,
     pub eventually: Option<EventuallyPolicy>,
+    pub consistently: Option<ConsistentlyPolicy>,
     pub expect: Vec<CompiledEffectAssertion>,
     pub capture: BTreeMap<String, JsonPath>,
     pub diff: Vec<JsonPath>,
