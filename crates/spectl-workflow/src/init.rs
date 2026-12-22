@@ -123,6 +123,11 @@ fn render_workflows_yaml(stack: &DetectedStack) -> String {
     let _ = writeln!(out, "    APP_BASE_URL: \"http://127.0.0.1:${{PORT_0}}\"");
     let _ = writeln!(out);
     let _ = writeln!(out, "roles:");
+    let _ = writeln!(out, "  reproducer:");
+    let _ = writeln!(
+        out,
+        "    description: \"Reproduce the bug locally. Return the exact steps as a read-only Bash regressionScript that checks the expected behavior, or explain why reproduction failed.\""
+    );
     let _ = writeln!(out, "  codebase:");
     let _ = writeln!(
         out,
@@ -203,8 +208,12 @@ fn render_workflows_yaml(stack: &DetectedStack) -> String {
     let _ = writeln!(out, "      roles: [design, correctness, security]");
     let _ = writeln!(out);
     let _ = writeln!(out, "  fixes:");
-    let _ = writeln!(out, "    research:");
+    let _ = writeln!(out, "    reproduce:");
+    let _ = writeln!(out, "      kind: research");
     let _ = writeln!(out, "      requires: []");
+    let _ = writeln!(out, "      roles: [reproducer]");
+    let _ = writeln!(out, "    research:");
+    let _ = writeln!(out, "      requires: [\"reproduce\"]");
     let _ = writeln!(out, "      roles: [codebase]");
     let _ = writeln!(out, "    implement:");
     let _ = writeln!(out, "      requires: [\"research\"]");
@@ -218,10 +227,6 @@ fn render_workflows_yaml(stack: &DetectedStack) -> String {
     let _ = writeln!(out, "        - id: unit_test");
     let _ = writeln!(out, "          script:");
     let _ = writeln!(out, "            run: \"{}\"", stack.fixes_check_cmd);
-    let _ = writeln!(out, "    review:");
-    let _ = writeln!(out, "      mode: parallel");
-    let _ = writeln!(out, "      requires: [\"verify\"]");
-    let _ = writeln!(out, "      roles: [correctness, security]");
     let _ = writeln!(out);
     let _ = writeln!(out, "  code-review:");
     let _ = writeln!(out, "    review:");

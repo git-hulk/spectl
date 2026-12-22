@@ -188,7 +188,7 @@ function makeLanes() {
       tracks[track] = end
       const type =
         a.passed == null ? (a.endMs == null && running(task) ? 'live' : 'stopped') : a.passed ? 'ok' : 'block'
-      const short = kind === 'implement' ? (round > 1 ? 'Rework' : 'Code') : title(kind)
+      const short = kind === 'implement' ? (round > 1 ? 'Rework' : 'Code') : title(activityStage.name)
       pieces.push({
         ...a,
         key: 'p' + i,

@@ -14,6 +14,7 @@ const WORKFLOW_STATUS_SCHEMA_RAW: &str =
 pub(crate) enum WorkflowSchemaKind {
     Workflows,
     FlowPlan,
+    ReproductionOutput,
     ResearchOutput,
     CoderOutput,
     ReviewVerdict,
@@ -45,6 +46,7 @@ fn build_sub_validator(raw: &str, target_ref: Option<&str>) -> jsonschema::Valid
 fn validator_for(kind: WorkflowSchemaKind) -> &'static jsonschema::Validator {
     static WORKFLOWS_V: OnceLock<jsonschema::Validator> = OnceLock::new();
     static FLOW_PLAN_V: OnceLock<jsonschema::Validator> = OnceLock::new();
+    static REPRODUCTION_OUT_V: OnceLock<jsonschema::Validator> = OnceLock::new();
     static RESEARCH_OUT_V: OnceLock<jsonschema::Validator> = OnceLock::new();
     static CODER_OUT_V: OnceLock<jsonschema::Validator> = OnceLock::new();
     static REVIEW_OUT_V: OnceLock<jsonschema::Validator> = OnceLock::new();
@@ -57,6 +59,9 @@ fn validator_for(kind: WorkflowSchemaKind) -> &'static jsonschema::Validator {
         WorkflowSchemaKind::FlowPlan => {
             FLOW_PLAN_V.get_or_init(|| build_sub_validator(FLOW_PLAN_SCHEMA_RAW, None))
         }
+        WorkflowSchemaKind::ReproductionOutput => REPRODUCTION_OUT_V.get_or_init(|| {
+            build_sub_validator(FLOW_AGENT_IO_SCHEMA_RAW, Some("#/$defs/reproductionOutput"))
+        }),
         WorkflowSchemaKind::ResearchOutput => RESEARCH_OUT_V.get_or_init(|| {
             build_sub_validator(FLOW_AGENT_IO_SCHEMA_RAW, Some("#/$defs/researchOutput"))
         }),

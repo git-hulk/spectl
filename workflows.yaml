@@ -12,6 +12,8 @@ defaults:
     APP_BASE_URL: "http://127.0.0.1:${PORT_0}"
 
 roles:
+  reproducer:
+    description: "Reproduce the bug locally. Return the exact steps as a read-only Bash regressionScript that checks the expected behavior, or explain why reproduction failed."
   codebase:
     description: "Research codebase module boundaries, call graphs, and adjacent implementations"
   contracts:
@@ -57,8 +59,12 @@ workflows:
       roles: [design, correctness, security]
 
   fixes:
-    research:
+    reproduce:
+      kind: research
       requires: []
+      roles: [reproducer]
+    research:
+      requires: ["reproduce"]
       roles: [codebase]
     implement:
       requires: ["research"]
@@ -69,7 +75,9 @@ workflows:
         - id: unit_test
           script:
             run: "cargo test --workspace --locked"
+
+  code-review:
     review:
       mode: parallel
-      requires: ["verify"]
-      roles: [correctness, security]
+      requires: []
+      roles: [design, correctness, security]

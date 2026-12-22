@@ -1,11 +1,15 @@
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
-use crate::model::{CompiledWorkflow, StageKind};
+use crate::model::{CompiledWorkflow, StageKind, WorkflowDefaults};
 use crate::plan::CompiledFlowPlan;
-use crate::runtime::{AgentCallError, AgentTurnRequest, LivePreview, ReviewVerdict};
+use crate::runtime::{
+    AgentCallError, AgentTurnRequest, LivePreview, REPRODUCE_STAGE, ResearchOutput, ReviewVerdict,
+};
 use crate::sandbox::workflow_cache_root;
 use crate::schema::{WorkflowSchemaKind, validate_serde_workflow_schema};
 use crate::tasks::{RunOwner, TaskDb, database_path, diagnostic};
-use crate::verify::{VerifyOutcome, VerifyRequest, VerifyTarget, run_verify_stage};
+use crate::verify::{
+    RegressionChecks, VerifyOutcome, VerifyRequest, VerifyTarget, run_verify_with_replay,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -203,6 +207,57 @@ struct Activity {
 }
 
 impl Trace {
+    pub(crate) fn regression_checks(
+        &self,
+        shard: Option<&str>,
+    ) -> Result<RegressionChecks, WorkflowDiagnostic> {
+        let scripts = self
+            .activities
+            .iter()
+            .filter(|a| a.stage == REPRODUCE_STAGE && a.passed == Some(true))
+            .map(|a| {
+                a.response
+                    .as_ref()
+                    .and_then(|r| r["regressionScript"].as_str())
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        WorkflowDiagnostic::new(
+                            WorkflowDiagnosticCode::AgentOutputInvalid,
+                            "Missing original reproduction script. Run the workflow again.",
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut checks = RegressionChecks {
+            scripts,
+            tests: Vec::new(),
+        };
+        if checks.scripts.is_empty() {
+            return Ok(checks);
+        }
+        // Earlier attempts may have declared obsolete tests. Use only the latest implementation per shard.
+        let mut seen = std::collections::BTreeSet::new();
+        for activity in self.activities.iter().rev() {
+            let (Some(id), Some(response)) = (activity.shard.as_deref(), &activity.response) else {
+                continue;
+            };
+            if shard.is_some_and(|s| id != s) || !seen.insert(id) {
+                continue;
+            }
+            let tests = serde_json::from_value::<Vec<crate::RegressionTest>>(
+                response["regressionTests"].clone(),
+            )
+            .map_err(|_| {
+                WorkflowDiagnostic::new(
+                    WorkflowDiagnosticCode::AgentOutputInvalid,
+                    "Missing regression test commands. Run the workflow again.",
+                )
+            })?;
+            checks.tests.extend(tests);
+        }
+        Ok(checks)
+    }
+
     pub(crate) fn active_outputs(&mut self) -> impl Iterator<Item = (usize, &mut LivePreview)> {
         self.activities
             .iter_mut()
@@ -467,13 +522,36 @@ impl StatusStore {
         result
     }
 
+    pub async fn research(
+        &self,
+        req: &AgentTurnRequest<'_>,
+        defaults: &WorkflowDefaults,
+    ) -> Result<ResearchOutput, AgentCallError> {
+        let (index, path) = self.begin_agent(req);
+        let result = crate::runtime::run_research_turn(req, &path, defaults).await;
+        self.end(
+            index,
+            (!matches!(result, Err(AgentCallError::Cancelled)))
+                .then_some(result.as_ref().is_ok_and(ResearchOutput::passed)),
+            result
+                .as_ref()
+                .ok()
+                .and_then(|out| serde_json::to_value(out).ok()),
+        );
+        result
+    }
+
     pub async fn verify(&self, req: &VerifyRequest<'_>, round: usize) -> VerifyOutcome {
         let shard = match &req.target {
             VerifyTarget::Shard { shard_id, .. } => Some(*shard_id),
             _ => None,
         };
         let index = self.begin(&req.stage.name, "verify", shard, round, vec![]);
-        let result = run_verify_stage(req).await;
+        let checks = self.inner.lock().unwrap().trace.regression_checks(shard);
+        let result = match checks {
+            Ok(checks) => run_verify_with_replay(req, &checks).await,
+            Err(d) => VerifyOutcome::RuntimeError(vec![d]),
+        };
         self.end(
             index,
             (!matches!(result, VerifyOutcome::Cancelled))

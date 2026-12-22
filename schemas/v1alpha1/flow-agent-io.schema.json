@@ -3,11 +3,27 @@
   "$id": "https://spectl.local/schemas/v1alpha1/flow-agent-io.schema.json",
   "title": "spectl Workflow Agent I/O Payloads",
   "oneOf": [
+    { "$ref": "#/$defs/reproductionOutput" },
     { "$ref": "#/$defs/researchOutput" },
     { "$ref": "#/$defs/coderOutput" },
     { "$ref": "#/$defs/reviewVerdict" }
   ],
   "$defs": {
+    "reproductionOutput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["summary", "reproduced"],
+      "if": { "properties": { "reproduced": { "const": true } } },
+      "then": { "required": ["regressionScript"] },
+      "else": { "not": { "required": ["regressionScript"] } },
+      "properties": {
+        "summary": { "$ref": "#/$defs/researchOutput/properties/summary" },
+        "reproduced": { "type": "boolean" },
+        "regressionScript": { "type": "string", "pattern": "\\S" },
+        "citations": { "$ref": "#/$defs/researchOutput/properties/citations" },
+        "constraints": { "$ref": "#/$defs/researchOutput/properties/constraints" }
+      }
+    },
     "researchOutput": {
       "type": "object",
       "additionalProperties": false,
@@ -34,7 +50,22 @@
           "type": "array",
           "items": { "type": "string" }
         },
-        "selfVerified": { "type": "boolean" }
+        "selfVerified": { "type": "boolean" },
+        "regressionTests": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["file", "name", "command", "failure", "success"],
+            "properties": {
+              "file": { "type": "string", "pattern": "\\S" },
+              "name": { "type": "string", "pattern": "\\S" },
+              "command": { "type": "string", "pattern": "\\S" },
+              "failure": { "type": "string", "pattern": "\\S" },
+              "success": { "type": "string", "pattern": "\\S" }
+            }
+          }
+        }
       }
     },
     "reviewFinding": {

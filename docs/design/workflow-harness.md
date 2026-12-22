@@ -142,6 +142,8 @@ defaults:
 
 # 1. Top-level shared role pool: define once, reuse by name across multiple workflows
 roles:
+  reproducer:
+    description: "Reproduce the bug locally. Return the exact steps as a read-only Bash regressionScript that checks the expected behavior, or explain why reproduction failed."
   codebase:
     description: "Research codebase module boundaries, upstream/downstream call graphs, and adjacent implementations"
   contracts:
@@ -199,8 +201,12 @@ workflows:
       roles: [design, correctness, security]
 
   fixes:
-    research:
+    reproduce:
+      kind: research
       requires: []
+      roles: [reproducer]
+    research:
+      requires: ["reproduce"]
       roles: [codebase]
     implement:
       requires: ["research"]
@@ -211,10 +217,6 @@ workflows:
       checks:
         - id: unit_test
           script: { run: "cargo test --workspace --locked" }
-    review:
-      mode: parallel
-      requires: ["verify"]
-      roles: [correctness, security]
 
   code-review:
     review:
@@ -222,6 +224,22 @@ workflows:
       requires: []
       roles: [design, correctness, security]
 ```
+
+The Bug Fixer workflow (`fixes`) runs `reproduce → research → implement → verify`. Before research starts, the reproducer must return `"reproduced": true` and a read-only Bash `regressionScript`. The runner executes that script on the original code. If the agent reports `false` or the script already passes, the workflow stops with `FAST_FAIL` and `NOT_REPRODUCED`. Missing or invalid output causes `ERROR` and `AGENT_OUTPUT_INVALID`.
+
+The researcher receives the reproduction evidence in `context.research` and the implementer receives both reports. During `implement`, turn the script's inputs and expected behavior into a permanent test in the project's normal suite. In the isolated shard worktree, stage only the tests with `git add` before editing production code. Keep that snapshot staged through retries and leave the fix unstaged. This also works for inline tests in the same file as the fix. Run the test before and after the fix and report it in `regressionTests` on every round.
+
+Each `verify` round reruns the reproduction script on the candidate. The runner applies the staged test changes from the reported files to a fresh worktree at the shard's base commit and checks that the candidate still contains those changes. It runs the same focused command in both trees. The original must fail with the expected assertion and the candidate must pass. Both runs must print the test name and the corresponding literal output marker. An unrelated failure or timeout stops verification with an error.
+
+Missing tests, names absent from added lines, a test that already passes or a persistent bug trigger rework within `maxRounds`. After integration and during **Rebase & Verify**, the reproduction script and the latest regression tests from each shard must pass on the combined changes before the configured checks and profile run. Failures block delivery.
+
+The runner executes the script and test commands from the worktree root under Bash with `-eo pipefail` and the workflow's `shardEnv`. Use a trusted, isolated runner. Commands must leave the worktree unchanged and contain no credentials. The following exit codes apply to `regressionScript` only.
+
+| Script exit | Original code | Candidate code |
+| --- | --- | --- |
+| `0` | Expected behavior already present. Stop. | Fix confirmed. Continue verification. |
+| `1` | Reported bug confirmed. Continue to research. | Bug still present. Fail verification. |
+| Other exit or timeout | Stop with a runtime error. | Stop with a runtime error. |
 
 When a workflow has a `review` stage and no `implement` stage, the reviewers run once on the committed branch diff (`git diff <main-branch>...HEAD`). This includes changes since the merge base and excludes uncommitted edits and changes made only on the main branch. The runner checks local Git refs in order (`origin/HEAD`, `main`, `origin/main`, `master`, `origin/master`) without fetching. A missing base or empty diff stops the run before any reviewer starts.
 
@@ -270,7 +288,8 @@ Add three Draft 2020-12 JSON Schemas under `schemas/v1alpha1/`:
      - `allowProtected` (boolean, default `false`; allowed to be `true` only when the user explicitly authorizes a contract-authoring wave on the CLI via `--allow-protected-plan`);
      - `maxRounds` (optional override for `defaults.maxRounds`).
 2. **`flow-agent-io.schema.json`**:
-   - `CoderOutput`: `{ summary: string, assumptions: string[], selfVerified: boolean }`.
+   - A research stage named `reproduce` returns `{ reproduced: boolean, summary: string, regressionScript?: string, citations?: string[], constraints?: string[] }`. Include `regressionScript` exactly when `reproduced` is `true`. Otherwise, explain what prevented reproduction in `summary`.
+   - `CoderOutput` contains `{ summary: string, assumptions: string[], selfVerified: boolean, regressionTests?: [{ file: string, name: string, command: string, failure: string, success: string }] }`. A shard with a reproduction script must report at least one test. Use the repository-relative file path, the exact new case name, a focused Bash command and distinct failure and success markers from the test runner.
    - `ReviewVerdict`: `{ approved: boolean, findings: [{ severity: "P0"|"P1"|"P2"|"P3", title: string, file: string, line?: integer, detail: string }], verificationNote: string }`. A review passes if and only if `approved == true` and zero `P0`, `P1`, or `P2` findings are present.
 3. **`workflow-status.schema.json`** (`WorkflowStatus` / `FlowReport`, read live by `spectl workflow status` and emitted when `run` finishes):
    - Records `runId`, `workflowType`, `goal`, `state` (`RUNNING | PASSED | FAST_FAIL | ERROR | CANCELLED`), `startedAt` / `elapsedMs`, `baseGitSha`, `baselineManifestDigest`, per-stage and per-role live states and round trajectories (`PENDING | RUNNING | PASSED | REJECTED | FAST_FAIL`, per-round `verify` summaries, resolved blocking findings, `P3` suggestions, integrated commit SHAs), final full-suite verification results, `diagnostics`, and `exitCode`.
@@ -300,7 +319,7 @@ spectl workflow runtime list                              # Detect local agent r
 Exit codes align strictly with `spectl_core::error::ExitCode`:
 
 - `0`: `init` scaffolded successfully; `list` validated cleanly; `status` queried successfully; `run` passed all verification and review gates and landed cleanly.
-- `1`: Any shard in `run` hit `FAST_FAIL` (failed `verify` or still had `P0`–`P2` `REVIEW_REJECTED` findings within `maxRounds`), or post-integration full verification failed.
+- `1`: Reproduction failed (`NOT_REPRODUCED`), a shard hit `FAST_FAIL` (failed `verify` or still had `P0`–`P2` `REVIEW_REJECTED` findings within `maxRounds`), or post-integration full verification failed.
 - `2`: `workflows.yaml` or `FlowPlan` preflight / guardrail violation (`SCHEMA_ERROR`, unknown `--type` or `UNKNOWN_ROLE`, `PLAN_OVERLAP`, `BaselineManifest` / `protectedPaths` tampering triggering `GUARDRAIL_VIOLATION`, writes outside `ownedPaths` triggering `SCOPE_VIOLATION`, or `--commit` requested on a dirty main working tree).
 - `3`: Infrastructure or runtime execution error (`WORKTREE_ERROR`, `AGENT_EXECUTION_FAILED`, `AGENT_OUTPUT_INVALID`, `SERVICE_START_FAILED`, `PROFILE_HOOK_FAILED`, or patch landing conflict).
 - `4`: `spectl workflow list` found zero workflows defined, or `spectl workflow status` found no matching run record.
@@ -308,7 +327,7 @@ Exit codes align strictly with `spectl_core::error::ExitCode`:
 
 #### 3.4 Diagnostic Codes, Credential Isolation, and Offline Guarantees
 
-- Add stable workflow diagnostic codes aligned with the [error.rs](../../crates/spectl-core/src/error.rs) hierarchy: `UNKNOWN_WORKFLOW`, `UNKNOWN_ROLE`, `STAGE_CYCLE`, `PLAN_OVERLAP`, `GUARDRAIL_VIOLATION`, `SCOPE_VIOLATION`, `AGENT_EXECUTION_FAILED`, `AGENT_OUTPUT_INVALID`, `REVIEW_REJECTED`, and `WORKTREE_ERROR`.
+- Add stable workflow diagnostic codes aligned with the [error.rs](../../crates/spectl-core/src/error.rs) hierarchy: `UNKNOWN_WORKFLOW`, `UNKNOWN_ROLE`, `STAGE_CYCLE`, `PLAN_OVERLAP`, `GUARDRAIL_VIOLATION`, `SCOPE_VIOLATION`, `AGENT_EXECUTION_FAILED`, `AGENT_OUTPUT_INVALID`, `NOT_REPRODUCED`, `REVIEW_REJECTED`, and `WORKTREE_ERROR`.
 - **Hard isolation between target service credentials and coding agents**: `research`, `design`, `implement`, and `review` role subprocesses inherit only a minimal toolchain environment allowlist (`PATH`, `HOME`, `USER`, `LANG`, `TERM`, `TMPDIR`, build caches, and the local agent CLI's own authentication variables) and **never receive** business API tokens from `profiles.<profile>.auth`, preventing prompt-injection payloads inside test fixtures from exfiltrating service credentials; all diagnostic outputs pass through `mask_secrets_and_controls`.
 - **Zero side effects for offline commands**: `spectl validate`, `spectl lint`, `spectl workflow list`, and `spectl workflow status` remain 100% offline—they make no network calls, spawn no service or agent processes, and create no worktrees.
 

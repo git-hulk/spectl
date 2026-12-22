@@ -1,7 +1,11 @@
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
-use crate::model::{RuntimeKind, StageKind, StageRoleBinding};
+use crate::model::{RuntimeKind, StageKind, StageRoleBinding, WorkflowDefaults};
+use crate::sandbox::{expand_shard_env, lease_ports};
 use crate::schema::{FLOW_PLAN_SCHEMA_RAW, WorkflowSchemaKind, validate_serde_workflow_schema};
-use crate::verify::{build_toolchain_env, drain_bounded, kill_pg, wait_until_cancelled};
+use crate::verify::{
+    CheckExecResult, build_toolchain_env, drain_bounded, kill_pg, run_reproduction,
+    wait_until_cancelled,
+};
 use serde::{Deserialize, Serialize};
 use spectl_core::evidence::mask_secrets_and_controls;
 use spectl_core::loader::{MAX_DOCUMENT_BYTES, resolve_contained_path};
@@ -34,6 +38,7 @@ const AGENT_CLI_AUTH_ALLOWLIST: &[&str] = &[
 
 const MAX_SKILL_FILE_BYTES: usize = 65_536;
 const RUNTIME_PROBE_TIMEOUT_MS: u64 = 5_000;
+pub(crate) const REPRODUCE_STAGE: &str = "reproduce";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -71,10 +76,20 @@ pub struct RuntimeInspection {
 #[serde(rename_all = "camelCase")]
 pub struct ResearchOutput {
     pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reproduced: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regression_script: Option<String>,
     #[serde(default)]
     pub citations: Vec<String>,
     #[serde(default)]
     pub constraints: Vec<String>,
+}
+
+impl ResearchOutput {
+    pub(crate) fn passed(&self) -> bool {
+        self.reproduced != Some(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +98,17 @@ pub struct CoderOutput {
     pub summary: String,
     pub assumptions: Vec<String>,
     pub self_verified: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regression_tests: Vec<RegressionTest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegressionTest {
+    pub file: String,
+    pub name: String,
+    pub command: String,
+    pub failure: String,
+    pub success: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,18 +243,23 @@ pub(crate) enum AgentCallError {
 pub(crate) async fn run_research_turn(
     req: &AgentTurnRequest<'_>,
     live_path: &Path,
+    defaults: &WorkflowDefaults,
 ) -> Result<ResearchOutput, AgentCallError> {
     let val = invoke_agent_json(req, live_path).await?;
     let json_val = val.to_serde_json();
     validate_serde_workflow_schema(
-        WorkflowSchemaKind::ResearchOutput,
+        if req.stage_name == REPRODUCE_STAGE {
+            WorkflowSchemaKind::ReproductionOutput
+        } else {
+            WorkflowSchemaKind::ResearchOutput
+        },
         &json_val,
         &req.role.name,
         WorkflowDiagnosticCode::AgentOutputInvalid,
     )
     .map_err(AgentCallError::Diagnostic)?;
 
-    serde_json::from_value(json_val).map_err(|e| {
+    let mut output: ResearchOutput = serde_json::from_value(json_val).map_err(|e| {
         AgentCallError::Diagnostic(vec![WorkflowDiagnostic::new(
             WorkflowDiagnosticCode::AgentOutputInvalid,
             format!(
@@ -236,7 +267,35 @@ pub(crate) async fn run_research_turn(
                 req.role.name
             ),
         )])
-    })
+    })?;
+    if let Some(script) = &output.regression_script {
+        if mask_secrets_and_controls(script, req.secret_values) != *script {
+            return Err(AgentCallError::Diagnostic(vec![WorkflowDiagnostic::new(
+                WorkflowDiagnosticCode::AgentOutputInvalid,
+                "regressionScript must not contain secrets or control characters",
+            )]));
+        }
+        let ports = lease_ports(defaults.ports_per_shard)
+            .map_err(|d| AgentCallError::Diagnostic(vec![d]))?;
+        let env = expand_shard_env(
+            &defaults.shard_env,
+            &ports.release(),
+            REPRODUCE_STAGE,
+            req.worktree_dir,
+        );
+        match run_reproduction(script, req.worktree_dir, &env, req.cancel_flag).await {
+            CheckExecResult::Failed { .. } => {}
+            CheckExecResult::Passed(_) => {
+                output.reproduced = Some(false);
+                output.regression_script = None;
+                output.summary =
+                    "The regression script already passed on the original code.".into();
+            }
+            CheckExecResult::RuntimeError(d) => return Err(AgentCallError::Diagnostic(vec![d])),
+            CheckExecResult::Cancelled => return Err(AgentCallError::Cancelled),
+        }
+    }
+    Ok(output)
 }
 
 pub(crate) async fn run_design_turn(
@@ -260,7 +319,7 @@ pub(crate) async fn run_implement_turn(
     )
     .map_err(AgentCallError::Diagnostic)?;
 
-    serde_json::from_value(json_val).map_err(|e| {
+    let output: CoderOutput = serde_json::from_value(json_val).map_err(|e| {
         AgentCallError::Diagnostic(vec![WorkflowDiagnostic::new(
             WorkflowDiagnosticCode::AgentOutputInvalid,
             format!(
@@ -268,7 +327,18 @@ pub(crate) async fn run_implement_turn(
                 req.role.name
             ),
         )])
-    })
+    })?;
+    for test in &output.regression_tests {
+        if test.failure == test.success
+            || mask_secrets_and_controls(&test.command, req.secret_values) != test.command
+        {
+            return Err(AgentCallError::Diagnostic(vec![WorkflowDiagnostic::new(
+                WorkflowDiagnosticCode::AgentOutputInvalid,
+                "regressionTests requires distinct failure and success markers and a command without secrets or control characters",
+            )]));
+        }
+    }
+    Ok(output)
 }
 
 pub(crate) async fn run_review_turn(

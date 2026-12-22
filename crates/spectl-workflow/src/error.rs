@@ -18,6 +18,7 @@ pub enum WorkflowDiagnosticCode {
     ServiceStartFailed,
     AgentExecutionFailed,
     AgentOutputInvalid,
+    NotReproduced,
     ReviewRejected,
     Cancelled,
 }
@@ -38,6 +39,7 @@ impl WorkflowDiagnosticCode {
             Self::ServiceStartFailed => "SERVICE_START_FAILED",
             Self::AgentExecutionFailed => "AGENT_EXECUTION_FAILED",
             Self::AgentOutputInvalid => "AGENT_OUTPUT_INVALID",
+            Self::NotReproduced => "NOT_REPRODUCED",
             Self::ReviewRejected => "REVIEW_REJECTED",
             Self::Cancelled => "CANCELLED",
         }

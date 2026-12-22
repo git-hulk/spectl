@@ -9,8 +9,8 @@ use crate::plan::{
     CompiledFlowPlan, FlowDesign, PlanValidationContext, ShardPlan, compile_flow_plan,
 };
 use crate::runtime::{
-    AgentCallError, AgentTurnRequest, ResearchOutput, ReviewVerdict, run_design_turn,
-    run_implement_turn, run_research_turn,
+    AgentCallError, AgentTurnRequest, REPRODUCE_STAGE, RegressionTest, ResearchOutput,
+    ReviewVerdict, run_design_turn, run_implement_turn,
 };
 use crate::sandbox::{WorktreeSandbox, expand_shard_env, lease_ports};
 use crate::status::{
@@ -54,12 +54,20 @@ struct SharedRunEnv {
     cancel_flag: Arc<AtomicBool>,
 }
 
+#[derive(Clone, serde::Serialize)]
+struct ResearchNote {
+    #[serde(skip)]
+    stage: String,
+    role: String,
+    output: ResearchOutput,
+}
+
 struct DesignStageInput<'a> {
     stage: &'a CompiledStage,
     workflow: &'a CompiledWorkflow,
     worktree_dir: &'a Path,
     goal: &'a str,
-    research_notes: &'a [(String, ResearchOutput)],
+    research_notes: &'a [ResearchNote],
 }
 
 struct ReviewBatchInput<'a> {
@@ -460,7 +468,7 @@ async fn execute(
         cancel_flag: Arc::clone(&opts.cancel_flag),
     });
 
-    let mut research_notes: Vec<(String, ResearchOutput)> = Vec::new();
+    let mut research_notes = Vec::new();
     let mut flow_plan: Option<CompiledFlowPlan> = None;
 
     for stage in &workflow.stages {
@@ -478,8 +486,14 @@ async fn execute(
 
         match stage.kind {
             StageKind::Research => {
-                match execute_research_stage(stage, sandbox.integration_dir(), &opts.goal, &env)
-                    .await
+                match execute_research_stage(
+                    stage,
+                    sandbox.integration_dir(),
+                    &opts.goal,
+                    &research_notes,
+                    &env,
+                )
+                .await
                 {
                     Ok(notes) => research_notes.extend(notes),
                     Err((state, code, diags)) => {
@@ -815,8 +829,9 @@ async fn execute_research_stage(
     stage: &CompiledStage,
     worktree_dir: &Path,
     goal: &str,
+    research_notes: &[ResearchNote],
     env: &Arc<SharedRunEnv>,
-) -> Result<Vec<(String, ResearchOutput)>, (WorkflowRunState, i32, Vec<WorkflowDiagnostic>)> {
+) -> Result<Vec<ResearchNote>, (WorkflowRunState, i32, Vec<WorkflowDiagnostic>)> {
     mark_stage_state(&env.status, &stage.name, ItemState::Running);
     let before_hash = compute_worktree_state_hash(worktree_dir).map_err(|d| {
         (
@@ -826,7 +841,41 @@ async fn execute_research_stage(
         )
     })?;
 
+    let mut ctx_json = serde_json::json!({ "goal": goal });
+    let upstream: Vec<_> = research_notes
+        .iter()
+        .filter(|note| stage.requires.contains(&note.stage))
+        .collect();
+    if !upstream.is_empty() {
+        ctx_json["research"] = serde_json::json!(upstream);
+    }
+    let prompt = if stage.name == REPRODUCE_STAGE {
+        "Reproduce the bug locally without changing the worktree. Emit JSON { \"reproduced\": boolean, \"summary\": string, \"regressionScript\"?: string, \"citations\"?: string[], \"constraints\"?: string[] }. If you observed the reported failure, return true and include the exact steps as a repeatable, read-only Bash regressionScript run from the repository root with -eo pipefail. Assert the expected behavior. Exit 0 only when correct, 1 only for the reported bug, and 2 or higher for setup errors or inconclusive results. Use no credentials. The same script runs before and after the fix. If you cannot reproduce the bug reliably, return false, omit regressionScript and explain why."
+    } else {
+        "Research the repository in read-only mode for the given goal and emit JSON { \"summary\": string, \"citations\"?: string[], \"constraints\"?: string[] }."
+    };
     let mut collected = Vec::with_capacity(stage.roles.len());
+    let mut record = |role: String, output: ResearchOutput| {
+        update_role_progress(
+            &env.status,
+            RoleProgressUpdate {
+                stage_name: &stage.name,
+                role_name: &role,
+                state: if output.passed() {
+                    ItemState::Passed
+                } else {
+                    ItemState::FastFail
+                },
+                round: 1,
+                note: Some(output.summary.clone()),
+            },
+        );
+        collected.push(ResearchNote {
+            stage: stage.name.clone(),
+            role,
+            output,
+        });
+    };
 
     if stage.mode == ExecutionMode::Sequential || stage.roles.len() == 1 {
         for role in &stage.roles {
@@ -840,8 +889,6 @@ async fn execute_research_stage(
                     note: None,
                 },
             );
-            let ctx_json = serde_json::json!({ "goal": goal });
-            let prompt = "Research the repository in read-only mode for the given goal and emit JSON { \"summary\": string, \"citations\"?: string[], \"constraints\"?: string[] }.";
             let req = AgentTurnRequest {
                 stage_name: &stage.name,
                 stage_kind: StageKind::Research,
@@ -857,11 +904,7 @@ async fn execute_research_stage(
                 cancel_flag: &env.cancel_flag,
             };
 
-            let out = match env
-                .status
-                .turn(&req, run_research_turn, agent_response)
-                .await
-            {
+            let out = match env.status.research(&req, &env.defaults).await {
                 Ok(o) => o,
                 Err(AgentCallError::Cancelled) => {
                     return Err((
@@ -907,17 +950,11 @@ async fn execute_research_stage(
                 mark_stage_state(&env.status, &stage.name, ItemState::Rejected);
                 return Err((WorkflowRunState::Error, ExitCode::Invalid.as_i32(), vec![d]));
             }
-            update_role_progress(
-                &env.status,
-                RoleProgressUpdate {
-                    stage_name: &stage.name,
-                    role_name: &role.name,
-                    state: ItemState::Passed,
-                    round: 1,
-                    note: Some(out.summary.clone()),
-                },
-            );
-            collected.push((role.name.clone(), out));
+            let passed = out.passed();
+            record(role.name.clone(), out);
+            if !passed {
+                break;
+            }
         }
     } else {
         let sem = Arc::new(Semaphore::new(env.defaults.max_parallel.max(1)));
@@ -937,11 +974,9 @@ async fn execute_research_stage(
             let env_cl = Arc::clone(env);
             let wt = worktree_dir.to_path_buf();
             let stage_name = stage.name.clone();
-            let goal_cl = goal.to_string();
+            let ctx_json = ctx_json.clone();
             handles.push(tokio::spawn(async move {
                 let _permit = sem_cl.acquire_owned().await.ok();
-                let ctx_json = serde_json::json!({ "goal": goal_cl });
-                let prompt = "Research the repository in read-only mode for the given goal and emit JSON { \"summary\": string, \"citations\"?: string[], \"constraints\"?: string[] }.";
                 let req = AgentTurnRequest {
                     stage_name: &stage_name,
                     stage_kind: StageKind::Research,
@@ -956,7 +991,7 @@ async fn execute_research_stage(
                     secret_values: &env_cl.secret_values,
                     cancel_flag: &env_cl.cancel_flag,
                 };
-                let res = env_cl.status.turn(&req, run_research_turn, agent_response).await;
+                let res = env_cl.status.research(&req, &env_cl.defaults).await;
                 (role.name, res)
             }));
         }
@@ -973,19 +1008,7 @@ async fn execute_research_stage(
                 )
             })?;
             match res {
-                Ok(out) => {
-                    update_role_progress(
-                        &env.status,
-                        RoleProgressUpdate {
-                            stage_name: &stage.name,
-                            role_name: &role_name,
-                            state: ItemState::Passed,
-                            round: 1,
-                            note: Some(out.summary.clone()),
-                        },
-                    );
-                    collected.push((role_name, out));
-                }
+                Ok(out) => record(role_name, out),
                 Err(AgentCallError::Cancelled) => {
                     return Err((
                         WorkflowRunState::Cancelled,
@@ -1023,6 +1046,20 @@ async fn execute_research_stage(
         }
     }
 
+    if let Some(note) = collected.iter().find(|note| !note.output.passed()) {
+        mark_stage_state(&env.status, &stage.name, ItemState::FastFail);
+        return Err((
+            WorkflowRunState::FastFail,
+            ExitCode::FailureGate.as_i32(),
+            vec![WorkflowDiagnostic::new(
+                WorkflowDiagnosticCode::NotReproduced,
+                format!(
+                    "Bug not reproduced by '{}': {}",
+                    note.role, note.output.summary
+                ),
+            )],
+        ));
+    }
     mark_stage_state(&env.status, &stage.name, ItemState::Passed);
     Ok(collected)
 }
@@ -1072,7 +1109,7 @@ async fn execute_design_stage(
             "implementRoles": implement_roles,
             "reviewRoles": review_roles,
             "knownSpecIds": env.known_spec_ids,
-            "research": input.research_notes.iter().map(|(r, o)| serde_json::json!({"role": r, "output": o})).collect::<Vec<_>>(),
+            "research": input.research_notes,
         });
         let prompt = "Synthesize research findings in read-only mode and emit a valid spectl/v1alpha1 FlowPlan JSON object with disjoint ownedPaths per parallel wave.";
         let req = AgentTurnRequest {
@@ -1188,7 +1225,7 @@ struct WaveExecInput<'a> {
     wave_base_sha: &'a str,
     shards: &'a [(ShardPlan, PathBuf)],
     plan_design: &'a FlowDesign,
-    research_notes: &'a [(String, ResearchOutput)],
+    research_notes: &'a [ResearchNote],
     impl_stage: &'a CompiledStage,
     verify_stage: Option<&'a CompiledStage>,
     review_stage: Option<&'a CompiledStage>,
@@ -1202,7 +1239,7 @@ struct ShardTaskCtx {
     shard: ShardPlan,
     shard_dir: PathBuf,
     plan_design: FlowDesign,
-    research_notes: Vec<(String, ResearchOutput)>,
+    research_notes: Vec<ResearchNote>,
     impl_stage: CompiledStage,
     verify_stage: Option<CompiledStage>,
     review_stage: Option<CompiledStage>,
@@ -1292,6 +1329,39 @@ async fn run_single_shard(ctx: ShardTaskCtx, env: &Arc<SharedRunEnv>) -> ShardLo
     result
 }
 
+fn added_regression_test(
+    ctx: &ShardTaskCtx,
+    changed: &[String],
+    test: &RegressionTest,
+) -> Result<bool, WorkflowDiagnostic> {
+    let path = ctx.shard_dir.join(&test.file);
+    if !changed.contains(&test.file) || !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Ok(false);
+    }
+    let diff = Command::new("git")
+        .args([
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--unified=0",
+            &ctx.wave_base_sha,
+            "--",
+            &test.file,
+        ])
+        .current_dir(&ctx.shard_dir)
+        .output()
+        .map_err(diagnostic)?;
+    if !diff.status.success() {
+        return Err(diagnostic(String::from_utf8_lossy(&diff.stderr)));
+    }
+    Ok(String::from_utf8_lossy(&diff.stdout).lines().any(|line| {
+        line.starts_with('+') && !line.starts_with("+++") && line[1..].contains(&test.name)
+    }))
+}
+
 async fn run_single_shard_loop(ctx: &ShardTaskCtx, env: &Arc<SharedRunEnv>) -> ShardLoopResult {
     let Some(impl_role) = ctx
         .impl_stage
@@ -1308,6 +1378,16 @@ async fn run_single_shard_loop(ctx: &ShardTaskCtx, env: &Arc<SharedRunEnv>) -> S
 
     let max_rounds = ctx.shard.max_rounds.unwrap_or(env.defaults.max_rounds);
     let mut rework_feedback: Vec<String> = Vec::new();
+    let needs_regression = ctx
+        .research_notes
+        .iter()
+        .any(|note| note.output.regression_script.is_some());
+    let mut impl_prompt = "Implement the assigned shard inside the current isolated worktree, staying strictly within shard.ownedPaths ∩ role.writablePaths without touching protected files, and emit JSON { \"summary\": string, \"assumptions\": string[], \"selfVerified\": boolean }.".to_owned();
+    if needs_regression {
+        impl_prompt.push_str(
+            r#" Turn research[].output.regressionScript into a permanent regression test in the project's normal suite. In this isolated worktree, git add ONLY the test changes before editing production code, even for inline tests. Keep that test-only snapshot staged on retries and leave the fix unstaged. Do not commit. Run each new test before and after the fix. Include "regressionTests": [{"file":"repository-relative test path","name":"exact new case name","command":"focused Bash command to run this case","failure":"literal output identifying the expected test failure","success":"literal output identifying the test pass"}]. The same command must print the case name and the corresponding distinct marker, exit nonzero for the reported failure and zero for success. Use normal test runner output, no credentials or worktree edits."#,
+        );
+    }
 
     for round in 1..=max_rounds {
         if env.cancel_flag.load(Ordering::SeqCst) {
@@ -1331,10 +1411,9 @@ async fn run_single_shard_loop(ctx: &ShardTaskCtx, env: &Arc<SharedRunEnv>) -> S
             "maxRounds": max_rounds,
             "design": ctx.plan_design,
             "shard": ctx.shard,
-            "research": ctx.research_notes.iter().map(|(r, o)| serde_json::json!({"role": r, "output": o})).collect::<Vec<_>>(),
+            "research": ctx.research_notes,
             "reworkFeedback": rework_feedback,
         });
-        let impl_prompt = "Implement the assigned shard inside the current isolated worktree, staying strictly within shard.ownedPaths ∩ role.writablePaths without touching protected files, and emit JSON { \"summary\": string, \"assumptions\": string[], \"selfVerified\": boolean }.";
         let impl_req = AgentTurnRequest {
             stage_name: &ctx.impl_stage.name,
             stage_kind: StageKind::Implement,
@@ -1343,7 +1422,7 @@ async fn run_single_shard_loop(ctx: &ShardTaskCtx, env: &Arc<SharedRunEnv>) -> S
             repo_root: &env.repo_root,
             shard_id: Some(&ctx.shard.id),
             round,
-            prompt: impl_prompt,
+            prompt: &impl_prompt,
             context: &impl_context,
             forbidden_env_vars: &env.forbidden_env_vars,
             secret_values: &env.secret_values,
@@ -1366,24 +1445,42 @@ async fn run_single_shard_loop(ctx: &ShardTaskCtx, env: &Arc<SharedRunEnv>) -> S
         {
             return ShardLoopResult::GuardrailViolation(diags);
         }
-        if let Err(diags) = crate::guardrail::verify_write_scope(
+        let changed = match crate::guardrail::verify_write_scope(
             &ctx.shard_dir,
             &ctx.wave_base_sha,
             &ctx.shard.owned_paths,
             &impl_role.spec.writable_paths,
         ) {
-            return ShardLoopResult::GuardrailViolation(diags);
-        }
+            Ok(files) => files,
+            Err(diags) => return ShardLoopResult::GuardrailViolation(diags),
+        };
 
         let mut verify_summary: Option<String> = None;
         let mut blocking_findings: Vec<String> = Vec::new();
         let mut advisory_findings: Vec<String> = Vec::new();
+
+        if needs_regression {
+            if coder_out.regression_tests.is_empty() {
+                blocking_findings.push("Stage a permanent test based on regressionScript and report it in regressionTests.".into());
+            }
+            for test in &coder_out.regression_tests {
+                match added_regression_test(ctx, &changed, test) {
+                    Ok(true) => {}
+                    Ok(false) => blocking_findings.push(format!(
+                        "regressionTests lists '{}' in '{}', but the staged test patch does not add that case. Stage only the test changes and report the exact name and path.",
+                        test.name, test.file
+                    )),
+                    Err(d) => return ShardLoopResult::RuntimeError(vec![d]),
+                }
+            }
+        }
 
         match (
             &ctx.verify_stage,
             &ctx.review_stage,
             ctx.review_waits_for_verify,
         ) {
+            _ if !blocking_findings.is_empty() => {}
             (Some(vs), Some(rs), false) => {
                 let pre_gate_hash = match compute_worktree_state_hash(&ctx.shard_dir) {
                     Ok(h) => h,

@@ -1,13 +1,22 @@
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
-use crate::guardrail::{BaselineManifest, list_untracked_files, verify_write_scope};
+use crate::guardrail::{
+    BaselineManifest, compute_worktree_state_hash, list_untracked_files, verify_readonly_unchanged,
+    verify_write_scope,
+};
 use crate::model::{CompiledStage, ExecutionMode};
+use crate::runtime::RegressionTest;
+use crate::sandbox::WorktreeSandbox;
+use crate::status::next_workflow_run_id;
+use crate::tasks::diagnostic;
 use spectl_core::compiler::load_and_compile_project;
 use spectl_core::error::DiagnosticCode;
 use spectl_core::evidence::{
     GateScenarioStatus, MAX_EVIDENCE_VALUE_BYTES, mask_secrets_and_controls,
 };
 use spectl_core::loader::resolve_contained_path;
-use spectl_core::model::{CompiledScenario, ProfileHookConfig, ScriptShell, StringOrEnv};
+use spectl_core::model::{
+    CompiledScenario, ConfigScriptConfig, ProfileHookConfig, ScriptShell, StringOrEnv,
+};
 use spectl_core::profile::resolve_profile_for_scenarios;
 use spectl_core::runner::{RunOptions, run_suite};
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,11 +64,21 @@ pub enum VerifyOutcome {
     Cancelled,
 }
 
-enum CheckExecResult {
-    Passed,
-    Failed(String),
+pub(crate) enum CheckExecResult {
+    Passed(String),
+    Failed {
+        code: Option<i32>,
+        message: String,
+        output: String,
+    },
     RuntimeError(WorkflowDiagnostic),
     Cancelled,
+}
+
+#[derive(Default)]
+pub(crate) struct RegressionChecks {
+    pub scripts: Vec<String>,
+    pub tests: Vec<RegressionTest>,
 }
 
 const TOOLCHAIN_ENV_ALLOWLIST: &[&str] = &[
@@ -83,6 +102,13 @@ const TOOLCHAIN_ENV_ALLOWLIST: &[&str] = &[
 
 /// Execute deterministic guardrails, white-box `verify.checks`, and optional `spectl-core` black-box scenarios.
 pub async fn run_verify_stage(req: &VerifyRequest<'_>) -> VerifyOutcome {
+    run_verify_with_replay(req, &RegressionChecks::default()).await
+}
+
+pub(crate) async fn run_verify_with_replay(
+    req: &VerifyRequest<'_>,
+    checks: &RegressionChecks,
+) -> VerifyOutcome {
     if req.cancel_flag.load(Ordering::SeqCst) {
         return VerifyOutcome::Cancelled;
     }
@@ -121,6 +147,34 @@ pub async fn run_verify_stage(req: &VerifyRequest<'_>) -> VerifyOutcome {
         }
     };
 
+    for script in &checks.scripts {
+        let before = match compute_worktree_state_hash(req.worktree_root) {
+            Ok(hash) => hash,
+            Err(d) => return VerifyOutcome::RuntimeError(vec![d]),
+        };
+        let result =
+            run_reproduction(script, req.worktree_root, req.shard_env, req.cancel_flag).await;
+        if let Err(d) = verify_readonly_unchanged(&before, req.worktree_root, "reproduction") {
+            return VerifyOutcome::GuardrailOrScopeViolation(vec![d]);
+        }
+        match result {
+            CheckExecResult::Passed(_) => {}
+            CheckExecResult::Failed { message, .. } => {
+                return VerifyOutcome::Failed {
+                    failures: vec![format!("Bug still reproduces. {message}")],
+                };
+            }
+            CheckExecResult::RuntimeError(d) => return VerifyOutcome::RuntimeError(vec![d]),
+            CheckExecResult::Cancelled => return VerifyOutcome::Cancelled,
+        }
+    }
+
+    if !checks.tests.is_empty()
+        && let Err(outcome) = verify_regression_tests(req, &checks.tests).await
+    {
+        return outcome;
+    }
+
     let pre_untracked = match list_untracked_files(req.worktree_root) {
         Ok(set) => set,
         Err(d) => return VerifyOutcome::RuntimeError(vec![d]),
@@ -157,12 +211,167 @@ pub async fn run_verify_stage(req: &VerifyRequest<'_>) -> VerifyOutcome {
         }
     }
 
-    VerifyOutcome::Passed {
-        summary: format!(
-            "{} check(s) and {} scenario(s) passed",
-            req.stage.checks.len(),
-            ran_scenarios
-        ),
+    let mut summary = format!(
+        "{} check(s) and {} scenario(s) passed",
+        req.stage.checks.len(),
+        ran_scenarios
+    );
+    if !checks.scripts.is_empty() {
+        summary.push_str(&format!(
+            ", {} reproduction check(s) passed",
+            checks.scripts.len()
+        ));
+    }
+    if !checks.tests.is_empty() {
+        let evidence = match req.target {
+            VerifyTarget::Shard { .. } => "failed before and passed after the fix",
+            VerifyTarget::IntegratedAll { .. } => "passed after integration",
+        };
+        summary.push_str(&format!(
+            ", {} regression test(s) {evidence}",
+            checks.tests.len()
+        ));
+    }
+    VerifyOutcome::Passed { summary }
+}
+
+fn regression_failure(message: String) -> VerifyOutcome {
+    VerifyOutcome::Failed {
+        failures: vec![message],
+    }
+}
+
+fn regression_baseline(
+    req: &VerifyRequest<'_>,
+    tests: &[RegressionTest],
+) -> Result<WorktreeSandbox, VerifyOutcome> {
+    let error = |e| VerifyOutcome::RuntimeError(vec![e]);
+    let baseline =
+        WorktreeSandbox::create_at(req.worktree_root, &next_workflow_run_id(), req.base_git_sha)
+            .map_err(error)?;
+    // The index holds the test-only snapshot, even when the fix edits the same file.
+    let patch = std::process::Command::new("git")
+        .args([
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--unified=0",
+            req.base_git_sha,
+            "--",
+        ])
+        .args(tests.iter().map(|t| &t.file))
+        .current_dir(req.worktree_root)
+        .output()
+        .map_err(|e| error(diagnostic(e)))?;
+    if !patch.status.success() {
+        return Err(error(diagnostic(String::from_utf8_lossy(&patch.stderr))));
+    }
+    let file = tempfile::NamedTempFile::new().map_err(|e| error(diagnostic(e)))?;
+    fs::write(file.path(), patch.stdout).map_err(|e| error(diagnostic(e)))?;
+    for (root, extra) in [
+        (req.worktree_root, &["--reverse", "--check"][..]),
+        (baseline.integration_dir(), &[][..]),
+    ] {
+        let applied = std::process::Command::new("git")
+            .args(["apply", "--unidiff-zero"])
+            .args(extra)
+            .arg(file.path())
+            .current_dir(root)
+            .output()
+            .map_err(|e| error(diagnostic(e)))?;
+        if !applied.status.success() {
+            return Err(regression_failure(format!(
+                "Keep the staged regression tests unchanged in the fix. {}",
+                String::from_utf8_lossy(&applied.stderr).trim()
+            )));
+        }
+    }
+    Ok(baseline)
+}
+
+async fn verify_regression_tests(
+    req: &VerifyRequest<'_>,
+    tests: &[RegressionTest],
+) -> Result<(), VerifyOutcome> {
+    if matches!(req.target, VerifyTarget::Shard { .. }) {
+        let baseline = regression_baseline(req, tests)?;
+        let root = baseline.integration_dir();
+        let mut env = req.shard_env.clone();
+        for value in env.values_mut() {
+            *value = value.replace(
+                req.worktree_root.to_string_lossy().as_ref(),
+                &root.to_string_lossy(),
+            );
+        }
+        for test in tests {
+            run_regression_test(test, root, &env, req.cancel_flag, true).await?;
+        }
+    }
+    for test in tests {
+        run_regression_test(
+            test,
+            req.worktree_root,
+            req.shard_env,
+            req.cancel_flag,
+            false,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn run_regression_test(
+    test: &RegressionTest,
+    root: &Path,
+    env: &BTreeMap<String, String>,
+    cancel: &Arc<AtomicBool>,
+    before_fix: bool,
+) -> Result<(), VerifyOutcome> {
+    let hash =
+        compute_worktree_state_hash(root).map_err(|d| VerifyOutcome::RuntimeError(vec![d]))?;
+    let result = run_bash_check("regression", &test.command, root, env, cancel).await;
+    verify_readonly_unchanged(&hash, root, &test.name)
+        .map_err(|d| VerifyOutcome::GuardrailOrScopeViolation(vec![d]))?;
+    let name = &test.name;
+    match result {
+        CheckExecResult::Passed(output)
+            if !output.contains(name) || !output.contains(&test.success) =>
+        {
+            Err(regression_failure(format!(
+                "No passing result for regression test '{name}'. Run the named case with visible output."
+            )))
+        }
+        CheckExecResult::Passed(_) if before_fix => Err(regression_failure(format!(
+            "Regression test '{name}' passed before the fix. Make it expose the original bug."
+        ))),
+        CheckExecResult::Passed(_) => Ok(()),
+        CheckExecResult::Failed {
+            code: Some(1..=125),
+            message,
+            output,
+        } if output.contains(name) && output.contains(&test.failure) => {
+            if before_fix {
+                Ok(())
+            } else {
+                Err(regression_failure(format!(
+                    "Regression test '{name}' still fails. {message}"
+                )))
+            }
+        }
+        CheckExecResult::Failed { message, .. } => {
+            Err(VerifyOutcome::RuntimeError(vec![WorkflowDiagnostic::new(
+                WorkflowDiagnosticCode::ProfileHookFailed,
+                format!("Could not confirm the expected assertion for '{name}'. {message}"),
+            )]))
+        }
+        CheckExecResult::RuntimeError(d) => Err(VerifyOutcome::RuntimeError(vec![d])),
+        CheckExecResult::Cancelled => Err(VerifyOutcome::Cancelled),
     }
 }
 
@@ -181,8 +390,10 @@ async fn execute_whitebox_checks(req: &VerifyRequest<'_>) -> CheckBatchResult {
     if req.stage.mode == ExecutionMode::Sequential || req.stage.checks.len() == 1 {
         for hook in &req.stage.checks {
             match run_single_check(hook, req.worktree_root, req.shard_env, req.cancel_flag).await {
-                CheckExecResult::Passed => {}
-                CheckExecResult::Failed(msg) => return CheckBatchResult::Failed(vec![msg]),
+                CheckExecResult::Passed(_) => {}
+                CheckExecResult::Failed { message, .. } => {
+                    return CheckBatchResult::Failed(vec![message]);
+                }
                 CheckExecResult::RuntimeError(d) => return CheckBatchResult::RuntimeError(vec![d]),
                 CheckExecResult::Cancelled => return CheckBatchResult::Cancelled,
             }
@@ -207,8 +418,8 @@ async fn execute_whitebox_checks(req: &VerifyRequest<'_>) -> CheckBatchResult {
     let mut errors = Vec::new();
     for handle in handles {
         match handle.await {
-            Ok(CheckExecResult::Passed) => {}
-            Ok(CheckExecResult::Failed(msg)) => failures.push(msg),
+            Ok(CheckExecResult::Passed(_)) => {}
+            Ok(CheckExecResult::Failed { message, .. }) => failures.push(message),
             Ok(CheckExecResult::RuntimeError(d)) => errors.push(d),
             Ok(CheckExecResult::Cancelled) => return CheckBatchResult::Cancelled,
             Err(e) => errors.push(WorkflowDiagnostic::new(
@@ -225,6 +436,44 @@ async fn execute_whitebox_checks(req: &VerifyRequest<'_>) -> CheckBatchResult {
     } else {
         CheckBatchResult::Passed
     }
+}
+
+pub(crate) async fn run_reproduction(
+    script: &str,
+    root: &Path,
+    env: &BTreeMap<String, String>,
+    cancel: &Arc<AtomicBool>,
+) -> CheckExecResult {
+    match run_bash_check("reproduction", script, root, env, cancel).await {
+        // Only exit 1 means the bug was observed. Inconclusive runs cannot establish a baseline.
+        CheckExecResult::Failed { code, message, .. } if code != Some(1) => {
+            CheckExecResult::RuntimeError(WorkflowDiagnostic::new(
+                WorkflowDiagnosticCode::ProfileHookFailed,
+                message,
+            ))
+        }
+        result => result,
+    }
+}
+
+async fn run_bash_check(
+    id: &str,
+    script: &str,
+    root: &Path,
+    env: &BTreeMap<String, String>,
+    cancel: &Arc<AtomicBool>,
+) -> CheckExecResult {
+    let hook = ProfileHookConfig {
+        id: id.into(),
+        script: ConfigScriptConfig {
+            shell: ScriptShell::Bash,
+            working_dir: None,
+            env: BTreeMap::new(),
+            run: script.into(),
+        },
+        timeout: None,
+    };
+    run_single_check(&hook, root, env, cancel).await
 }
 
 async fn run_single_check(
@@ -393,10 +642,11 @@ async fn run_single_check(
         Err(_) => {
             kill_pg(pid);
             let _ = child.wait().await;
-            return CheckExecResult::Failed(format!(
-                "verify check '{}' timed out after {timeout_ms}ms",
-                hook.id
-            ));
+            return CheckExecResult::Failed {
+                code: None,
+                message: format!("verify check '{}' timed out after {timeout_ms}ms", hook.id),
+                output: String::new(),
+            };
         }
     };
 
@@ -404,7 +654,7 @@ async fn run_single_check(
     let stderr_bytes = err_task.await.unwrap_or_default();
 
     if status.success() {
-        CheckExecResult::Passed
+        CheckExecResult::Passed(summarize_streams(&stdout_bytes, &stderr_bytes))
     } else {
         let code = status.code().unwrap_or(-1);
         let tail = summarize_streams(&stdout_bytes, &stderr_bytes);
@@ -413,7 +663,11 @@ async fn run_single_check(
         } else {
             format!("verify check '{}' exited with code {code}: {tail}", hook.id)
         };
-        CheckExecResult::Failed(mask_secrets_and_controls(&msg, &[]))
+        CheckExecResult::Failed {
+            code: status.code(),
+            message: mask_secrets_and_controls(&msg, &[]),
+            output: tail,
+        }
     }
 }
 
@@ -654,7 +908,6 @@ fn clean_transient_untracked(worktree_root: &Path, pre_untracked: &BTreeSet<Stri
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use spectl_core::model::ConfigScriptConfig;
 
     #[tokio::test]
     async fn failed_check_keeps_both_output_tails() {
@@ -674,7 +927,7 @@ mod tests {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let result = run_single_check(&hook, root.path(), &BTreeMap::new(), &cancel).await;
-        let CheckExecResult::Failed(message) = result else {
+        let CheckExecResult::Failed { message, .. } = result else {
             panic!("expected a failed check");
         };
         assert!(message.contains("exited with code 101"));

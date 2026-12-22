@@ -1,9 +1,10 @@
 //! Only a retained, reviewed commit can be fast-forwarded from the workbench.
 use crate::status::{RebaseVerification, next_workflow_run_id};
 use crate::tasks::{Task, TaskDb};
+use crate::verify::run_verify_with_replay;
 use crate::{
     BaselineManifest, StageKind, VerifyOutcome, VerifyRequest, VerifyTarget, WorkflowRunState,
-    WorktreeSandbox, compile_workflows, expand_shard_env, lease_ports, run_verify_stage,
+    WorktreeSandbox, compile_workflows, expand_shard_env, lease_ports,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -226,7 +227,7 @@ fn check_ref(root: &Path, id: &str, base: &str, sha: &str) -> Result<String> {
 
 async fn replay_and_verify(
     sandbox: &WorktreeSandbox,
-    workflow: &str,
+    task: &Task,
     workflows: &Path,
     config: &Path,
     expected: &RebaseRequest,
@@ -246,7 +247,7 @@ async fn replay_and_verify(
     let compiled = compile_workflows(workflows).map_err(diagnostics)?;
     let stage = compiled
         .workflows
-        .get(workflow)
+        .get(&task.status.workflow_type)
         .and_then(|wf| wf.stages.iter().find(|s| s.kind == StageKind::Verify))
         .context("This workflow has no verification stage on the latest commit.")?;
     ensure!(
@@ -283,18 +284,25 @@ async fn replay_and_verify(
     );
     let ports = lease_ports(defaults.ports_per_shard).map_err(|d| anyhow::anyhow!(d.message))?;
     let env = expand_shard_env(&defaults.shard_env, &ports.release(), "integrated", dir);
-    let summary = match run_verify_stage(&VerifyRequest {
-        worktree_root: dir,
-        base_git_sha: sandbox.base_git_sha(),
-        stage,
-        manifest: &manifest,
-        shard_env: &env,
-        max_parallel: defaults.max_parallel,
-        target: VerifyTarget::IntegratedAll {
-            allow_protected: false,
+    let checks = task
+        .trace
+        .regression_checks(None)
+        .map_err(|d| anyhow::anyhow!(d.message))?;
+    let summary = match run_verify_with_replay(
+        &VerifyRequest {
+            worktree_root: dir,
+            base_git_sha: sandbox.base_git_sha(),
+            stage,
+            manifest: &manifest,
+            shard_env: &env,
+            max_parallel: defaults.max_parallel,
+            target: VerifyTarget::IntegratedAll {
+                allow_protected: false,
+            },
+            cancel_flag: &Arc::new(AtomicBool::new(false)),
         },
-        cancel_flag: &Arc::new(AtomicBool::new(false)),
-    })
+        &checks,
+    )
     .await
     {
         VerifyOutcome::Passed { summary } => summary,
@@ -378,15 +386,12 @@ pub async fn rebase(
             .map(|rel| dir.join(rel))
             .unwrap_or(config);
         let secrets = crate::orchestrator::project_secrets(&config);
-        let (rebased, verification) = replay_and_verify(
-            &sandbox,
-            &task.status.workflow_type,
-            &workflows,
-            &config,
-            expected,
-        )
-        .await
-        .map_err(|e| anyhow::Error::msg(mask_secrets_and_controls(&e.to_string(), &secrets)))?;
+        let (rebased, verification) =
+            replay_and_verify(&sandbox, &task, &workflows, &config, expected)
+                .await
+                .map_err(|e| {
+                    anyhow::Error::msg(mask_secrets_and_controls(&e.to_string(), &secrets))
+                })?;
         let _lock = db.delivery_lock()?;
         check_target()?;
         git(root, &["update-ref", &reference, &rebased, sha])?;
