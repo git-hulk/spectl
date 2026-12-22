@@ -249,7 +249,11 @@ The runner executes the script and test commands from the worktree root under Ba
 
 When a workflow has a `review` stage and no `implement` stage, the reviewers run once. For a text goal, the runner reviews the committed branch diff (`git diff <main-branch>...HEAD`). This includes changes since the merge base and excludes uncommitted edits and changes made only on the main branch. The runner checks local Git refs in order (`origin/HEAD`, `main`, `origin/main`, `master`, `origin/master`) without fetching.
 
-To review a GitHub pull request, sign in with `gh auth login` and use the full `https://github.com/OWNER/REPO/pull/NUMBER` URL as the goal in the workbench or CLI. The runner reads the PR base and head commit IDs with `gh pr view`, fetches both commits, and checks out the head in the isolated worktree. Reviewers receive `git diff <base>...<head>`, including for fork PRs. The local checkout, index and tracking branches stay unchanged. The workflow and role skills come from the launching checkout. The PR worktree must pass the same workflow file check. Only review trusted code on an isolated runner because built-in agents have full access. A failed lookup, fetch, missing base or empty diff stops the review before any reviewer starts.
+To review a GitHub pull request, sign in with `gh auth login` and use the full `https://github.com/OWNER/REPO/pull/NUMBER` URL as the goal in the workbench or CLI. The runner reads the PR base and head commit IDs with `gh pr view`, fetches both commits, and checks out the head in the isolated worktree. Reviewers receive `git diff <base>...<head>`, including for fork PRs. The local checkout, index and tracking branches stay unchanged. The workflow and role skills come from the selected checkout. The PR worktree must pass the same workflow file check. Only review trusted code on an isolated runner because built-in agents have full access. A failed lookup, fetch, missing base or empty diff stops the review before any reviewer starts.
+
+For a GitHub Issue or PR URL passed as the entire `--goal`, the CLI checks the current checkout and direct subfolders of the launch directory for a matching GitHub `origin`. The [workbench](workflow-web.md#interface) also checks saved projects first. The CLI clones a missing repository into `<launch directory>/<repo>` and runs the equivalent of `workflow init` if `workflows.yaml` is absent. A custom `--workflows` path selects its own checkout. Run `workflow status` in the selected checkout to see its history. Only run URLs for repositories whose workflows, skills and checks you trust.
+
+An explicit `--type` takes priority. Otherwise a PR selects an available review workflow. Issue labels `bug` and `enhancement` select available fixes and feature workflows respectively. When no suggestion applies, the normal `defaultWorkflow` rules apply. Agents receive the Issue title and description as untrusted reference material.
 
 The goal sets the review focus. The CLI and workbench show findings for a single `branch` shard. Rejection or a P0–P2 finding fails the run immediately after review. P3 suggestions are advisory. There is no rework or patch to land. For GitHub PRs, the trace retains the URL and full base and head commit IDs so you can [post comments or approve from the workbench](workflow-web.md#publishing-a-github-review). Running the workflow alone never publishes a review.
 
@@ -313,6 +317,8 @@ spectl workflow init                                      # Detect repo stack an
 spectl workflow list                                      # Validate offline and list available workflows with stage & role topology
 spectl workflow run --type "feature" --goal "..."         # Run the selected workflow through verification, review, and landing
 spectl workflow run --type code-review --goal "Check error handling on this branch"
+spectl workflow run --goal "https://github.com/OWNER/REPO/issues/42"
+spectl workflow run --goal "https://github.com/OWNER/REPO/pull/123"
 spectl workflow run --type code-review --goal "https://github.com/OWNER/REPO/pull/123"
 spectl workflow status                                    # Inspect live stage, role, and round status of the active or latest run
 spectl workflow runtime list                              # Detect local agent runtimes, versions, and authentication status

@@ -1,6 +1,6 @@
 //! Check out a GitHub PR and submit a confirmed review against that exact revision.
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
-use crate::github::{Kind, Source, parse_url};
+use crate::github::{Kind, Source, authenticated_git, parse_url};
 use crate::tasks::{TaskDb, diagnostic};
 use crate::verify::{kill_pg, wait_until_cancelled};
 use crate::{ReviewFinding, ReviewSeverity, WorkflowRunState};
@@ -123,11 +123,7 @@ pub(crate) async fn fetch(
     // Use gh over HTTPS even when plain github.com URLs are rewritten to SSH.
     // Fetch objects only, even for fork heads. Never move a shared ref or overwrite FETCH_HEAD.
     run(
-        Command::new("git").env("GIT_TERMINAL_PROMPT", "0").args([
-            "-c",
-            "credential.helper=",
-            "-c",
-            "credential.https://github.com.helper=!gh auth git-credential",
+        authenticated_git().args([
             "fetch",
             "--no-tags",
             "--no-write-fetch-head",
@@ -198,10 +194,10 @@ pub fn review_label(severity: ReviewSeverity) -> &'static str {
 
 pub const FIX_SUMMARY: &str = "🛠️ Suggested fix";
 
-fn review_comment(f: &ReviewFinding) -> String {
+fn review_comment(f: &ReviewFinding, severity: ReviewSeverity) -> String {
     let mut text = format!(
         "{}\n\n**{}**\n\n{}",
-        review_label(f.severity),
+        review_label(severity),
         f.title,
         f.detail
     );
@@ -230,21 +226,26 @@ fn review_payload(
         );
     }
 
-    let findings: Vec<_> = trace.pr_findings().collect();
+    let groups = trace.finding_groups();
     let mut selected = Vec::new();
     let mut comments = Vec::new();
     let mut body = request.body.trim().to_owned();
     for item in &request.findings {
-        let f = findings
-            .get(item.index)
-            .context("Unknown review finding.")?;
+        let group = groups
+            .iter()
+            .find(|g| g.shard == "branch" && g.round == 1 && g.index == item.index)
+            .context("Unknown or duplicate review finding. Reopen the review.")?;
         ensure!(
             !selected.contains(&item.index)
-                && !pr.reviews.iter().any(|r| r.findings.contains(&item.index)),
+                && !pr
+                    .reviews
+                    .iter()
+                    .any(|r| r.findings.iter().any(|i| group.members.contains(i))),
             "This finding was already selected or posted."
         );
         selected.push(item.index);
-        let text = review_comment(f);
+        let f = group.finding;
+        let text = review_comment(f, group.severity);
         if let Some(anchor) = &item.inline {
             let line = f.line.context("Missing inline review line.")?;
             let path = f.file.strip_prefix("./").unwrap_or(&f.file);
@@ -291,9 +292,7 @@ pub async fn submit_review(
     request: ReviewRequest,
 ) -> anyhow::Result<u64> {
     // Serialize submissions across workbench processes without a database transaction over HTTP.
-    let _lock = db
-        .owner_lock(id)
-        .context("A task or review is still in progress.")?;
+    let _lock = db.review_lock(id)?;
     let task = db.get(id)?.context("Task not found.")?;
     let pr = task
         .trace
@@ -433,6 +432,52 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_review_cannot_repost_another_reviewers_finding() {
+        let trace = serde_json::from_value(json!({"reviews":[
+            {"role":"design","shard":"branch","round":1,"excerpts":[],
+             "verdict":{"approved":false,"verificationNote":"Checked","findings":[
+                {"severity":"P2","file":"./parser/format.go","line":2863,
+                 "title":"Formatting UPDATE ... IN PARTITION ID 'x' drops the ID keyword",
+                 "detail":"The formatter drops the ID keyword and targets a different partition."}
+             ]}},
+            {"role":"correctness","shard":"branch","round":1,"excerpts":[],
+             "verdict":{"approved":true,"verificationNote":"Checked","findings":[
+                {"severity":"P3","file":"parser/format.go","line":2866,"side":"RIGHT",
+                 "title":"Formatting UPDATE ... IN PARTITION ID drops ID and changes the target partition",
+                 "detail":"The formatter drops the ID keyword and can update a different partition.",
+                 "suggestedFix":"Write ID before the value."},
+                {"severity":"P3","file":"parser/format.go","line":2866,
+                 "title":"Incorrect whitespace","detail":"Indent the next clause."}
+             ]}}
+        ]})).unwrap();
+        let mut pr: PullRequest = serde_json::from_value(json!({
+            "headRefOid":"head","baseRefOid":"base",
+            "reviews":[{"id":42,"event":"COMMENT","findings":[0]}]
+        }))
+        .unwrap();
+        let mut request: ReviewRequest = serde_json::from_value(json!({
+            "revision":1,"headRefOid":"head","event":"COMMENT","body":"","findings":[{"index":1}]
+        }))
+        .unwrap();
+        assert!(review_payload(&trace, &pr, &request, None).is_err());
+        pr.reviews.clear();
+        request.findings.push(Selection {
+            index: 2,
+            inline: None,
+        });
+        let (bytes, _) = review_payload(&trace, &pr, &request, None).unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let body = payload["body"].as_str().unwrap();
+        assert!(body.contains("*P2*") && body.contains("Write ID before the value."));
+        assert!(body.contains("Incorrect whitespace"));
+        request.findings.push(Selection {
+            index: 0,
+            inline: None,
+        });
+        assert!(review_payload(&trace, &pr, &request, None).is_err());
+    }
 
     #[test]
     fn github_review_formats_inline_and_summary_findings() {

@@ -1,13 +1,17 @@
+mod projects;
+
 use crate::commands::workflow::workflow_items;
 use anyhow::{Context, Result};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use projects::Projects;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use spectl_core::evidence::mask_secrets_and_controls;
 use spectl_workflow::{
@@ -30,6 +34,9 @@ struct Workspace {
     workflows: PathBuf,
     config: PathBuf,
     db: TaskDb,
+}
+struct Server {
+    projects: Projects,
     host: String,
     token: String,
     jobs: Mutex<Vec<(Arc<AtomicBool>, JoinHandle<WorkflowStatus>)>>,
@@ -37,22 +44,35 @@ struct Workspace {
 type App = Arc<Workspace>;
 
 pub async fn serve(root: PathBuf, workflows: PathBuf, config: PathBuf, port: u16) -> Result<()> {
-    let root = root.canonicalize()?;
-    let db = TaskDb::open(&root, &project_secrets(&config))?;
+    let projects = Projects::load(root, workflows, config)?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let host = listener.local_addr()?.to_string();
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!(e))?;
     let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let app = Arc::new(Workspace {
-        root,
-        workflows,
-        config,
-        db,
+    let app = Arc::new(Server {
+        projects,
         host,
         token,
         jobs: Mutex::default(),
     });
+    let scoped = Router::new()
+        .route("/workspace", get(workspace))
+        .route("/github-preview", post(github_preview))
+        .route("/runs", get(list).post(start))
+        .route("/runs/{id}", get(detail))
+        .route("/runs/{id}/review-diffs/{shard}/{round}", get(review_diff))
+        .route("/runs/{id}/changes", get(changes))
+        .route("/runs/{id}/follow-up-diff", get(follow_up_diff))
+        .route("/runs/{id}/github-reviews", post(github_review))
+        .route("/runs/{id}/rebases", post(rebase))
+        .route("/runs/{id}/cancellations", post(stop))
+        .route("/runs/{id}/delete", post(delete_task))
+        .route("/runs/{id}/landings", post(land))
+        .route_layer(middleware::from_fn_with_state(
+            app.clone(),
+            projects::select,
+        ));
     let router = Router::new()
         .route(
             "/licenses.txt",
@@ -93,20 +113,16 @@ pub async fn serve(root: PathBuf, workflows: PathBuf, config: PathBuf, port: u16
             "/app.js",
             get(async || js(include_str!("../../../../web/dist/app.js"))),
         )
-        .route("/api/v1/workspace", get(workspace))
-        .route("/api/v1/github-preview", post(github_preview))
-        .route("/api/v1/runs", get(list).post(start))
-        .route("/api/v1/runs/{id}", get(detail))
+        .route("/api/v1/projects", get(projects::list).post(projects::add))
+        .route("/api/v1/projects/pick-folder", post(projects::pick_folder))
+        .route("/api/v1/projects/preview", post(projects::preview))
         .route(
-            "/api/v1/runs/{id}/review-diffs/{shard}/{round}",
-            get(review_diff),
+            "/api/v1/projects/github-preview",
+            post(projects::github_preview),
         )
-        .route("/api/v1/runs/{id}/changes", get(changes))
-        .route("/api/v1/runs/{id}/follow-up-diff", get(follow_up_diff))
-        .route("/api/v1/runs/{id}/github-reviews", post(github_review))
-        .route("/api/v1/runs/{id}/rebases", post(rebase))
-        .route("/api/v1/runs/{id}/cancellations", post(stop))
-        .route("/api/v1/runs/{id}/landings", post(land))
+        .route("/api/v1/projects/{pid}/remove", post(projects::remove))
+        .nest("/api/v1/projects/{pid}", scoped.clone())
+        .nest("/api/v1", scoped)
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
@@ -139,7 +155,7 @@ fn css(s: &'static str) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], s)
 }
 
-async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
+async fn guard(State(app): State<Arc<Server>>, req: Request, next: Next) -> Response {
     {
         let value = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
         let origin = format!("http://{}", app.host);
@@ -181,7 +197,7 @@ async fn blocking(f: impl FnOnce() -> Result<Value> + Send + 'static) -> Api {
         })
 }
 
-async fn workspace(State(app): State<App>) -> Api {
+async fn workspace(Extension(app): Extension<App>) -> Api {
     blocking(move || {
         use spectl_workflow::ReviewSeverity::{P0, P1, P2, P3};
         let review_labels: std::collections::BTreeMap<_, _> = [P0, P1, P2, P3]
@@ -215,7 +231,7 @@ async fn workspace(State(app): State<App>) -> Api {
     .await
 }
 
-async fn github_preview(State(app): State<App>, Json(input): Json<Value>) -> Api {
+async fn github_preview(Extension(app): Extension<App>, Json(input): Json<Value>) -> Api {
     let url = input["url"].as_str().unwrap_or_default();
     github::preview(&app.root, url)
         .await
@@ -223,7 +239,7 @@ async fn github_preview(State(app): State<App>, Json(input): Json<Value>) -> Api
         .map_err(|e| (StatusCode::CONFLICT, Json(json!({"error": e.message}))))
 }
 
-async fn list(State(app): State<App>) -> Api {
+async fn list(Extension(app): Extension<App>) -> Api {
     blocking(move || {
         app.db.recover(&app.root)?;
         Ok(json!(app.db.list()?))
@@ -231,16 +247,37 @@ async fn list(State(app): State<App>) -> Api {
     .await
 }
 
-async fn detail(State(app): State<App>, Path(id): Path<String>) -> Api {
+#[derive(Deserialize)]
+struct RunPath {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct ReviewPath {
+    id: String,
+    shard: String,
+    round: usize,
+}
+
+async fn detail(Extension(app): Extension<App>, Path(RunPath { id }): Path<RunPath>) -> Api {
     blocking(move || {
-        Ok(serde_json::to_value(
-            app.db.get(&id)?.context("Task not found.")?,
-        )?)
+        let task = app.db.get(&id)?.context("Task not found.")?;
+        let mut detail = serde_json::to_value(&task)?;
+        if let Some(previous) = detail["trace"]["followUp"]["runId"].as_str() {
+            detail["previousTaskAvailable"] = json!(app.db.contains(previous)?);
+        }
+        detail["findingGroups"] = json!(task.trace.finding_groups());
+        Ok(detail)
     })
     .await
 }
 
-async fn start(State(app): State<App>, headers: HeaderMap, Json(launch): Json<Launch>) -> Api {
+async fn start(
+    State(server): State<Arc<Server>>,
+    Extension(app): Extension<App>,
+    headers: HeaderMap,
+    Json(launch): Json<Launch>,
+) -> Api {
     blocking(move || {
         let key = headers
             .get("Idempotency-Key")
@@ -258,7 +295,7 @@ async fn start(State(app): State<App>, headers: HeaderMap, Json(launch): Json<La
             key,
         ))?;
         if let Some(handle) = job {
-            let mut jobs = app.jobs.lock().unwrap();
+            let mut jobs = server.jobs.lock().unwrap();
             jobs.retain(|(_, job)| !job.is_finished());
             jobs.push((flag, handle));
         }
@@ -267,7 +304,7 @@ async fn start(State(app): State<App>, headers: HeaderMap, Json(launch): Json<La
     .await
 }
 
-async fn stop(State(app): State<App>, Path(id): Path<String>) -> Api {
+async fn stop(Extension(app): Extension<App>, Path(RunPath { id }): Path<RunPath>) -> Api {
     blocking(move || {
         app.db.stop(&id)?;
         Ok(json!({"runId":id,"hostState":"stopping"}))
@@ -275,9 +312,26 @@ async fn stop(State(app): State<App>, Path(id): Path<String>) -> Api {
     .await
 }
 
+#[derive(Deserialize)]
+struct DeleteTask {
+    revision: i64,
+}
+
+async fn delete_task(
+    Extension(app): Extension<App>,
+    Path(RunPath { id }): Path<RunPath>,
+    Json(input): Json<DeleteTask>,
+) -> Api {
+    blocking(move || {
+        app.db.delete(&id, input.revision)?;
+        Ok(json!({"runId":id}))
+    })
+    .await
+}
+
 async fn review_diff(
-    State(app): State<App>,
-    Path((id, shard, round)): Path<(String, String, usize)>,
+    Extension(app): Extension<App>,
+    Path(ReviewPath { id, shard, round }): Path<ReviewPath>,
 ) -> Api {
     blocking(move || {
         let patch = app.db.review_patch(&id, &shard, round)?;
@@ -287,8 +341,8 @@ async fn review_diff(
 }
 
 async fn github_review(
-    State(app): State<App>,
-    Path(id): Path<String>,
+    Extension(app): Extension<App>,
+    Path(RunPath { id }): Path<RunPath>,
     Json(request): Json<pull_request::ReviewRequest>,
 ) -> Api {
     blocking(move || {
@@ -300,7 +354,10 @@ async fn github_review(
     .await
 }
 
-async fn follow_up_diff(State(app): State<App>, Path(id): Path<String>) -> Api {
+async fn follow_up_diff(
+    Extension(app): Extension<App>,
+    Path(RunPath { id }): Path<RunPath>,
+) -> Api {
     blocking(move || {
         let task = app.db.get(&id)?.context("Task not found.")?;
         let patch = delivery::follow_up_patch(&app.root, &task)?;
@@ -309,7 +366,7 @@ async fn follow_up_diff(State(app): State<App>, Path(id): Path<String>) -> Api {
     .await
 }
 
-async fn changes(State(app): State<App>, Path(id): Path<String>) -> Api {
+async fn changes(Extension(app): Extension<App>, Path(RunPath { id }): Path<RunPath>) -> Api {
     blocking(move || {
         let task = app.db.get(&id)?.context("Task not found.")?;
         let patch = delivery::patch(&app.root, &task)?;
@@ -330,8 +387,8 @@ async fn changes(State(app): State<App>, Path(id): Path<String>) -> Api {
 }
 
 async fn rebase(
-    State(app): State<App>,
-    Path(id): Path<String>,
+    Extension(app): Extension<App>,
+    Path(RunPath { id }): Path<RunPath>,
     Json(expected): Json<delivery::RebaseRequest>,
 ) -> Api {
     blocking(move || {
@@ -349,8 +406,8 @@ async fn rebase(
 }
 
 async fn land(
-    State(app): State<App>,
-    Path(id): Path<String>,
+    Extension(app): Extension<App>,
+    Path(RunPath { id }): Path<RunPath>,
     Json(expected): Json<delivery::Confirmation>,
 ) -> Api {
     blocking(move || {

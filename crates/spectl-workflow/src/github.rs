@@ -1,10 +1,12 @@
-//! GitHub references attached to workbench tasks.
+//! GitHub references and local checkouts for workflow tasks.
 use crate::WorkflowDiagnostic;
+use crate::delivery::git;
 use crate::pull_request::{run, valid_oid};
 use crate::tasks::diagnostic;
+use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use tokio::process::Command;
 
@@ -28,6 +30,10 @@ pub struct Source {
     pub(crate) base_ref_oid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) head_ref_oid: Option<String>,
+}
+
+pub fn is_reference(goal: &str) -> bool {
+    parse_url(goal).is_some()
 }
 
 pub(crate) fn parse_url(url: &str) -> Option<(&str, Kind, &str)> {
@@ -95,16 +101,138 @@ pub async fn preview(root: &Path, url: &str) -> Result<Value, WorkflowDiagnostic
     Ok(preview)
 }
 
+fn matches_origin(root: &Path, repo: &str) -> bool {
+    // Read the stored URL before Git applies local insteadOf rewrites.
+    let Ok(origin) = git(root, &["config", "--local", "--get", "remote.origin.url"]) else {
+        return false;
+    };
+    let origin = origin.trim_end_matches('/');
+    // A local mirror can also be the configured destination of PR fetches.
+    let local = Path::new(origin.strip_prefix("file://").unwrap_or(origin));
+    if local.is_absolute() {
+        let remote = format!("https://x-access-token@github.com/{repo}.git");
+        return git(root, &["ls-remote", "--get-url", &remote]).is_ok_and(|url| {
+            let path = Path::new(url.strip_prefix("file://").unwrap_or(&url));
+            path.is_absolute()
+                && matches!((path.canonicalize(), local.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        });
+    }
+    [
+        "https://github.com/",
+        "https://x-access-token@github.com/",
+        "git@github.com:",
+        "ssh://git@github.com/",
+    ]
+    .iter()
+    .filter_map(|prefix| origin.strip_prefix(prefix))
+    .any(|path| {
+        path.eq_ignore_ascii_case(repo)
+            || path
+                .strip_suffix(".git")
+                .is_some_and(|s| s.eq_ignore_ascii_case(repo))
+    })
+}
+
+pub fn matches_checkout(root: &Path, url: &str) -> bool {
+    parse_url(url).is_some_and(|(repo, _, _)| matches_origin(root, repo))
+}
+
+pub fn checkout_path(dir: &Path, url: &str) -> anyhow::Result<PathBuf> {
+    let (repo, _, _) = parse_url(url).context("Expected a github.com Issue or PR URL.")?;
+    let (_, name) = repo.split_once('/').unwrap();
+    ensure!(
+        !name.eq_ignore_ascii_case(".git"),
+        "Invalid repository name."
+    );
+    if matches_origin(dir, repo) {
+        return Ok(Path::new(&git(dir, &["rev-parse", "--show-toplevel"])?).canonicalize()?);
+    }
+
+    let target = dir.join(name);
+    let matches = |path: &Path| {
+        !path.is_symlink() && path.join(".git").exists() && matches_origin(path, repo)
+    };
+    if matches(&target) {
+        return Ok(target.canonicalize()?);
+    }
+    // A checkout may have been cloned under a different name.
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if matches(&path) {
+            return Ok(path);
+        }
+    }
+    ensure!(
+        !target.is_symlink() && !target.try_exists()?,
+        "{} already exists and is not a checkout of {repo}.",
+        target.display()
+    );
+    Ok(target)
+}
+
+pub(crate) fn authenticated_git() -> Command {
+    let mut git = Command::new("git");
+    git.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GH_PROMPT_DISABLED", "1")
+        .args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.https://github.com.helper=!gh auth git-credential",
+        ]);
+    git
+}
+
+pub async fn prepare_checkout(
+    dir: &Path,
+    url: &str,
+    expected: Option<&Path>,
+    cancel: &AtomicBool,
+) -> anyhow::Result<PathBuf> {
+    let target = checkout_path(dir, url)?;
+    ensure!(
+        expected.is_none_or(|path| path == target),
+        "The GitHub checkout changed. Refresh the preview."
+    );
+    let (repo, _, _) = parse_url(url).unwrap();
+    if !target.try_exists()? {
+        run(
+            authenticated_git()
+                .args([
+                    "clone",
+                    "--origin",
+                    "origin",
+                    "--no-recurse-submodules",
+                    "--",
+                ])
+                .arg(format!("https://github.com/{repo}.git"))
+                .arg(&target),
+            dir,
+            cancel,
+            None,
+            "Cannot clone this GitHub repository. Check repository access and retry.",
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+    }
+    ensure!(
+        !target.is_symlink() && matches_origin(&target, repo),
+        "The checkout does not match {repo}."
+    );
+    crate::delivery::head(&target)?;
+    Ok(target)
+}
+
 pub(crate) async fn resolve(
     root: &Path,
     expected: Option<&Source>,
     goal: &str,
     review: bool,
     cancel: &AtomicBool,
-) -> Result<Reference, WorkflowDiagnostic> {
+) -> Result<(Reference, Value), WorkflowDiagnostic> {
     // Older clients send just the URL in the goal field.
     let url = expected.map_or(goal, |s| &s.url);
-    let (source, body, _) = lookup(root, url, cancel).await?;
+    let (source, body, metadata) = lookup(root, url, cancel).await?;
     if expected.is_some_and(|preview| *preview != source) {
         return Err(diagnostic(
             "The GitHub title or PR commits changed. Retry to refresh the preview.",
@@ -114,7 +242,7 @@ pub(crate) async fn resolve(
         let (repo, _, _) = parse_url(&source.url).unwrap();
         crate::pull_request::fetch(root, repo, base, head, cancel).await?;
     }
-    Ok(Reference {
+    let item = Reference {
         instructions: if expected.is_some() && goal != source.url {
             goal.to_owned()
         } else {
@@ -122,7 +250,8 @@ pub(crate) async fn resolve(
         },
         source,
         body,
-    })
+    };
+    Ok((item, metadata))
 }
 
 async fn lookup(

@@ -14,7 +14,7 @@
     <span id="activeCount"></span>
     <button type="button" data-action="new" aria-label="New task" title="New task"></button>
   </div>
-  <div class="repo row" id="repo"></div>
+  <button type="button" class="repo row" id="repo" data-action="overview"></button>
   <div class="row topActions" id="tools"></div>
 </nav>
 <div id="alerts">
@@ -23,6 +23,7 @@
 </div>
 <div class="layout">
   <aside id="tasks" aria-label="Tasks"></aside>
+  <section id="add-project" hidden></section>
   <main id="main"></main>
 </div>
 <dialog id="modal" aria-labelledby="dialogTitle"></dialog>

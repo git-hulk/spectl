@@ -56,7 +56,18 @@ spectl run --profile local --all --jobs 4
 
 ##### Follow a multi-agent workflow
 
-In a trusted Git checkout, commit the code the agents need. If the checkout has no `workflows.yaml`, run `spectl workflow init`. Review the roles, checks and per-role instructions in `.agents/skills/spectl-<role>/SKILL.md`. You can run the freshly generated workflow immediately with `spectl workflow run --goal "…"` or `spectl workflow web`. Open the local URL printed by the web command.
+Run `spectl workflow web` from any directory and open the local URL printed in the terminal. Choose **Add project** and use **Browse folders** or enter a path. You can browse any folder and add a trusted Git checkout. The workbench loads an existing `workflows.yaml`. If it's missing, **Initialize & add** generates it and adds missing role skills. The sidebar groups tasks by project. **All tasks** combines their histories. The workbench remembers projects across restarts.
+
+After signing in with `gh auth login`, open **New task** and paste a GitHub Issue or PR URL into **Task goal**. The workbench automatically selects the matching project, even if another project was selected. You can also use the URL as the entire CLI goal.
+
+```bash
+spectl workflow run --goal "https://github.com/OWNER/REPO/issues/42"
+spectl workflow run --goal "https://github.com/OWNER/REPO/pull/123"
+```
+
+The workbench first checks saved projects for a matching GitHub `origin`. Both entry points can find the repository in the current checkout or a direct subfolder of the launch directory. They automatically clone missing repositories into `<launch directory>/<repo>` and initialize missing workflows. In the workbench, review the selected project, workflow and target, then choose **Start task** or **Start review**. Only use trusted repositories. The CLI can execute their configured commands immediately.
+
+Commit the code the agents need and review the roles, checks and per-role instructions in `.agents/skills/spectl-<role>/SKILL.md` before starting a task. For CLI use, run `spectl workflow init` in a checkout without a workflow file, then `spectl workflow run --goal "…"`.
 
 When the base commit has no workflow file, the runner accepts the unchanged output of `spectl workflow init` as local input. The generated files stay out of the task's changes. Commit customized workflows with their role skills before running them. CLI `--commit` and merging into the checked-out branch still require a clean checkout.
 

@@ -4,7 +4,7 @@ use crate::plan::CompiledFlowPlan;
 use crate::pull_request::PullRequest;
 use crate::runtime::{
     AgentCallError, AgentOutput, AgentTurnRequest, LivePreview, REPRODUCE_STAGE, ResearchOutput,
-    ReviewVerdict,
+    ReviewFinding, ReviewSeverity, ReviewVerdict,
 };
 use crate::sandbox::workflow_cache_root;
 use crate::schema::{WorkflowSchemaKind, validate_serde_workflow_schema};
@@ -16,6 +16,7 @@ use crate::verify::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use spectl_core::evidence::mask_secrets_and_controls;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -236,11 +237,51 @@ impl Trace {
         }
     }
 
-    pub(crate) fn pr_findings(&self) -> impl Iterator<Item = &crate::ReviewFinding> {
-        self.reviews
-            .iter()
-            .filter(|review| review.shard == "branch" && review.round == 1)
-            .flat_map(|review| &review.verdict.findings)
+    // Keep indices relative to the original shard and round, including for old GitHub receipts.
+    pub fn finding_groups(&self) -> Vec<FindingGroup<'_>> {
+        let mut rounds = BTreeMap::new();
+        for review in &self.reviews {
+            rounds
+                .entry((review.shard.as_str(), review.round))
+                .or_insert_with(Vec::new)
+                .extend(&review.verdict.findings);
+        }
+
+        let mut groups: Vec<FindingGroup> = Vec::new();
+        for ((shard, round), findings) in rounds {
+            let start = groups.len();
+            for (index, &finding) in findings.iter().enumerate() {
+                // Require agreement with every member so a chain of nearby lines cannot merge.
+                let group = groups[start..].iter_mut().find(|g| {
+                    g.members
+                        .iter()
+                        .all(|&i| same_finding(findings[i], finding))
+                });
+                if let Some(group) = group {
+                    group.members.push(index);
+                    if finding.severity.as_str() < group.severity.as_str() {
+                        group.severity = finding.severity;
+                    }
+                    let length = |f: &ReviewFinding| {
+                        f.detail.len() + f.suggested_fix.as_ref().map_or(0, String::len)
+                    };
+                    if length(finding) > length(group.finding) {
+                        group.index = index;
+                        group.finding = finding;
+                    }
+                } else {
+                    groups.push(FindingGroup {
+                        shard,
+                        round,
+                        index,
+                        finding,
+                        members: vec![index],
+                        severity: finding.severity,
+                    });
+                }
+            }
+        }
+        groups
     }
 
     pub(crate) fn regression_checks(
@@ -322,6 +363,50 @@ struct Review {
     round: usize,
     verdict: ReviewVerdict,
     excerpts: Vec<Option<Vec<(usize, String)>>>,
+}
+
+#[derive(Serialize)]
+pub struct FindingGroup<'a> {
+    pub(crate) shard: &'a str,
+    pub(crate) round: usize,
+    pub(crate) index: usize,
+    pub(crate) members: Vec<usize>,
+    pub(crate) severity: ReviewSeverity,
+    #[serde(skip)]
+    pub(crate) finding: &'a ReviewFinding,
+}
+
+fn same_finding(a: &ReviewFinding, b: &ReviewFinding) -> bool {
+    if a.file.trim_start_matches("./") != b.file.trim_start_matches("./")
+        || a.side.as_deref().unwrap_or("RIGHT") != b.side.as_deref().unwrap_or("RIGHT")
+    {
+        return false;
+    }
+    let title_threshold = match (a.line, b.line) {
+        (x, y) if x == y => 0.5,
+        (Some(x), Some(y)) if x.abs_diff(y) <= 3 => 0.7,
+        _ => return false,
+    };
+
+    // Dice similarity on distinct words. Nearby anchors need a closer title match.
+    fn similarity(a: &str, b: &str) -> f64 {
+        if a.trim().eq_ignore_ascii_case(b.trim()) {
+            return 1.0;
+        }
+        let words = |s: &str| {
+            s.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|s| s.len() > 1)
+                .map(str::to_lowercase)
+                .collect::<HashSet<_>>()
+        };
+        let (a, b) = (words(a), words(b));
+        let shared = a.intersection(&b).count();
+        if shared < 3 {
+            return 0.0;
+        }
+        2.0 * shared as f64 / (a.len() + b.len()) as f64
+    }
+    similarity(&a.title, &b.title) >= title_threshold && similarity(&a.detail, &b.detail) >= 0.4
 }
 
 fn excerpt(root: &Path, file: &str, line: usize) -> Option<Vec<(usize, String)>> {

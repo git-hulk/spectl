@@ -2,20 +2,23 @@ import 'highlight.js/styles/github.css'
 import 'diff2html/bundles/css/diff2html.min.css'
 import 'prism-themes/themes/prism-coldark-cold.css'
 import './app.css'
-import { api } from './api.js'
+import { api as requestApi } from './api.js'
 import { githubLink, referenceCard, sourceLink, suggestWorkflow } from './github.js'
 import { $, agent, badge, button, clock, dateTime, empty, esc, glyphFor, icon, runtimeLabel, syncReviewFindings, title } from './ui.js'
 import { highlight, output, syntax } from './output.js'
 import { patch } from './patch.js'
-import { changesRequested, current, isBugFix, makeLanes, pending, reviewOnly, roundRecord, runDiagnostics, running, source, state, workflowType } from './lanes.js'
+import { canDeleteTask, changesRequested, current, isBugFix, makeLanes, pending, reviewOnly, roundRecord, runDiagnostics, running, source, state, workflowType } from './lanes.js'
 import { graph, interval, timeline } from './graph.js'
 import { failureLine, failureOutput, finalAnswer, findingDetails, liveOutput, replayTable, responseDetails, reviewFindings, verificationSummary } from './evidence.js'
 import { patchHtml, reviewFile } from './diff.js'
 import { commentList, editLine, feedbackRequest } from './feedback.js'
+import { addProjectForm, initialSelection, projectLabel, recentTasks } from './projects.js'
 
-let workspace,
+let projects = [],
+  project,
+  suggestedPath,
+  workspace,
   task,
-  tasks = [],
   lanes = [],
   tab = 'graph',
   selected = '',
@@ -25,6 +28,9 @@ let workspace,
   diffError = '',
   updated,
   epoch = 0
+const projectApi = (id, path, ...args) => requestApi('projects/' + id + '/' + path, ...args)
+const api = (...args) => projectApi(project.id, ...args)
+const addPanel = $('#add-project')
 const drafts = new Map()
 const launches = new Map()
 const reviews = (l, p) => task.trace.reviews.filter((v) => v.shard === l.shard?.id && v.round === p.round)
@@ -86,8 +92,9 @@ function render() {
         <div class="group"><h1>${esc(heading)}</h1>${badge(label, color, glyph, 'titleStatus')}</div>
         ${ref && instructions(task) ? `<p class="task-instructions">${esc(instructions(task))}</p>` : ''}
         <div class="meta">
+          ${projects.length > 1 ? `<span class="task-project">${icon('repo')}${esc(projectLabel(projects, project))}</span>` : ''}
           ${link ? sourceLink(link) : ''}
-          ${followUp ? button('task-' + esc(followUp.runId), 'Previous task', 'branch', 'link') : ''}
+          ${task.previousTaskAvailable ? button('task-' + esc(followUp.runId), 'Previous task', 'branch', 'link') : ''}
           ${followUp?.comments.length ? button('sent-comments', 'Inline comments (' + followUp.comments.length + ')', 'comment', 'link') : ''}
           <span class="mono">${esc(task.runId)}</span><span>${source(task)}</span>
           <span>${icon('tree')}${esc(task.workflow.label)}</span>
@@ -324,12 +331,24 @@ function findingHeading(f) {
     <strong>${output(f.title, true)}</strong></span>`
 }
 
-function reviewComment(issue, author, index) {
-  const { line, severity } = issue
+function groupedFindings(items) {
+  if (!items.length) return []
+  const { shard, round } = items[0]
+  const raw = items.flatMap(({ role, verdict, excerpts }) =>
+    verdict.findings.map((f, i) => ({ ...f, role, excerpt: excerpts?.[i] })))
+  return task.findingGroups.filter((g) => g.shard === shard && g.round === round)
+    .map(({ index, members, severity }) => ({
+      ...raw[index], index, members, severity,
+      roles: [...new Set(members.map((i) => raw[i].role))],
+    }))
+}
+
+function reviewComment(issue, author) {
+  const { line, severity, index, members } = issue
   const blocking = severity !== 'P3'
   const location = line ? (issue.side === 'LEFT' ? 'Old line ' : 'Line ') + esc(line) : 'File comment'
   const pr = reviewedPR()
-  const posted = pr && pr.reviews.find((r) => r.findings.includes(index))
+  const posted = pr && pr.reviews.find((r) => r.findings.some((i) => members.includes(i)))
   const share = !pr ? '' : posted
     ? `<a class="share" href="${esc(pr.url)}#pullrequestreview-${posted.id}" target="_blank" rel="noreferrer">Posted on GitHub</a>`
     : `<label class="share"><input type="checkbox" data-finding="${index}" data-severity="${esc(severity)}"> Include in GitHub review</label>`
@@ -410,23 +429,24 @@ function review() {
   }
   const files = new Map()
   const notes = []
-  let index = 0
-  for (const { role, verdict, excerpts } of items) {
+  const authors = new Map()
+  for (const { role, verdict } of items) {
     const reviewer = task.stages.find((s) => s.kind === 'review' && s.roles.some((r) => r.name === role))
     const author = `<span class="role"><b>${esc(role)}</b> ${agent(task, reviewer, role)}</span>`
-    verdict.findings.forEach((issue, i) => {
-      const file = issue.file.replace(/^\.\//, '')
-      if (!files.has(file)) files.set(file, [])
-      files.get(file).push({ issue, index, excerpt: excerpts?.[i], comment: reviewComment(issue, author, index) })
-      index++
-    })
+    authors.set(role, author)
     const approved = verdict.approved && !verdict.findings.some((f) => f.severity !== 'P3')
     const decision = approved ? badge('Approved', 'good', 'ok') :
       l.stage.kind === 'review' ? badge('Changes requested', 'changes', 'comment') : badge('Changes requested', 'bad', 'reject')
     const key = `review-${l.shard.id}-${p.round}-${role}`
     notes.push(`<div class="review-note"><div class="group">${author}${decision}</div>
-      ${finalAnswer(task.runId, verdict.verificationNote, key)}
-      ${reviewFindings(task.runId, key, verdict.findings, workspace.fixSummary)}</div>`)
+      ${finalAnswer(task.runId, verdict.verificationNote, key)}</div>`)
+  }
+  for (const issue of groupedFindings(items)) {
+    const file = issue.file.replace(/^\.\//, '')
+    if (!files.has(file)) files.set(file, [])
+    const author = issue.roles.length === 1 ? authors.get(issue.role) :
+      `<span class="role"><b>${esc(issue.roles.join(', '))}</b></span>`
+    files.get(file).push({ issue, index: issue.index, excerpt: issue.excerpt, comment: reviewComment(issue, author) })
   }
   const feedback = [...(r?.blockingFindings || []), ...(r?.advisoryFindings || [])].map(failureSummary)
   if (!notes.length) {
@@ -525,11 +545,13 @@ function changes() {
     <div class="patch ${editable ? 'editable-patch' : ''}" data-key="${editable}">${diff.html}</div></section>`
 }
 async function loadDiff() {
+  const version = epoch
   const runId = task.runId
-  draft = drafts.get(runId)
+  const owner = project.id + ' ' + runId
+  draft = drafts.get(owner)
   if (draft?.candidateSha !== task.candidateSha) {
     draft = { candidateSha: task.candidateSha, comments: new Map(), message: '', key: crypto.randomUUID() }
-    drafts.set(runId, draft)
+    drafts.set(owner, draft)
   }
   const previous = diff?.candidateSha === task.candidateSha ? diff?.destination?.name : null
   diff = null
@@ -538,7 +560,7 @@ async function loadDiff() {
   if (!task.candidateSha) return
   try {
     const data = await api('runs/' + runId + '/changes')
-    if (task.runId !== runId || tab !== 'changes' || task.candidateSha !== data.candidateSha) return
+    if (version !== epoch || task.runId !== runId || tab !== 'changes' || task.candidateSha !== data.candidateSha) return
     const lines = []
     diff = {
       ...data,
@@ -547,7 +569,7 @@ async function loadDiff() {
       html: patchHtml(data.patch, { lines: pending(task) ? lines : null }),
     }
   } catch (e) {
-    if (task.runId === runId) diffError = e.message
+    if (version === epoch && task.runId === runId) diffError = e.message
   }
   render()
 }
@@ -561,6 +583,7 @@ function popup(title, html, confirm = '', action = '', danger = false) {
 }
 function askAgent() {
   const current = draft
+  const owner = project.id + ' ' + task.runId
   const request = feedbackRequest(task, current, workspace.workflowDigest)
   const { comments, candidateSha } = request.followUp
   popup('Ask agent to make changes', `<div class="content feedback">
@@ -584,7 +607,7 @@ function askAgent() {
     send.textContent = 'Starting…'
     try {
       const { runId } = await api('runs', request, current.key)
-      drafts.delete(request.followUp.runId)
+      drafts.delete(owner)
       if (dialog.open && message.isConnected) await selectTask(runId)
     } catch (error) {
       if (!dialog.open || !message.isConnected) return
@@ -596,7 +619,7 @@ function askAgent() {
 }
 function githubReview(approve) {
   const pr = reviewedPR()
-  const items = task.trace.reviews.flatMap((r) => r.verdict.findings.map((f) => ({ ...f, role: r.role })))
+  const items = groupedFindings(task.trace.reviews.filter((r) => r.shard === 'branch' && r.round === 1))
   target = { revision: task.revision, headRefOid: pr.headRefOid, event: approve ? 'APPROVE' : 'COMMENT', findings: [] }
   const location = (f) => esc(f.file) + (f.line ? ':' + f.line : '') + (f.side === 'LEFT' ? ' (old)' : '')
   const blockers = items.filter((f) => f.severity !== 'P3')
@@ -612,10 +635,10 @@ function githubReview(approve) {
     const boxes = document.querySelectorAll('#inspector [data-finding]')
     preview = Array.from(boxes, (box) => {
       const index = Number(box.dataset.finding)
-      const f = items[index]
+      const f = items.find((item) => item.index === index)
       const where = reviewDiff.anchors.has(index) ? 'Inline' : 'In summary'
       return `<div class="github-preview"><label><input type="checkbox" data-finding="${index}" ${box.checked ? 'checked' : ''}>
-        <span><small>${where} · ${location(f)} · ${esc(f.role)}</small>${findingHeading(f)}</span></label>
+        <span><small>${where} · ${location(f)} · ${esc(f.roles.join(', '))}</small>${findingHeading(f)}</span></label>
         <div>${findingDetails(f, workspace.fixSummary)}</div></div>`
     }).join('')
     if (preview) preview = '<p>P0, P1 and P2 findings are selected by default. P3 findings are optional.</p>' + preview
@@ -649,53 +672,105 @@ function githubReview(approve) {
     update()
   }
 }
-async function newTask(retry) {
-  const ws = await api('workspace')
-  updateWorkspace(ws)
-  if (ws.errors.length) {
-    popup(
-      'Workflow setup',
-      `<div class="content"><p>${esc(ws.errors.join('\n'))}</p><p>Check your branch and configuration. To create workflows.yaml, run <code>spectl workflow init</code> in the repository root. Review the generated workflow and role skills before starting a task. Commit any changes to the workflow first.</p></div>`,
-      'Recheck',
-      'new',
-    )
-    return
-  }
-  const owner = retry ? task.runId : ''
+async function newTask(retry, id = project?.error ? null : project?.id, text = '', selectedWorkflow) {
+  const version = epoch
+  const picker = dialog.open && $('#new-project')
+  const local = id && await projectApi(id, 'workspace')
+  if (version !== epoch || (picker && (!picker.isConnected || !dialog.open || picker.value !== id))) return
+  if (id && id === project?.id) updateWorkspace(local)
+  const owner = retry ? id + ' ' + task.runId : ''
   const saved = launches.get(owner) || (retry
     ? { goal: instructions(task), url: task.trace.githubSource?.url, workflow: task.workflowType }
     : { goal: '' })
-  const request = { branch: ws.branch, baseSha: ws.baseSha, workflowDigest: ws.workflowDigest }
+  selectedWorkflow ||= saved.workflow
   popup(
     'New task',
     `<div class="content new-task">
     <div id="reference" aria-live="polite"></div>
     <label for="goal">Task goal</label>
-    <textarea id="goal" autofocus>${esc(saved.goal)}</textarea>
-    <div class="between"><label for="workflow">Workflow</label><span id="suggested" class="muted"></span></div>
-    <select id="workflow">${ws.workflows.map((w) => {
-      const selected = saved.workflow ? saved.workflow === w.name : w.isDefault
-      return `<option value="${esc(w.name)}" ${selected ? 'selected' : ''}>${esc(workflowType(w.name, w.type).label)}</option>`
-    }).join('')}</select>
-    <dl id="destination"></dl>
-    <p id="referenceHint" hidden></p>
-    <details><summary>Workflow details</summary><dl id="plan"></dl><p id="taskHint"></p></details>
+    <textarea id="goal" autofocus>${esc(text || saved.goal)}</textarea>
+    <div class="group">
+      <div id="projectChoice">
+        <label for="new-project">Project</label>
+        <select id="new-project"></select>
+      </div>
+      <div id="workflowChoice">
+        <div class="between"><label for="workflow">Workflow</label><span id="suggested" class="muted"></span></div>
+        <select id="workflow"></select>
+      </div>
+    </div>
+    <div id="checkout"></div>
+    <div id="workflowFields">
+      <dl id="destination"></dl>
+      <p id="referenceHint" hidden></p>
+      <details><summary>Workflow details</summary><dl id="plan"></dl><p id="taskHint"></p></details>
+    </div>
   </div>`,
     'Start task',
     'launch',
   )
   const goal = $('#goal'), workflow = $('#workflow'), card = $('#reference'), submit = $('[data-action=launch]')
-  const original = workflow.value
-  let manual = !!saved.workflow, link, preview, launchKey
+  let ws, original, manual, link, preview, launchKey
+  function setWorkspace(next) {
+    if (ws === next) return
+    ws = next
+    if (!ws) return
+    manual = ws === local && ws.workflows.some((w) => w.name === selectedWorkflow)
+    workflow.innerHTML = ws.workflows.map((w) => {
+      const selected = manual ? selectedWorkflow === w.name : w.isDefault
+      return `<option value="${esc(w.name)}" ${selected ? 'selected' : ''}>${esc(workflowType(w.name, w.type).label)}</option>`
+    }).join('')
+    original = workflow.value
+  }
+  setWorkspace(local)
+  const choice = $('#new-project')
+  choice.onchange = async () => {
+    dialog.inert = true
+    try {
+      await newTask(false, choice.value, goal.value)
+    } catch (error) {
+      choice.value = id
+      validate()
+      showError(error)
+    } finally {
+      dialog.inert = false
+    }
+  }
 
   function plan() {
+    const checkout = preview?.checkout
+    $('label[for=goal]').textContent = link ? 'Instructions (optional)' : 'Task goal'
+    $('#projectChoice').hidden = retry || !(link ? checkout : id)
+    choice.disabled = !!link || projects.length < 2
+    choice.innerHTML = projects.map((p) =>
+      `<option value="${p.id}" ${p.error ? 'disabled' : ''}>${esc(projectLabel(projects, p))}</option>`,
+    ).join('')
+    choice.value = checkout?.id || id
+    if (checkout && !choice.value) choice.add(new Option(checkout.path.split('/').at(-1), checkout.id, true, true))
+
+    const info = $('#checkout')
+    info.innerHTML = checkout ? `<code>${esc(checkout.path)}</code>` : ''
+    const ready = ws && !ws.errors.length && (!link || preview)
+    $('#workflowChoice').hidden = $('#workflowFields').hidden = !ready
+    if (!ready) {
+      goal.placeholder = link ? 'Add any requirements or constraints' : 'Paste a GitHub Issue or PR URL'
+      submit.textContent = link?.pr ? 'Start review' : 'Start task'
+      if (!link && ws?.errors.length) {
+        info.innerHTML = `<p class="bad">${esc(ws.errors.join('\n'))}</p><p>Check the branch and configuration. Use Add project to initialize missing workflows.</p>${button('recheck-' + id, 'Recheck', '', 'link')}`
+      } else if (checkout) {
+        info.innerHTML += `<p role="status">${icon('spinner')} ${checkout.needsClone ? 'Cloning repository…' : 'Preparing project…'}</p>`
+      } else if (!link) {
+        info.textContent = 'A GitHub link selects the project automatically and clones the repository if needed.'
+      }
+      return validate()
+    }
+    if (checkout) info.innerHTML += '<p class="muted trust">Only run trusted workflows. Agents and checks use your permissions.</p>'
     const suggestion = !manual && link && suggestWorkflow(ws.workflows, link.pr, preview?.labels)
     if (!manual && (!link || preview || suggestion)) workflow.value = suggestion?.name || original
     $('#suggested').textContent = suggestion ? 'Suggested' : ''
     const flow = ws.workflows.find((w) => w.name === workflow.value)
     const review = reviewOnly(flow.stages)
     const pr = review && link?.pr
-    $('label[for=goal]').textContent = link ? 'Instructions (optional)' : 'Task goal'
     goal.placeholder = link
       ? review ? 'What should reviewers focus on?' : 'Add any requirements or constraints'
       : 'Describe a task or paste a GitHub Issue or PR URL'
@@ -728,16 +803,16 @@ async function newTask(retry) {
     launches.set(owner, { goal: goal.value, url: link?.url, workflow: manual ? workflow.value : undefined })
     const another = githubLink(goal.value)
     const alert = $('#modal [role=alert]')
-    alert.hidden = !(link && another)
+    alert.hidden = !(another && (link || githubLink(another.instructions)))
     alert.textContent = alert.hidden ? '' : 'Attach one GitHub link per task. Remove a link to continue.'
-    submit.disabled = !!another || (link ? !preview : !goal.value.trim())
+    submit.disabled = !ws || !!ws.errors.length || !!another || (link ? !preview : !goal.value.trim())
   }
   function renderCard(error) {
-    request.source = preview?.source
     card.innerHTML = link ? referenceCard(link, preview, error) : ''
     if (link) {
       $('#removeLink').onclick = () => {
         link = preview = null
+        setWorkspace(local)
         renderCard()
         goal.focus()
         detect()
@@ -749,21 +824,42 @@ async function newTask(retry) {
   async function load(candidate) {
     link = candidate
     renderCard()
-    let result, error
+    const active = () => dialog.open && goal.isConnected && link === candidate
+    let result, next = local, error
     try {
-      result = await api('github-preview', { url: candidate.url })
+      const body = { url: candidate.url }
+      result = retry ? await projectApi(id, 'github-preview', body)
+        : await requestApi('projects/github-preview', body)
+      if (!active()) return
+      const checkout = result.checkout
+      const prepare = checkout && (!checkout.existing || checkout.needsInit)
+      if (prepare) {
+        preview = result
+        setWorkspace(null)
+        renderCard()
+        const added = await requestApi('projects', {
+          path: checkout.path, url: candidate.url, initialize: checkout.needsClone || checkout.needsInit,
+        })
+        if (!active()) return
+        checkout.id = added.id
+      }
+      if (checkout && (prepare || checkout.id !== id || local.errors.length)) {
+        next = await projectApi(checkout.id, 'workspace')
+      }
+      if (next.errors.length) throw new Error(next.errors.join('\n'))
     } catch (e) {
       error = e.message
     }
-    if (!dialog.open || !goal.isConnected || link !== candidate) return
-    preview = result
+    if (!active()) return
+    preview = error ? null : result
+    if (preview) setWorkspace(next)
     renderCard(error)
   }
   function detect(event) {
     if (!dialog.open || !goal.isConnected) return
     const candidate = !link && githubLink(goal.value)
     // For typing, wait until the field changes so a partial number never becomes a reference.
-    if (!candidate || (event?.inputType === 'insertText' && event.data?.length === 1)) return validate()
+    if (!candidate || githubLink(candidate.instructions) || (event?.inputType === 'insertText' && event.data?.length === 1)) return validate()
     goal.value = candidate.instructions
     load(candidate)
   }
@@ -778,12 +874,19 @@ async function newTask(retry) {
     const content = goal.closest('.new-task')
     const label = submit.textContent
     content.inert = submit.disabled = true
-    submit.textContent = link ? 'Checking GitHub…' : 'Starting…'
+    const checkout = preview?.checkout
+    const targetId = checkout?.id || id
     let started
     try {
-      started = await api('runs', { ...request, workflow: workflow.value, goal: goal.value.trim() }, launchKey)
+      submit.textContent = link ? 'Checking GitHub…' : 'Starting…'
+      started = await projectApi(targetId, 'runs', {
+        branch: ws.branch, baseSha: ws.baseSha, workflowDigest: ws.workflowDigest,
+        source: preview?.source, workflow: workflow.value, goal: goal.value.trim(),
+      }, launchKey)
       launches.delete(owner)
-      if (dialog.open && goal.isConnected) await selectTask(started.runId)
+      if (!dialog.open || !goal.isConnected) return
+      if (checkout) await refresh(targetId, '', started.runId)
+      else await selectTask(started.runId, targetId)
     } catch (e) {
       if (!dialog.open || !goal.isConnected) return
       content.inert = submit.disabled = false
@@ -804,17 +907,14 @@ async function newTask(retry) {
 }
 function updateWorkspace(ws) {
   workspace = ws
-  const branch = ws.branch || 'No branch'
-  $('#repo').title = ws.name + ' / ' + branch
-  $('#repo').innerHTML =
-    icon('repo') +
-    '<b>' +
-    esc(ws.name) +
-    '</b><span class="slash">/</span>' +
-    icon('branch') +
-    '<span class="mono">' +
-    esc(branch) +
-    '</span>'
+  const adding = !addPanel.hidden
+  const repo = $('#repo')
+  repo.disabled = adding || !project
+  repo.title = adding ? 'Add project' : project?.path || ''
+  repo.innerHTML = adding ? icon('folder') + '<b>Add project</b>' : project
+    ? icon('repo') + '<b>' + esc(project.name) + '</b><span class="slash">/</span>' +
+      icon('branch') + '<span class="mono">' + esc(project.error ? 'Unavailable' : ws?.branch || 'No branch') + '</span>'
+    : ''
 }
 function showError(e) {
   if (!dialog.open && $('#offline').textContent.startsWith(e.message)) return
@@ -822,15 +922,17 @@ function showError(e) {
   alert.textContent = e.message
   alert.hidden = false
 }
-function taskRow(t, compact) {
+function taskRow(t, compact, pid) {
   const ref = t.githubSource
   const link = ref && githubLink(ref.url)
   const goal = esc(link ? `#${link.number} ${ref.title}` : t.goal)
-  const details = `${esc(source(t))} · ${esc(workflowType(t.workflowType, t.workflowKind).label)} · ${dateTime(new Date(t.startedAt))}`
+  const owner = t.projectId && projects.find((p) => p.id === t.projectId)
+  const name = owner ? esc(projectLabel(projects, owner)) + ' · ' : ''
+  const details = `${name}${esc(source(t))} · ${esc(workflowType(t.workflowType, t.workflowKind).label)} · ${dateTime(new Date(t.startedAt))}`
   const [label, color] = state(t)
   const result = t.state === 'CANCELLED' ? 'canceled' : { good: 'ok', bad: 'reject', active: 'spinner', changes: 'comment' }[color]
   const status = result ? badge(compact ? '' : label, color, result) : `<span class="status ${color}">${label}</span>`
-  const current = `aria-current="${task?.runId === t.runId}"`
+  const current = `data-project="${pid}" aria-current="${addPanel.hidden && project?.id === pid && task?.runId === t.runId}"`
   const row = button(
     'task-' + esc(t.runId),
     compact ? `${status}<b>${goal}</b>` : `<span><b>${goal}</b><small>${details}</small></span>${status}`,
@@ -838,29 +940,70 @@ function taskRow(t, compact) {
     'taskRow',
     compact ? `${current} aria-label="${goal} · ${label}" title="${goal}&#10;${label} · ${details}"` : current,
   )
-  if (!link) return row
-  const anchor = compact
+  const remove = compact && canDeleteTask(t)
+    ? button('delete-' + esc(t.runId), '', 'trash', 'delete-task',
+      `data-project="${pid}" aria-label="Delete task ${goal}" title="Delete task"`) : ''
+  if (!link && !remove) return row
+  const anchor = !link ? '' : compact
     ? `<a class="open-source" href="${esc(link.url)}" aria-label="Open ${esc(link.repo)} #${link.number} on GitHub" target="_blank" rel="noreferrer">${icon('external')}</a>`
     : sourceLink(link)
-  return `<div class="linked-task">${row}${anchor}</div>`
+  return `<div class="linked-task">${row}${anchor}${remove}</div>`
 }
-function taskRows(list, compact = false) {
-  return list.map((t) => taskRow(t, compact)).join('') || '<div class="empty">No tasks yet.</div>'
+function taskRows(list, compact = false, pid = project?.id) {
+  return list.map((t) => taskRow(t, compact, t.projectId || pid)).join('') || '<div class="empty">No tasks yet.</div>'
 }
-const day = new Intl.DateTimeFormat('en', { dateStyle: 'medium' })
+function projectButton(p) {
+  const n = p.runs.filter(running).length
+  const count = p.error ? '<small class="bad">Unavailable</small>' : n ? `<small>${n} active</small>` : ''
+  const active = addPanel.hidden && p.id === project?.id
+  return button('project-' + p.id, `<b>${esc(projectLabel(projects, p))}</b>${count}`, 'repo', 'project-link',
+    `title="${esc(p.path)}" aria-current="${active}"`)
+}
 function renderSidebar() {
-  const now = new Date()
-  const today = day.format(now)
-  const yesterday = day.format(now.setDate(now.getDate() - 1))
-  const groups = Map.groupBy(tasks, (t) => day.format(new Date(t.startedAt)))
-  let html = ''
-  for (const [date, list] of groups) {
-    const heading = date === today ? 'Today' : date === yesterday ? 'Yesterday' : date
-    html += `<details data-key="${date}" open>
-      <summary data-action="${date}">${heading}${icon('chevron')}</summary>${taskRows(list, true)}</details>`
-  }
-  $('#activeCount').textContent = tasks.filter(running).length + ' active'
-  patch($('#tasks'), html || taskRows([]))
+  const add = button('add-project', 'Add project', 'folder', 'project-link', `aria-current="${!addPanel.hidden}"`)
+  const suggest = suggestedPath && !projects.some((p) => p.path === suggestedPath)
+    ? button('add-current', 'Add ' + esc(suggestedPath.split('/').at(-1)), 'plus', 'project-link', `title="${esc(suggestedPath)}"`) : ''
+  const groups = projects.map((p) => {
+    const label = projectButton(p)
+    if (!p.runs.length) return label
+    return `<details data-key="${p.id}" open>
+      <summary data-action="fold-${p.id}">${label}${icon('chevron')}</summary>${taskRows(p.runs, true, p.id)}</details>`
+  }).join('')
+  $('#activeCount').textContent = projects.reduce((n, p) => n + p.runs.filter(running).length, 0) + ' active'
+  patch($('#tasks'), add + suggest + groups)
+}
+function overview(message = '') {
+  document.title = project.name + ' · spectl'
+  const errors = project.error ? [project.error] : workspace.errors
+  $('#main').innerHTML = `<section class="project-home">
+    ${message ? `<div class="note good">${icon('ok')} ${esc(message)}</div>` : ''}
+    <div class="between intro"><h1>${esc(project.name)}</h1>${button('remove-project', 'Remove project', '', 'quiet')}</div>
+    <code>${esc(project.path)}</code>
+    ${errors.length ? `<div class="note bad"><h2>${project.error ? 'Unavailable' : 'Workflow setup'}</h2>
+      <p>${esc(errors.join(' '))}</p>${button('add-current', 'Check directory', 'folder', 'link', 'data-selected="true"')}</div>` :
+      `<h2>Workflows</h2>${workspace.workflows.map((w) =>
+        button('workflow-' + esc(w.name), `<b>${esc(workflowType(w.name, w.type).label)}</b>${w.isDefault ? '<small>Default</small>' : ''}<span>${icon('plus')} New task</span>`,
+          'tree', 'workflow-row')).join('')}`}
+    <h2>Recent tasks</h2><div id="recent">${taskRows(project.runs)}</div></section>`
+}
+function hideAdd() {
+  addPanel.hidden = true
+  addPanel.replaceChildren()
+  $('#main').hidden = false
+  updateWorkspace(workspace)
+  renderSidebar()
+}
+function showAdd(initial) {
+  ++epoch
+  dialog.close()
+  addPanel.hidden = false
+  $('#main').hidden = true
+  updateWorkspace(workspace)
+  renderSidebar()
+  const parent = project && !project.error && project.path.slice(0, project.path.lastIndexOf('/') + 1)
+  addProjectForm(addPanel, initial || parent || '~/', requestApi, async (result) => {
+    await refresh(result.id, result.initialized ? 'Created workflows.yaml and added missing role skills.' : '')
+  }, project ? hideAdd : null)
 }
 function setTask(data) {
   const start = new Date(data.status.startedAt)
@@ -878,47 +1021,76 @@ function setTask(data) {
   if (!task.workflow.tabs.includes(tab)) tab = 'graph'
   renderSidebar()
 }
-async function selectTask(id) {
-  const currentEpoch = ++epoch
-  const data = await api('runs/' + id)
-  if (epoch !== currentEpoch) return
+async function selectTask(runId, id = project.id, message = '') {
+  const version = ++epoch
+  const next = projects.find((p) => p.id === id)
+  if (!next) return
+  const [ws, data] = next.error ? [] : await Promise.all([
+    projectApi(id, 'workspace'),
+    runId && projectApi(id, 'runs/' + runId),
+  ])
+  if (version !== epoch) return
+  ++epoch // Ignore any poll that started while the new project was loading.
   dialog.close()
   tab = 'graph'
   selected = ''
-  reviewDiff = null
-  diff = null
-  draft = null
+  reviewDiff = diff = draft = task = null
+  project = next
+  workspace = ws
+  hideAdd()
+  sessionStorage.setItem('spectl-project', id)
+  sessionStorage.setItem('spectl-run', runId || '')
+  if (!data) return overview(message)
   setTask(data)
-  sessionStorage.setItem('spectl-run', id)
   render()
 }
-async function refresh() {
-  const currentEpoch = epoch
-  const list = await api('runs')
+async function refresh(preferred, message, runId) {
+  const currentEpoch = preferred ? ++epoch : epoch
+  const result = await requestApi('projects')
   if (currentEpoch !== epoch) return
-  tasks = list
+  projects = result.projects
+  suggestedPath = result.suggestedPath
+  if (preferred) return selectTask(runId, preferred, message)
+  if (!project && dialog.open) return
+  const next = projects.find((p) => p.id === project?.id)
+  if (!next) {
+    if (!projects.length) {
+      if (project) {
+        ++epoch
+        dialog.close()
+        project = task = workspace = null
+        $('#main').replaceChildren()
+      }
+      if (addPanel.hidden) showAdd(suggestedPath)
+      return
+    }
+    const initial = initialSelection(projects, result.currentId, sessionStorage.getItem('spectl-project'), sessionStorage.getItem('spectl-run'))
+    return selectTask(initial.runId, initial.id)
+  }
+  if (next.error !== project.error) return selectTask(null, next.id)
+  const previous = task?.trace.followUp?.runId
+  const checkPrevious = previous && project.runs.some((r) => r.runId === previous) && !next.runs.some((r) => r.runId === previous)
+  project = next
   renderSidebar()
   if (!task) {
-    if (dialog.open) return
-    const active =
-      tasks.find((r) => r.runId === sessionStorage.getItem('spectl-run')) ||
-      tasks.find(running) ||
-      tasks.find(pending) ||
-      tasks[0]
-    if (active) await selectTask(active.runId)
-    else
-      patch($('#main'), `<section class="empty"><h1>${workspace.errors.length ? 'Set up workflows' : 'Start your first task'}</h1>
-      <p>${workspace.errors.length ? esc(workspace.errors.join(' ')) : 'Choose a workflow to follow its agents, review their findings and merge changes locally.'}</p>
-      ${workspace.errors.length ? '<p>Run <code>spectl workflow init</code> in your repository, then review <code>workflows.yaml</code> and <code>.agents/skills/spectl-*</code>. You can run the generated workflow immediately.</p>' : ''}
-      ${button('new', workspace.errors.length ? 'Check setup' : 'New task', 'plus', 'btn primary')}</section>`)
+    const recent = $('#recent')
+    if (recent) recent.innerHTML = taskRows(project.runs)
     return
   }
-  const row = list.find((r) => r.runId === task.runId)
+  const row = project.runs.find((r) => r.runId === task.runId)
   // Live output is transient and does not advance the stored task revision.
   const live = running(task) && tab !== 'changes' &&
     task.trace.activities.some((a) => a.endMs == null)
-  if (live || !row || row.revision > task.revision) {
-    const data = await api('runs/' + task.runId)
+  if (live || !row || checkPrevious || row.revision > task.revision) {
+    let data
+    try {
+      data = await api('runs/' + task.runId)
+    } catch (e) {
+      if (currentEpoch !== epoch) return
+      // An older task can fall outside the recent list. Check its detail before closing it.
+      if (!row && e.status === 409) return selectTask(null, project.id, 'Task removed from history.')
+      throw e
+    }
     if (currentEpoch !== epoch || data.revision < task.revision) return
     const oldCandidate = task.candidateSha
     setTask(data)
@@ -936,7 +1108,6 @@ function connection(message = '') {
 }
 async function poll() {
   try {
-    if (!workspace || (!task && !dialog.open)) updateWorkspace(await api('workspace'))
     await refresh()
     updated = new Date()
     connection()
@@ -947,12 +1118,46 @@ async function poll() {
   const streaming = tab !== 'changes' && task?.trace.activities.some((a) => a.liveChecks || a.liveCommands)
   setTimeout(poll, streaming ? 500 : running(task || {}) ? 1000 : 3000)
 }
-async function act(action) {
+async function act(action, control) {
   if (action === 'history') {
-    popup('All tasks', taskRows(await api('runs')))
+    popup('All tasks', `<div class="project-list">${button('add-project', 'Add project', 'folder', 'project-link')}
+      ${projects.map(projectButton).join('')}</div>${taskRows(recentTasks(projects))}`)
+  } else if (action === 'add-project') showAdd(suggestedPath && !projects.some((p) => p.path === suggestedPath) ? suggestedPath : null)
+  else if (action === 'add-current') showAdd(control.dataset.selected ? project.path : suggestedPath)
+  else if (action === 'overview') await selectTask(null)
+  else if (action.startsWith('project-')) await selectTask(null, action.slice(8))
+  else if (action.startsWith('workflow-')) await newTask(false, project.id, '', action.slice(9))
+  else if (action.startsWith('recheck-')) await newTask(false, action.slice(8))
+  else if (action === 'remove-project') {
+    popup('Remove ' + esc(project.name) + '?',
+      `<div class="content"><code>${esc(project.path)}</code><p>Only the workspace entry will be removed. Files, task history and running tasks stay intact.</p></div>`,
+      'Remove project', 'forget-' + project.id, true)
+  } else if (action.startsWith('forget-')) {
+    await projectApi(action.slice(7), 'remove', {})
+    dialog.close()
+    await refresh()
+  } else if (action.startsWith('delete-')) {
+    const owner = projects.find((p) => p.id === control.dataset.project)
+    const run = owner?.runs.find((r) => r.runId === action.slice(7))
+    if (!run || !canDeleteTask(run)) return
+    target = { pid: owner.id, runId: run.runId, revision: run.revision }
+    popup('Delete task?',
+      `<div class="content delete-confirm">
+        <strong>${esc(run.goal)}</strong>
+        <small>${esc(projectLabel(projects, owner))} · ${dateTime(new Date(run.startedAt))}</small>
+        <p>This permanently deletes the task and its reviews from Web and CLI history. Project files and Git commits stay intact.</p>
+        ${pending(run) ? '<p>You will no longer be able to merge these changes from this task.</p>' : ''}
+      </div>`, 'Delete task', 'confirm-delete', true)
+  } else if (action === 'confirm-delete') {
+    const { pid, runId, revision } = target
+    await projectApi(pid, 'runs/' + runId + '/delete', { revision })
+    dialog.close()
+    ++epoch
+    if (project?.id === pid && task?.runId === runId) await refresh(pid, 'Task deleted.')
+    else await refresh()
   } else if (action === 'new' || action === 'retry') await newTask(action === 'retry')
   else if (action === 'close') dialog.close()
-  else if (action.startsWith('task-')) await selectTask(action.slice(5))
+  else if (action.startsWith('task-')) await selectTask(action.slice(5), control.dataset.project)
   else if (action.startsWith('tab-')) {
     const name = action.slice(4)
     if (!task.workflow.tabs.includes(name)) return
@@ -1052,7 +1257,7 @@ document.addEventListener('click', async (event) => {
   $('#error').hidden = true
   if (!control.closest('#tasks,.tabs')) control.disabled = true
   try {
-    await act(control.dataset.action)
+    await act(control.dataset.action, control)
   } catch (e) {
     showError(e)
   } finally {

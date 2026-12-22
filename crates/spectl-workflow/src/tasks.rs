@@ -100,6 +100,12 @@ fn existing_request(conn: &Connection, key: &str, digest: &str) -> Result<Option
         )
         .optional()?;
     let Some((id, hash)) = previous else {
+        ensure!(
+            !conn
+                .prepare("SELECT 1 FROM deleted_requests WHERE request_key=?1")?
+                .exists([key])?,
+            "This task was deleted. Start a new task to run it again."
+        );
         return Ok(None);
     };
     ensure!(
@@ -170,6 +176,10 @@ impl TaskDb {
                 }
             }
         }
+        // Deleting task history must not let a retried launch start another agent.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS deleted_requests(request_key TEXT PRIMARY KEY);",
+        )?;
         tx.commit()?;
         let db = Self(path);
         db.recover(root)?;
@@ -232,10 +242,16 @@ impl TaskDb {
         self.0.with_file_name(format!("{id}.{round}.{key:x}.patch"))
     }
 
+    pub fn contains(&self, id: &str) -> Result<bool> {
+        Ok(connect(&self.0, false)?
+            .prepare("SELECT 1 FROM runs WHERE id=?1")?
+            .exists([id])?)
+    }
+
     pub fn review_patch(&self, id: &str, shard: &str, round: usize) -> Result<Option<String>> {
         ensure!(valid_id(id), "Invalid run ID.");
         let path = self.review_path(id, shard, round);
-        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) || !self.contains(id)? {
             return Ok(None);
         }
         Ok(Some(fs::read_to_string(path)?))
@@ -287,6 +303,41 @@ impl TaskDb {
         Ok(())
     }
 
+    pub fn delete(&self, id: &str, revision: i64) -> Result<()> {
+        ensure!(self.contains(id)?, "Task not found.");
+        let _review = self.review_lock(id)?;
+        let files = fs::read_dir(self.0.parent().unwrap())?;
+        let mut conn = connect(&self.0, true)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let key: Option<String> = tx
+            .query_row(
+                "DELETE FROM runs WHERE id=?1 AND revision=?2
+                 AND host IN ('finished','interrupted') AND delivery NOT IN ('landing','rebasing')
+                 RETURNING request_key",
+                params![id, revision],
+                |row| row.get(0),
+            )
+            .optional()?
+            .context(
+                "Task changed, is still active or was already deleted. Refresh and try again.",
+            )?;
+        if let Some(key) = key {
+            tx.execute("INSERT INTO deleted_requests VALUES(?1)", [key])?;
+        }
+        tx.commit()?;
+
+        // Review snapshots are private to this run. Leave Git refs and worktrees intact.
+        let prefix = format!("{id}.");
+        for entry in files.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&prefix) && (name.ends_with(".patch") || name.ends_with(".live")) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn delivery_lock(&self) -> Result<File> {
         lock(&self.0.with_file_name("delivery.lock"))
             .context("Another task is updating this checkout.")
@@ -330,6 +381,14 @@ impl TaskDb {
         ensure!(valid_id(id), "Invalid run ID");
         lock(&self.0.with_file_name(format!("{id}.rebase.lock")))
             .context("This candidate is already being verified.")
+    }
+
+    // The runner can still own its lease during worktree cleanup after publishing "finished".
+    // Serialize deletion with review submission separately. Both check the stored run state.
+    pub(crate) fn review_lock(&self, id: &str) -> Result<File> {
+        ensure!(valid_id(id), "Invalid run ID");
+        lock(&self.0.with_file_name(format!("{id}.review.lock")))
+            .context("A review or deletion is already in progress.")
     }
 
     pub(crate) fn save_pr_review(

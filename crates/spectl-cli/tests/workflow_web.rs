@@ -67,6 +67,7 @@ workflows:
 fn cli(root: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_spectl"));
     cmd.current_dir(root)
+        .env("XDG_CONFIG_HOME", root.parent().unwrap().join("config"))
         .env("XDG_STATE_HOME", root.parent().unwrap().join("state"))
         .env("XDG_CACHE_HOME", root.parent().unwrap().join("cache"))
         .arg("workflow");
@@ -184,6 +185,363 @@ fn repo(temp: &tempfile::TempDir) -> std::path::PathBuf {
     git(root, &["add", "."]);
     git(root, &["commit", "-m", "initial"]);
     root.clone()
+}
+
+#[tokio::test]
+async fn projects_support_launch_shortcuts_and_preserve_untrusted_targets() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = init_repo(&temp).canonicalize().unwrap();
+    let mut cmd = cli(&root);
+    cmd.env("HOME", temp.path());
+    let server = Server::start(cmd);
+    let initial = server.get("projects").await;
+    assert_eq!(initial["suggestedPath"], json!(root));
+    assert_eq!(initial["projects"], json!([]));
+    assert!(!root.join("workflows.yaml").exists());
+    let preview = server
+        .post("projects/preview", &json!({"path":"~/repo/src/"}))
+        .await;
+    assert_eq!(preview["root"], json!(root));
+    let add = json!({"path":root, "initialize":true});
+    let workflow = root.join("workflows.yaml");
+    let external = temp.path().join("outside");
+    std::os::unix::fs::symlink(&external, &workflow).unwrap();
+    server
+        .request("projects", Some(&add), StatusCode::CONFLICT)
+        .await;
+    assert!(!external.exists());
+    assert!(!root.join(".agents").exists());
+    fs::remove_file(&workflow).unwrap();
+    fs::write(&workflow, WORKFLOW).unwrap();
+    let preview = server.post("projects/preview", &json!({"path":root})).await;
+    assert_eq!(preview["needsInit"], false);
+    fs::remove_file(&workflow).unwrap();
+    server
+        .request(
+            "projects",
+            Some(&json!({"path":root})),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    assert!(!workflow.exists());
+    assert!(!root.join(".agents").exists());
+}
+
+#[tokio::test]
+async fn projects_browse_includes_plain_directories_and_worktrees() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let code = home.join("code");
+    let rust = code.join("rust");
+    fs::create_dir_all(rust.join("notes")).unwrap();
+    fs::write(rust.join("readme"), "plain file").unwrap();
+    let repo = rust.join("service");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.name", "test"]);
+    git(&repo, &["config", "user.email", "test@local"]);
+    git(&repo, &["commit", "--allow-empty", "-m", "initial"]);
+    git(&repo, &["worktree", "add", "--detach", "../review"]);
+    let mut cmd = cli(&code);
+    cmd.env("HOME", &home);
+    let server = Server::start(cmd);
+    let parent = server
+        .post("projects/preview", &json!({"path":"~/code"}))
+        .await;
+    assert_eq!(parent["directory"], json!(code));
+    assert_eq!(parent["folders"], json!([rust]));
+    assert!(parent.get("error").is_none());
+    let list = server.post("projects/preview", &json!({"path":rust})).await;
+    assert_eq!(
+        list["folders"],
+        json!([rust.join("notes"), rust.join("review"), repo])
+    );
+    let notes = json!({"path":rust.join("notes"), "initialize":true});
+    let plain = server.post("projects/preview", &notes).await;
+    assert_eq!(plain["directory"], notes["path"]);
+    assert!(plain.get("root").is_none());
+    server
+        .request("projects", Some(&notes), StatusCode::CONFLICT)
+        .await;
+    assert_eq!(fs::read_dir(rust.join("notes")).unwrap().count(), 0);
+    let selected = server
+        .post("projects/preview", &json!({"path":rust.join("review")}))
+        .await;
+    assert_eq!(selected["root"], json!(rust.join("review")));
+    assert_eq!(selected["directory"], json!(rust));
+    assert_eq!(selected["folders"], list["folders"]);
+    assert!(!repo.join("workflows.yaml").exists());
+}
+
+#[tokio::test]
+async fn projects_pick_folder_handles_selection_cancellation_and_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("home");
+    let selected = root.join("team's notes");
+    fs::create_dir_all(&selected).unwrap();
+    let picker = root.join(if cfg!(target_os = "macos") {
+        "osascript"
+    } else {
+        "zenity"
+    });
+    fs::write(
+        &picker,
+        r#"#!/bin/sh
+for arg do start=$arg; done
+case "$start" in
+  "$HOME/") printf "%s\n" "$HOME/team's notes/" ;;
+  "$HOME/team's notes/") printf '\n' ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&picker, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = cli(&root);
+    cmd.env("HOME", &root)
+        .env("PATH", format!("{}:/usr/bin:/bin", root.display()));
+    let server = Server::start(cmd);
+    let pick = "projects/pick-folder";
+    let result = server.post(pick, &json!({"path":"~/"})).await;
+    assert_eq!(result["path"], json!(selected));
+    assert_eq!(server.post(pick, &result).await, json!({"path":null}));
+    server
+        .request(pick, Some(&json!({"path":"/"})), StatusCode::CONFLICT)
+        .await;
+    assert_eq!(server.get("projects").await["projects"], json!([]));
+    assert_eq!(fs::read_dir(selected).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn projects_preview_initialize_restore_and_remove() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = init_repo(&temp).canonicalize().unwrap();
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let server = Server::new(&outside);
+    assert_eq!(server.get("projects").await["projects"], json!([]));
+    let input = json!({"path":outside});
+    server
+        .request("projects", Some(&input), StatusCode::CONFLICT)
+        .await;
+    assert!(!outside.join("workflows.yaml").exists());
+    let skill = root.join(".agents/skills/spectl-backend/SKILL.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    fs::write(&skill, "keep").unwrap();
+    let preview = server
+        .post("projects/preview", &json!({"path":root.join("src")}))
+        .await;
+    assert_eq!(preview["root"], json!(root));
+    assert_eq!(preview["needsInit"], true);
+    assert!(!root.join("workflows.yaml").exists());
+    let partial = server
+        .post("projects/preview", &json!({"path":temp.path().join("re")}))
+        .await;
+    assert!(
+        partial["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p.as_str().unwrap().ends_with("/repo"))
+    );
+    let add = json!({"path":root,"initialize":true});
+    let added = server.post("projects", &add).await;
+    let id = added["id"].as_str().unwrap();
+    assert_eq!(fs::read_to_string(&skill).unwrap(), "keep");
+    assert!(root.join(".agents/skills/spectl-design/SKILL.md").exists());
+    assert_eq!(
+        server.get(&format!("projects/{id}/workspace")).await["workflows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(server.post("projects", &add).await["id"], id);
+    assert_eq!(
+        server.get("projects").await["projects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(server);
+    fs::remove_file(root.join("workflows.yaml")).unwrap();
+    let server = Server::new(&outside);
+    assert_eq!(server.get("projects").await["projects"][0]["id"], id);
+    assert!(!root.join("workflows.yaml").exists());
+    drop(server);
+    let moved = temp.path().join("moved");
+    fs::rename(&root, &moved).unwrap();
+    let server = Server::new(&outside);
+    assert!(server.get("projects").await["projects"][0]["error"].is_string());
+    server
+        .post(&format!("projects/{id}/remove"), &json!({}))
+        .await;
+    drop(server);
+    assert_eq!(
+        Server::new(&outside).get("projects").await["projects"],
+        json!([])
+    );
+    assert_eq!(
+        fs::read_to_string(moved.join(".agents/skills/spectl-backend/SKILL.md")).unwrap(),
+        "keep"
+    );
+}
+
+#[tokio::test]
+async fn projects_load_existing_workflows_and_isolate_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let a = repo(&temp);
+    let b = repo(&other);
+    let server = Server::new(&a);
+    let projects = server.get("projects").await;
+    let first = projects["currentId"].as_str().unwrap();
+    let path = b.join("workflows.yaml");
+    fs::write(&path, "invalid: [").unwrap();
+    let input = json!({"path":b});
+    server
+        .request("projects", Some(&input), StatusCode::CONFLICT)
+        .await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), "invalid: [");
+    fs::write(&path, WORKFLOW).unwrap();
+    let added = server.post("projects", &input).await;
+    let id = added["id"].as_str().unwrap();
+    assert_ne!(first, id);
+    assert_eq!(fs::read_to_string(&path).unwrap(), WORKFLOW);
+    let ws = server.get(&format!("projects/{id}/workspace")).await;
+    let launch = json!({"branch":"main","baseSha":ws["baseSha"],"workflow":"feature","goal":"Update data","workflowDigest":ws["workflowDigest"]});
+    let run = server.post(&format!("projects/{id}/runs"), &launch).await;
+    let run_id = run["runId"].as_str().unwrap();
+    let detail = format!("projects/{id}/runs/{run_id}");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while server.get(&detail).await["status"]["state"] == "RUNNING" {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.get(&detail).await["status"]["state"], "PASSED");
+    assert_eq!(server.get("runs").await, json!([]));
+    server
+        .request(
+            &format!("projects/{first}/runs/{run_id}"),
+            None,
+            StatusCode::CONFLICT,
+        )
+        .await;
+    server
+        .request("projects/unknown/runs", None, StatusCode::NOT_FOUND)
+        .await;
+    let all = server.get("projects").await;
+    let projects = all["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 2);
+    assert_eq!(
+        projects.iter().find(|p| p["id"] == id).unwrap()["runs"][0]["runId"],
+        run_id
+    );
+    server
+        .post(&format!("projects/{id}/remove"), &json!({}))
+        .await;
+    server.request(&detail, None, StatusCode::NOT_FOUND).await;
+    server.post("projects", &input).await;
+    assert_eq!(server.get(&detail).await["status"]["runId"], run_id);
+    drop(server);
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let restored = Server::new(&outside);
+    assert_eq!(
+        restored.get("projects").await["projects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(restored.get(&detail).await["status"]["runId"], run_id);
+}
+
+#[tokio::test]
+async fn delete_task_checks_project_and_revision_and_preserves_git() {
+    let temp = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let root = repo(&temp);
+    let server = Server::new(&root);
+    let projects = server.get("projects").await;
+    let pid = projects["currentId"].as_str().unwrap();
+    let second = server.post("projects", &json!({"path":repo(&other)})).await;
+    let other_id = second["id"].as_str().unwrap();
+    let ws = server.get("workspace").await;
+    let launch = json!({"branch":"main","baseSha":ws["baseSha"],"workflow":"feature",
+        "goal":"Update data","workflowDigest":ws["workflowDigest"]});
+    let run = server.post("runs", &launch).await;
+    let id = run["runId"].as_str().unwrap();
+    let task = server.wait(id).await;
+    let revision = json!({"revision":task["revision"]});
+    let path = format!("projects/{pid}/runs/{id}/delete");
+    let shard = task["trace"]["reviews"][0]["shard"].as_str().unwrap();
+    let patch = format!("runs/{id}/review-diffs/{shard}/1");
+    assert!(server.get(&patch).await["patch"].is_string());
+    server
+        .request(
+            &format!("projects/{other_id}/runs/{id}/delete"),
+            Some(&revision),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    server
+        .request(&path, Some(&json!({"revision":0})), StatusCode::CONFLICT)
+        .await;
+    assert_eq!(server.get("runs").await[0]["runId"], id);
+    // Reproduce a finished run whose owner is still cleaning up worktrees.
+    let lease = fs::read_dir(temp.path().join("state/spectl/workflows"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join(format!("{id}.lock")))
+        .find(|path| path.is_file())
+        .unwrap();
+    let owner = fs::File::open(&lease).unwrap();
+    fs2::FileExt::lock_exclusive(&owner).unwrap();
+    let review = fs::File::create(lease.with_extension("review.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&review).unwrap();
+    server
+        .request(&path, Some(&revision), StatusCode::CONFLICT)
+        .await;
+    drop(review);
+    server.post(&path, &revision).await;
+    drop(owner);
+    assert!(server.get(&patch).await["patch"].is_null());
+    assert_eq!(
+        server.get("projects").await["projects"][0]["runs"],
+        json!([])
+    );
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), ws["baseSha"]);
+    assert_eq!(
+        git(
+            &root,
+            &["rev-parse", &format!("refs/spectl/candidates/{id}")]
+        ),
+        task["candidateSha"]
+    );
+    assert_eq!(git(&root, &["status", "--porcelain"]), "");
+    drop(server);
+    let server = Server::new(&root);
+    server
+        .request(&format!("runs/{id}"), None, StatusCode::CONFLICT)
+        .await;
+    server
+        .request("runs", Some(&launch), StatusCode::CONFLICT)
+        .await;
+    assert_eq!(server.get("runs").await, json!([]));
+    assert_eq!(
+        cli(&root)
+            .args(["status", "--id", id])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(4)
+    );
 }
 
 #[test]
@@ -1518,6 +1876,16 @@ async fn follow_up_starts_from_reviewed_code_and_keeps_the_original_candidate() 
     server
         .keyed_request("runs", Some(&launch), StatusCode::CONFLICT, "landed")
         .await;
+    assert_eq!(adjusted["previousTaskAvailable"], true);
+    server
+        .post(
+            &format!("runs/{id}/delete"),
+            &json!({"revision":original["revision"]}),
+        )
+        .await;
+    let retained = server.get(&format!("runs/{child}")).await;
+    assert_eq!(retained["previousTaskAvailable"], false);
+    assert_eq!(retained["trace"], adjusted["trace"]);
 }
 
 #[tokio::test]
@@ -2022,6 +2390,15 @@ async fn web_cancels_cli_run_without_delivering_changes() {
     })
     .await
     .unwrap();
+    let delete = format!("runs/{active}/delete");
+    let current = server.get(&format!("runs/{active}")).await;
+    server
+        .request(
+            &delete,
+            Some(&json!({"revision":current["revision"]})),
+            StatusCode::CONFLICT,
+        )
+        .await;
     server
         .post(&format!("runs/{active}/cancellations"), &json!({}))
         .await;
@@ -2041,6 +2418,10 @@ async fn web_cancels_cli_run_without_delivering_changes() {
             .is_none()
     );
     assert_eq!(child.wait().unwrap().code(), Some(130));
+    server
+        .post(&delete, &json!({"revision":stopped["revision"]}))
+        .await;
+    assert_eq!(server.get("runs").await, json!([]));
     assert_eq!(git(root, &["rev-parse", "HEAD"]), base);
     assert_eq!(git(root, &["status", "--porcelain"]), "");
 }

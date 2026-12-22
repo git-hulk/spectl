@@ -1,5 +1,7 @@
 export const $ = (selector) => document.querySelector(selector)
 const glyphs = {
+  folder: 'M3 5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  up: 'M12 20V4m-7 7 7-7 7 7',
   timeline: 'M3 4v16h18M7 8h5m-2 4h7m-3 4h7',
   plus: 'M5 12h14M12 5v14',
   chevron: 'M6 9l6 6 6-6',
@@ -14,6 +16,7 @@ const glyphs = {
   commit: 'M2 12h5m10 0h5M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0',
   next: 'M5 5v14l10-7zM19 5v14',
   stop: 'M6 6h12v12H6z',
+  trash: 'M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7',
   clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2',
   check: 'M4 12l5 5L20 6',
   ok: 'M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M7.5 12l3 3 6-6',

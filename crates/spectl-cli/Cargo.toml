@@ -23,6 +23,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 axum.workspace = true
 getrandom = "0.4"
+fs2 = "0.4"
 
 [dev-dependencies]
 reqwest.workspace = true

@@ -205,10 +205,13 @@ textarea::placeholder{color:var(--muted)}
 dl{display:grid;grid-template-columns:94px minmax(0,1fr);gap:10px;margin:14px 0}
 dt{color:var(--muted)}
 dd{margin:0;min-width:0}
+.new-task>.group>div{flex:1 1 185px;min-width:0}
+.new-task #reference:not(:empty)~textarea{min-height:66px}
 .new-task summary{font-weight:550;color:var(--mid)}
 .new-task summary:hover,.github-link:hover,.open-source:hover{color:var(--ink)}
 #suggested{font-size:13px;margin-bottom:7px}
 #referenceHint{margin:-6px 0 14px;font-size:13px}
+#checkout:not(:empty){margin-bottom:18px;overflow-wrap:anywhere}
 #reference:not(:empty){padding:8px 13px 13px;margin-bottom:18px;border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere}
 #reference .close{margin-right:-6px}
 #reference b{display:block;margin:4px 0;font-size:16px}
@@ -455,7 +458,7 @@ table.replay{border-collapse:collapse;table-layout:fixed;text-align:left;font-si
 .comment .share input{margin:0;accent-color:var(--ink)}
 .github-review label,.github-review .note{margin-top:16px}
 .github-review textarea{margin:0}
-dialog:has(.github-preview) footer{position:sticky;bottom:0;background:var(--paper)}
+dialog:has(.github-preview,.new-task) footer{position:sticky;bottom:0;background:var(--paper)}
 .github-preview{margin-top:12px;padding-top:12px;border-top:1px solid var(--line);overflow-wrap:anywhere}
 .github-preview label{display:flex;align-items:baseline;gap:9px;margin:0;cursor:pointer}
 .github-preview input{margin:0;flex:none}
@@ -789,3 +792,67 @@ body:has(#offline:not([hidden])) .spinner{animation-play-state:paused}
 .patch .d2h-file-collapse,.patch .d2h-tag{display:none}
 .patch .d2h-file-header{color:#1f2328}
 @media(max-width:600px){.ruler .identity span:nth-child(2){display:none}}
+
+/* Project navigation and Git directory preview */
+main[hidden],nav button[hidden]{display:none}
+nav .repo{justify-content:flex-start;overflow:hidden}
+nav .repo:disabled{opacity:1}
+nav .repo:enabled:hover b{text-decoration:underline}
+#tasks{padding-top:10px}
+.project-link{width:100%;border-radius:6px;padding:8px 9px;font-size:13px;justify-content:flex-start;color:var(--sidebar-ink);min-width:0}
+.project-link b,.project-link span{overflow:hidden;text-overflow:ellipsis}
+.project-link small{margin-left:auto}
+.project-link:hover,.project-link[aria-current=true]{background:#ebebef}
+#tasks .project-link[data-action=add-project]{margin-bottom:10px;font-weight:550}
+#tasks summary{padding:0;height:auto;gap:4px;padding-right:8px}
+#tasks details:not([open]) summary .project-link svg{transform:none}
+#tasks .project-link[data-action^=project-]{margin-block:2px}
+#tasks .taskRow{padding-left:18px}
+.delete-task{flex:none;width:30px;height:30px;border-radius:6px;color:var(--sidebar-muted)}
+.delete-task svg{width:15px;height:15px}
+.delete-task:hover,.delete-task:focus-visible{color:var(--failure);background:var(--failure-bg)}
+@media(hover:hover){.linked-task:not(:hover) .delete-task:not(:focus-visible){opacity:0;pointer-events:none}}
+@media(pointer:coarse){.delete-task{width:44px;height:44px}}
+.delete-confirm{overflow-wrap:anywhere}
+.delete-confirm small{display:block;margin-top:4px}
+.delete-confirm p{margin-top:14px}
+.delete-confirm~footer .danger{background:var(--failure);border-color:var(--failure)}
+.project-list{padding:10px var(--side);border-bottom:1px solid var(--line)}
+.project-home,#add-project{overflow-wrap:anywhere}
+.project-home{margin:0 auto;width:min(100%,790px)}
+.project-home>.intro{align-items:center;gap:10px;flex-wrap:wrap;padding-bottom:4px}
+.project-home h2{font-size:16px;margin-top:26px;margin-bottom:7px}
+.project-home .note{padding-inline:0}
+.project-home .taskRow,.workflow-row{padding:14px 4px}
+.workflow-row{display:flex;width:100%;border-bottom:1px solid var(--line);justify-content:flex-start;white-space:normal;text-align:left}
+.workflow-row:hover{background:var(--soft)}
+.workflow-row span{margin-left:auto;white-space:nowrap;font-size:13px}
+#add-project{width:min(100%,620px);margin:0 auto;padding:30px var(--side)}
+#add-project h1{margin-bottom:24px}
+.path-field{border:1px solid var(--border);border-radius:8px;padding:4px 12px;flex:1;min-width:0}
+.path-field:focus-within{border-color:var(--focus);box-shadow:0 0 0 2px var(--wash)}
+.path-field input{border:0;outline:0;flex:1;padding:7px 0;min-width:0;font:14px/1.5 var(--mono)}
+#browse{min-height:45px}
+.folder-browser{border:1px solid var(--line);border-radius:9px;overflow:hidden;margin:14px 0}
+.directory-toolbar{padding:5px 8px;gap:6px;background:var(--sidebar-bg);border-bottom:1px solid var(--line)}
+.directory-toolbar .quiet{flex:none;min-height:32px}
+#breadcrumbs{gap:2px;min-width:0}
+#breadcrumbs svg{width:13px;height:13px;transform:rotate(-90deg);color:var(--muted)}
+.crumb{padding:5px;white-space:normal;min-width:0;max-width:100%;font-size:13px;color:var(--mid);border-radius:5px}
+.crumb:last-child{color:var(--ink);font-weight:600}
+.crumb:hover,.folder-row:hover{background:var(--soft)}
+#folders{padding:5px;max-height:210px;overflow-y:auto}
+#folders p{padding:18px 12px;color:var(--muted);font-size:13px}
+.folder-row{width:100%;min-height:40px;padding:8px 12px;gap:10px;justify-content:flex-start;text-align:left;white-space:normal;border-radius:6px}
+.folder-row[aria-pressed=true]{background:var(--fill);font-weight:600}
+.folder-row span{flex:1;min-width:0}
+#detected:not(:empty){padding:5px 0 14px;color:var(--mid)}
+#detected .row{min-width:0}
+#detected strong{font:13px/1.5 var(--mono);color:var(--ink)}
+#detected h3{font-size:15px;margin:17px 0 4px;color:var(--ink)}
+#detected p,.trust{font-size:13px;line-height:1.6}
+.project-buttons{margin-top:20px;justify-content:flex-end}
+@media(min-width:781px){.meta .task-project{display:none}}
+@media(max-width:780px){.meta .task-project{white-space:normal;overflow-wrap:anywhere}}
+@media(max-width:500px){.directory-bar{display:grid;grid-template-columns:minmax(0,1fr)}#browse{width:100%}}
+@media(pointer:coarse){#folders{max-height:230px}.folder-row,.project-link,.crumb,.directory-toolbar .quiet{min-height:44px}}

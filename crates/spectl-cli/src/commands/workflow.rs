@@ -12,7 +12,7 @@ use spectl_core::evidence::mask_secrets_and_controls;
 use spectl_core::loader::resolve_contained_path;
 use spectl_workflow::init::scaffold_workflows;
 use spectl_workflow::{
-    StageKind, WorkflowDiagnostic, WorkflowRunOptions, WorkflowStatus, compile_workflows,
+    StageKind, WorkflowDiagnostic, WorkflowRunOptions, WorkflowStatus, compile_workflows, github,
     inspect_runtimes, load_workflow_status, run_workflow,
 };
 use std::fmt::Write as _;
@@ -88,63 +88,9 @@ fn execute_workflow_init(workflows_path: &Path, config_path: &Path, force: bool)
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    if let Err(e) = fs::create_dir_all(base_dir) {
-        eprintln!(
-            "[PARSE_ERROR] failed to create directory '{}': {e}",
-            base_dir.display()
-        );
+    if let Err(error) = initialize_workflows(base_dir, workflows_path, config_path, force) {
+        eprintln!("[PARSE_ERROR] {error:#}");
         return ExitCode::Invalid.as_i32();
-    }
-
-    if let Ok(meta) = fs::symlink_metadata(workflows_path) {
-        if meta.file_type().is_symlink() {
-            eprintln!(
-                "[PARSE_ERROR] workflow init refuses to write through symlink '{}'",
-                workflows_path.display()
-            );
-            return ExitCode::Invalid.as_i32();
-        }
-        if meta.is_dir() {
-            eprintln!(
-                "[PARSE_ERROR] target workflows path '{}' is a directory",
-                workflows_path.display()
-            );
-            return ExitCode::Invalid.as_i32();
-        }
-        if !force {
-            eprintln!(
-                "[PARSE_ERROR] workflow init refuses to overwrite existing file '{}' (pass --force to overwrite)",
-                workflows_path.display()
-            );
-            return ExitCode::Invalid.as_i32();
-        }
-    }
-
-    let scaffold = scaffold_workflows(base_dir, Some(config_path));
-    if let Err(e) = write_missing_skills(base_dir, &scaffold.skills) {
-        eprintln!("[PARSE_ERROR] failed to initialize role skills: {e:#}");
-        return ExitCode::Invalid.as_i32();
-    }
-    let yaml = scaffold.yaml;
-
-    if force && workflows_path.exists() {
-        if let Err(msg) = write_file_atomically(workflows_path, yaml.as_bytes()) {
-            eprintln!("[PARSE_ERROR] {msg}");
-            return ExitCode::Invalid.as_i32();
-        }
-    } else {
-        let res = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(workflows_path)
-            .and_then(|mut f| f.write_all(yaml.as_bytes()));
-        if let Err(e) = res {
-            eprintln!(
-                "[PARSE_ERROR] failed to create '{}': {e}",
-                workflows_path.display()
-            );
-            return ExitCode::Invalid.as_i32();
-        }
     }
 
     println!(
@@ -153,6 +99,50 @@ fn execute_workflow_init(workflows_path: &Path, config_path: &Path, force: bool)
         base_dir.join(".agents/skills").display()
     );
     ExitCode::Success.as_i32()
+}
+
+pub(crate) fn initialize_workflows(
+    base_dir: &Path,
+    workflows_path: &Path,
+    config_path: &Path,
+    force: bool,
+) -> anyhow::Result<()> {
+    fs::create_dir_all(base_dir)
+        .with_context(|| format!("failed to create directory '{}'", base_dir.display()))?;
+    let exists = match fs::symlink_metadata(workflows_path) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                !meta.file_type().is_symlink(),
+                "workflow init refuses to write through symlink '{}'",
+                workflows_path.display()
+            );
+            anyhow::ensure!(
+                !meta.is_dir(),
+                "target workflows path '{}' is a directory",
+                workflows_path.display()
+            );
+            anyhow::ensure!(
+                force,
+                "workflow init refuses to overwrite existing file '{}' (pass --force to overwrite)",
+                workflows_path.display()
+            );
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    let scaffold = scaffold_workflows(base_dir, Some(config_path));
+    write_missing_skills(base_dir, &scaffold.skills).context("failed to initialize role skills")?;
+    if exists {
+        write_file_atomically(workflows_path, scaffold.yaml.as_bytes()).map_err(anyhow::Error::msg)
+    } else {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(workflows_path)
+            .and_then(|mut f| f.write_all(scaffold.yaml.as_bytes()))
+            .with_context(|| format!("failed to create '{}'", workflows_path.display()))
+    }
 }
 
 fn write_missing_skills(base_dir: &Path, skills: &[(String, &str)]) -> anyhow::Result<()> {
@@ -313,52 +303,89 @@ fn execute_workflow_list(workflows_path: &Path, format: TextOrJsonFormat) -> i32
     ExitCode::Success.as_i32()
 }
 
+async fn prepare_github_checkout(opts: &mut WorkflowRunOptions) -> anyhow::Result<()> {
+    let dir = std::env::current_dir()?.canonicalize()?;
+    opts.repo_root = github::prepare_checkout(&dir, &opts.goal, None, &opts.cancel_flag).await?;
+    opts.workflows_path = opts.repo_root.join("workflows.yaml");
+    if opts.config_path == Path::new("./spectl.config.yaml") {
+        opts.config_path = opts.repo_root.join("spectl.config.yaml");
+    }
+    if !opts.workflows_path.try_exists()? {
+        initialize_workflows(
+            &opts.repo_root,
+            &opts.workflows_path,
+            &opts.config_path,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
 async fn execute_workflow_run(
     workflows_path: &Path,
     config_path: &Path,
     args: WorkflowRunCliArgs,
 ) -> i32 {
-    let repo_root = resolve_repo_root(workflows_path);
-
-    if let Some(ref out_path) = args.output {
-        if let Ok(db) = spectl_workflow::tasks::database_path(&repo_root)
-            && let Some(parent) = db.parent()
-            && let Ok(out) = crate::reporter::writer::resolve_candidate_output_path(out_path)
-            && out.starts_with(parent.canonicalize().unwrap_or_else(|_| parent.to_owned()))
-        {
-            eprintln!("[REPORT_ERROR] refusing to overwrite workflow state");
-            return ExitCode::RuntimeError.as_i32();
-        }
-        let proj = load_and_compile_project(config_path).ok();
-        let protected = build_protected_paths(config_path, proj.as_ref());
-        if let Err(msg) = protected.check_output_allowed(out_path) {
-            eprintln!("[REPORT_ERROR] {msg}");
-            return ExitCode::RuntimeError.as_i32();
-        }
-        if let (Ok(canon_wf), Ok(canon_out)) = (
-            fs::canonicalize(workflows_path),
-            crate::reporter::writer::resolve_candidate_output_path(out_path),
-        ) && canon_wf == canon_out
-        {
-            eprintln!(
-                "[REPORT_ERROR] refusing to overwrite workflows configuration '{}'",
-                out_path.display()
-            );
-            return ExitCode::RuntimeError.as_i32();
-        }
-    }
-
-    let report = run_workflow(WorkflowRunOptions {
-        workflows_path: workflows_path.to_path_buf(),
-        config_path: config_path.to_path_buf(),
-        repo_root,
+    let mut opts = WorkflowRunOptions {
+        workflows_path: workflows_path.to_owned(),
+        config_path: config_path.to_owned(),
+        repo_root: resolve_repo_root(workflows_path),
         workflow_type: args.workflow_type,
         goal: args.goal,
         commit: args.commit,
         allow_protected_plan: args.allow_protected_plan,
         cancel_flag: spawn_ctrlc_listener(),
-    })
-    .await;
+    };
+    if workflows_path == Path::new("./workflows.yaml")
+        && github::is_reference(&opts.goal)
+        && let Err(error) = prepare_github_checkout(&mut opts).await
+    {
+        eprintln!("[WORKTREE_ERROR] {error:#}");
+        return if opts.cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            ExitCode::Interrupted
+        } else {
+            ExitCode::RuntimeError
+        }
+        .as_i32();
+    }
+
+    if let Some(ref out_path) = args.output {
+        // Reports still resolve from the launch directory. Protect both projects.
+        let mut paths = vec![(workflows_path, config_path)];
+        if opts.workflows_path != workflows_path {
+            paths.push((&opts.workflows_path, &opts.config_path));
+        }
+        for (workflows_path, config_path) in paths {
+            let repo_root = resolve_repo_root(workflows_path);
+            if let Ok(db) = spectl_workflow::tasks::database_path(&repo_root)
+                && let Some(parent) = db.parent()
+                && let Ok(out) = crate::reporter::writer::resolve_candidate_output_path(out_path)
+                && out.starts_with(parent.canonicalize().unwrap_or_else(|_| parent.to_owned()))
+            {
+                eprintln!("[REPORT_ERROR] refusing to overwrite workflow state");
+                return ExitCode::RuntimeError.as_i32();
+            }
+            let proj = load_and_compile_project(config_path).ok();
+            let protected = build_protected_paths(config_path, proj.as_ref());
+            if let Err(msg) = protected.check_output_allowed(out_path) {
+                eprintln!("[REPORT_ERROR] {msg}");
+                return ExitCode::RuntimeError.as_i32();
+            }
+            if let (Ok(canon_wf), Ok(canon_out)) = (
+                fs::canonicalize(workflows_path),
+                crate::reporter::writer::resolve_candidate_output_path(out_path),
+            ) && canon_wf == canon_out
+            {
+                eprintln!(
+                    "[REPORT_ERROR] refusing to overwrite workflows configuration '{}'",
+                    out_path.display()
+                );
+                return ExitCode::RuntimeError.as_i32();
+            }
+        }
+    }
+
+    let report = run_workflow(opts).await;
 
     if !report.diagnostics.is_empty() {
         print_workflow_diagnostics_stderr(&report.diagnostics);

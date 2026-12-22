@@ -1,5 +1,9 @@
 const token = location.hash.slice(1) || sessionStorage.getItem('spectl-token')
 if (location.hash) {
+  if (token !== sessionStorage.getItem('spectl-token')) {
+    sessionStorage.removeItem('spectl-project')
+    sessionStorage.removeItem('spectl-run')
+  }
   sessionStorage.setItem('spectl-token', token)
   history.replaceState(null, '', location.pathname)
 }

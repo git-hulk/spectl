@@ -21,6 +21,8 @@ export function workflowType(name, kind, stages = []) {
 }
 
 export const running = (t) => ['running', 'stopping', 'finalizing'].includes(t.hostState)
+export const canDeleteTask = (t) =>
+  ['finished', 'interrupted'].includes(t.hostState) && !['landing', 'rebasing'].includes(t.delivery)
 export const pending = (t) => t.delivery === 'pending_review'
 export const source = (t) => ({ web: 'Web', cli: 'CLI', legacy: 'Imported' })[t.source]
 // A verification gate can also end a Code Review run before any reviewer starts.

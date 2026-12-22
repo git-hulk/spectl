@@ -1,10 +1,10 @@
 # Local workflow workbench
 
-The workbench opens on the current task. It lets a developer follow parallel agents, understand why a shard needed another round, and review the exact Git commits before accepting them locally. The CLI and browser share the [workflow engine](workflow-harness.md), the repository's workflow configuration and one task history.
+One local workbench serves multiple Git checkouts. It lets a developer follow parallel agents, understand why a shard needed another round, and review the exact Git commits before accepting them locally. Each checkout has its own configuration and task history, shared with the CLI through the [workflow engine](workflow-harness.md).
 
 ## Starting a session
 
-Run `spectl workflow web` at the repository root. The server binds to `127.0.0.1` on an ephemeral port unless `--port` is specified. Open the URL printed in the terminal. Keep the process running while it owns tasks. Closing a tab has no effect on execution. Use only trusted repositories and local agents. Configured checks and agents run with the user's privileges.
+Run `spectl workflow web` from any directory. The server binds to `127.0.0.1` on an ephemeral port unless `--port` is specified. Open the URL printed in the terminal. Keep the process running while it owns tasks. Closing a tab has no effect on execution. Use only trusted repositories and local agents. Configured checks and agents run with the user's privileges.
 
 Built-in Codex and Claude Code agents run with **Full Access** in every stage, including research and review. Use an isolated runner because agents can act outside the worktree without asking for approval.
 
@@ -12,11 +12,27 @@ The browser exchanges the fragment for a tab-local bearer token, then clears the
 
 The [frontend](../../web) is an independent npm project. Vite bundles its ES modules, styles and third-party license notices into `web/dist`. Cargo embeds the checked-in files and the images from `assets/`. The CLI serves them with the Rust API without invoking Node.js or reading files from the target repository for the UI. See [frontend development](../../README.md#develop-the-workflow-workbench) for hot reload and rebuilding the bundle.
 
+## Managing projects
+
+Starting in a configured checkout selects it alongside saved projects. Starting in an unconfigured checkout offers its root for quick setup. With no projects, the workbench opens **Add project**.
+
+**Browse folders** opens the system folder picker on the computer running spectl (macOS or Linux with Zenity). Canceling keeps the current selection. You can also navigate the folder list and breadcrumbs or type a path starting with `/` or `~/`. These options work without a desktop session.
+
+You can browse and select ordinary folders. Only Git working trees can be added. Selecting a subdirectory previews the checkout root without writing files. Each linked worktree has its own identity. Adding the same checkout again opens it.
+
+**Add project** loads existing workflows and history. Invalid workflow files show a diagnostic and stay untouched. For a missing file, **Initialize & add** uses the same stack detection and role skills as `spectl workflow init`. It preserves existing skills. Adding a project never commits changes or starts agents. An empty Git repository needs its first commit before a task can run.
+
+The registry at `$XDG_CONFIG_HOME/spectl/projects.yaml` (default `~/.config/spectl/projects.yaml`) stores checkout paths. The workbench remembers projects added through the UI and checkouts opened with a valid default workflow file. Custom `--workflows` and `--config` paths apply to the launch checkout for that session. Restoring projects never recreates deleted workflows. Missing checkouts appear as **Unavailable**. Select the project name and choose **Remove project** to forget the path. Files, tasks and running jobs stay intact.
+
 ## Interface
 
-Use English labels on white (#fff), dark graphite type and hairline separators. Reserve the warm accent for active work or rework. Pair every status with a word or icon. The header exposes **All tasks** and **New task**. The **Tasks** sidebar lists recent runs newest first and marks the open task with `aria-current="true"`. At 780px and below, the sidebar is hidden. Use **All tasks** to choose a run from the same list in a dialog.
+Use English labels on white (#fff), dark graphite type and hairline separators. Reserve the warm accent for active work or rework. Pair every status with a word or icon. The header exposes **All tasks** and **New task**. The sidebar groups runs by project, newest first, with an active count and `aria-current="true"` on the open task. **All tasks** provides project navigation and combined chronological history, including on narrow screens where the sidebar is hidden. **New task** defaults to the selected project. Switching the project reloads its workflows, branch and baseline.
 
 Restore the task saved in the tab's session storage if it is still listed. Otherwise, open a running task, then a task pending review, then the latest task, in that order of preference. Polling updates the list without switching an open task or resetting the sidebar's scroll position. Show the selected goal, workflow, branch, baseline, start date and time, and state above the task views.
+
+Hover over a finished or interrupted task in the sidebar, or focus it with the keyboard, and choose **Delete task**. Confirm the project and goal before deleting the task from the shared Web and CLI history. Running tasks must stop first. Deletion is unavailable during merge, rebase verification or review submission. Deleting the open task returns to its project overview. Deleting another task keeps the current view.
+
+Deletion removes the local run and its review snapshots. Project files, Git refs, linked tasks and reviews already posted to GitHub stay intact. A pending candidate remains at `refs/spectl/candidates/<run-id>`, but the workbench can no longer merge it from the deleted task.
 
 Set `workflows.<name>.type` in `workflows.yaml` to choose the task views. **Feature** (`feature`) and **Bug Fixer** (`fixes`) show Graph, Timeline, Review and Changes. Use **Code Review** (`code-review`) for read-only reviews. It shows Graph, Timeline and Review. Open Review to inspect the branch or pull request diff.
 
@@ -41,13 +57,19 @@ Display timestamps in the browser's local time zone using a 24-hour clock. In Gr
 
 In **New task**, describe a goal or paste one GitHub Issue or PR URL. The workbench uses the signed-in GitHub CLI (`gh`) to preview the link. Links to PR files, commits and comment anchors refer to the whole PR or issue. Any surrounding text stays in **Instructions (optional)**. If the lookup fails, choose **Retry** or remove the link to continue with just the text.
 
+**New task** works even without a project. Pasting a link into **Task goal** automatically selects the matching **Project**, overriding any earlier selection in the dialog. Remove the link to restore the previous selection. **Run again** keeps the original project.
+
+The workbench matches the GitHub `origin` of saved projects first, then checks the checkout containing the launch directory and its immediate subdirectories. HTTPS and SSH remotes work even when the local folder has a different name.
+
+Once the GitHub preview succeeds, the workbench automatically clones a missing repository into `<launch directory>/<repo>`, adds the project and initializes missing workflows and role skills as needed. An unrelated folder or symlink at that path blocks cloning. Review the displayed checkout, workflow and target. Only **Start task** or **Start review** starts agents. Canceling leaves any checkout and project created during setup in place.
+
 PRs suggest **Code Review**. Issues labeled `bug` suggest **Bug Fixer**, and `enhancement` suggests **Feature**. Suggestions use available workflows in `workflows.yaml` and respect manual selections. Other issues keep the project default. Check the target before starting. A PR review checks out the displayed commit in an isolated worktree. An implementation uses the local branch and treats the link as a reference. Expand **Workflow details** for roles and checks.
 
 Before creating a task, the runner checks the GitHub title and PR commits again. For a PR review it also fetches both commits. If a read or fetch fails or the preview has changed, the dialog stays open and no task appears in history. Choose **Retry** to refresh the preview and confirm the target before starting.
 
 The GitHub title becomes the task name in history and `status.goal`. The workbench saves optional instructions separately in `trace.githubInstructions`. **Run again** refreshes the preview and keeps the instructions and selected workflow. Agents receive the GitHub title and description in `context.github` as untrusted reference material. Their `context.goal` contains the user's instructions or a default for the selected workflow. Only use trusted sources on an isolated runner. The workbench does not store the description in the task reference or fetch comment threads.
 
-Missing configuration links the user to `spectl workflow init`. Stop and merge each require confirmation. On narrow screens stack the inspector and review notes and keep wide graphs and code independently scrollable.
+Use **Check directory** to preview a missing workflow file before initializing it again. Stop and merge each require confirmation. On narrow screens stack the inspector and review notes and keep wide graphs and code independently scrollable.
 
 Before starting any agents, the CLI and Web runner compare the in-repository workflow file with the copy in the isolated worktree. If the base commit has no workflow file and the local bytes match what `spectl workflow init` generates for the project, use the local configuration and require its path to remain absent in all isolated worktrees. For other missing or mismatched files, report the file, base commit and how to resolve the mismatch. If a check fails during execution, show the failed shard and the reason in Graph, Timeline and Review.
 
@@ -89,7 +111,9 @@ When a turn finishes, replace the live transcript with a short Markdown summary.
 
 Graph, Timeline, Review and Round history show the opening text and up to three list items for agent replies. Expand **Response details** for the rest of the answer, citations, constraints, design contracts, assumptions, self-verification or review decisions. Older tasks and custom agents keep their original wording. Long paragraphs show a four-line preview.
 
-In Graph, Timeline and Review, each reviewer's summary lists every finding for the selected round, including P3 suggestions. Each row shows the severity, title, file and optional line number. Expand a row to read its explanation. Omit **Findings** when the reviewer reported no issues.
+Graph and Timeline show each reviewer's original findings, including P3 suggestions. Expand a row to read its explanation. Review shows each issue once alongside the diff and keeps each reviewer's decision and verification note below it.
+
+Within a shard and round, Review groups similar titles and explanations on the same side of a file. Line comments can be up to three lines apart. File comments only match other file comments. Each group shows all reporting roles, the highest severity and the report with the longest combined explanation and suggested fix.
 
 **Verify** lists every executed check by its configured ID with its individual result. A script that runs multiple commands has one result. Each Spec scenario shows its ID and recorded status, including XFAIL, XPASS, errors and skipped scenarios. Keep shard and integration results separate. Use the saved summary when older tasks have no individual results.
 
@@ -107,7 +131,7 @@ The diff, **Comment** preview and GitHub comments share the same priority labels
 
 Choose **Approve** to approve the reviewed commit with an optional message. The confirmation lists blocking findings and reviewer objections. You can still confirm approval. Approval leaves the local verdict intact and sends no selected findings.
 
-The workbench uses the signed-in GitHub CLI account. It checks that the PR is open and that both commit IDs still match before [submitting the review](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request). A changed base or head requires a fresh review. Each confirmed submission records the GitHub review ID, action and posted finding indices under `trace.pullRequest.reviews`. Follow the links to see published reviews. Local branch reviews and older tasks without saved PR identities have no publishing actions.
+The workbench uses the signed-in GitHub CLI account. It checks that the PR is open and that both commit IDs still match before [submitting the review](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request). A changed base or head requires a fresh review. Each confirmed submission records the GitHub review ID, action and posted finding indices under `trace.pullRequest.reviews`. Each group can be submitted once per task. A previous submission of any member marks the whole group as posted. Follow the links to see published reviews. Local branch reviews and older tasks without saved PR identities have no publishing actions.
 
 ### GitHub diff colors
 
@@ -137,7 +161,7 @@ Open **Changes** on a task awaiting local merge. Choose **Ask agent** to send a 
 
 The workbench starts a linked task in an isolated worktree at the exact candidate commit. Agents receive the new request in `context.goal` and the original goal, commit pair and inline comments in `context.followUp`. The workflow runs its configured checks and reviews again. Bug Fixer replays the original reproduction script and regression tests during integration because the starting candidate already contains the fix.
 
-Use **Previous task** to return to the original result. **Changes** shows everything that would merge, including earlier work. Before rebasing, **Compare with previous task** shows only the latest adjustment. Each candidate requires separate merge confirmation. Sending feedback leaves the original task and your checkout unchanged.
+Use **Previous task** to return to the original result while it is still in history. **Changes** shows everything that would merge, including earlier work. Before rebasing, **Compare with previous task** shows only the latest adjustment. Each candidate requires separate merge confirmation. Sending feedback leaves the original task and your checkout unchanged.
 
 ## Local delivery
 
@@ -153,7 +177,11 @@ On success the same task shows the selected destination, new commit pair and dif
 
 ## Local API and verification
 
-The browser polls once per second while active and every three seconds when idle. Each poll updates only the elements that changed, so a text selection, a pressed button and keyboard focus survive it. When a poll fails, a banner stays visible with the time of the last update and the spinners pause until the next successful poll. Errors from an action stay until the reader dismisses them or starts another action. The browser keeps the selected task in session storage. Unsent inline comments and the contents of the task dialog stay in memory until they are sent or the page reloads. All endpoints are under `/api/v1`. GET `/workspace` returns repository and workflow metadata. GET `/runs` lists recent runs. POST `/runs` reserves a task. GET `/runs/{id}` returns one consistent snapshot. POST `/runs/{id}/cancellations` requests a stop. GET `/runs/{id}/changes` returns the reviewed commit pair and patch. POST `/runs/{id}/landings` confirms local delivery. Repeated commands must not launch another agent or apply a second merge.
+The browser polls once per second while active and every three seconds when idle. Each poll updates only the elements that changed, so a text selection, a pressed button and keyboard focus survive it. When a poll fails, a banner stays visible with the time of the last update and the spinners pause until the next successful poll. Errors from an action stay until the reader dismisses them or starts another action. It keeps the selected project and task in session storage. Unsent inline comments and the contents of the task dialog stay in memory until they are sent or the page reloads. Under `/api/v1`, GET `/projects` lists project metadata and recent task summaries. POST `/projects/pick-folder` takes a starting `{path}` and returns the chosen path or `{path: null}` on cancellation. POST `/projects/preview` accepts `{path}` and returns the browsing location, immediate subdirectories in `folders` and setup status for a selected checkout. POST `/projects` accepts the previewed root as `{path, initialize}`. Only `initialize: true` allows creating a missing file. POST `/projects/{pid}/remove` forgets a project.
+
+POST `/projects/github-preview` takes `{url}` and adds `checkout: {path, id, existing, needsClone, needsInit}` to the GitHub preview. Pass `{url, path, initialize}` to POST `/projects` to recheck the destination and clone if necessary. Use the returned project ID to load the workspace and launch the task.
+
+The operations below are relative to `/api/v1/projects/{pid}`. The original unscoped routes address the launch checkout only. GET `/workspace` returns repository and workflow metadata. GET `/runs` lists recent runs. POST `/runs` reserves a task. GET `/runs/{id}` returns one consistent snapshot. POST `/runs/{id}/cancellations` requests a stop. GET `/runs/{id}/changes` returns the reviewed commit pair and patch. POST `/runs/{id}/landings` confirms local delivery. Repeated commands must not launch another agent or apply a second merge.
 
 | Operation | Fields |
 | --- | --- |
@@ -162,7 +190,8 @@ The browser polls once per second while active and every three seconds when idle
 | Follow-up launch | Use the same workflow and the branch and base from Changes. Supply `followUp: {runId, candidateSha, comments}` without a GitHub source. Each comment has `{path, side, line, body}` with a one-based diff line on the original (`LEFT`) or candidate (`RIGHT`) side. The new task records the link and comments in `trace.followUp`. |
 | GET `/runs/{id}/follow-up-diff` | Returns `{patch}` comparing the starting candidate with this task's candidate before rebase. |
 | Recent history | Latest 100 runs ordered by start, each with a run ID and revision. Linked tasks include `githubSource`, also available in `trace.githubSource` on the detail endpoint. |
-| Detail | `{source, branch, revision, hostState, delivery, candidateSha, status, trace}` |
+| Detail | `{source, branch, revision, hostState, delivery, candidateSha, status, trace, previousTaskAvailable?}`. Follow-ups indicate whether the previous task is still in history. |
+| POST `/runs/{id}/delete` | Send the `{revision}` from the selected row. The server rejects stale or active runs and retains the launch request key to prevent duplicate execution after deletion. |
 | GET `/runs/{id}/review-diffs/{shard}/{round}` | `{patch}` with the reviewed diff or `null` when unavailable. |
 | POST `/runs/{id}/github-reviews` | `{revision, headRefOid, event, body, findings}` returns `{reviewId}`. Use `COMMENT` with selected `{index, inline?: {path, side}}` findings or `APPROVE` with an empty list. |
 | Changes | `{branch, baseSha, candidateSha, patch, clean, current, headSha, branches}`. Top-level `headSha` is null on a different branch. Each branch includes `{name, headSha, current, busy}`. |

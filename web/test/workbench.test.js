@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { folderRows, initialSelection, projectLabel, recentTasks } from '../src/projects.js'
 import { githubLink, suggestWorkflow } from '../src/github.js'
 import { interval } from '../src/graph.js'
-import { current, isBugFix, makeLanes, state, workflowType } from '../src/lanes.js'
+import { canDeleteTask, current, isBugFix, makeLanes, state, workflowType } from '../src/lanes.js'
 import Prism from '../src/prism.js'
 import { syncReviewFindings } from '../src/ui.js'
 import { commentList, feedbackRequest } from '../src/feedback.js'
@@ -207,6 +208,41 @@ test('recommend only available workflows, including custom names and legacy revi
   assert.equal(suggestWorkflow([feature], true), undefined)
   assert.equal(suggestWorkflow([feature], false, ['bug']), undefined)
   assert.equal(suggestWorkflow([{ ...audit, type: undefined }], true)?.name, 'audit')
+})
+
+test('task deletion is limited to inactive runs outside merge and verification', () => {
+  for (const hostState of ['running', 'stopping', 'finalizing']) assert.equal(canDeleteTask({ hostState }), false)
+  for (const delivery of ['rebasing', 'landing']) assert.equal(canDeleteTask({ hostState: 'finished', delivery }), false)
+  for (const delivery of ['pending_review', 'landed', 'unavailable']) assert.equal(canDeleteTask({ hostState: 'finished', delivery }), true)
+  assert.equal(canDeleteTask({ hostState: 'interrupted' }), true)
+})
+
+test('the folder list includes ordinary directories and marks the selected checkout', () => {
+  const html = folderRows({
+    folders: ['/code/backend', '/code/notes', '/code/web & app'], root: '/code/web & app',
+  })
+  assert.match(html, /data-path="\/code\/notes" aria-pressed="false"/)
+  assert.match(html, /data-path="\/code\/web &amp; app" aria-pressed="true"/)
+  assert.match(html, /data-path="\/code\/backend" aria-pressed="false"/)
+  assert.match(folderRows({ folders: [] }), /No folders/)
+})
+
+test('task selection and recent history distinguish checkouts even with identical run IDs', () => {
+  const one = { id: 'one', name: 'service', path: '/a/service', runs: [
+    { runId: 'same', startedAt: '2026-06-01T14:00:00Z', hostState: 'running' },
+  ] }
+  const two = { id: 'two', name: 'service', path: '/b/service', runs: [
+    { runId: 'same', startedAt: '2026-06-01T15:00:00Z', delivery: 'pending_review' },
+  ] }
+  const projects = [one, two]
+  assert.equal(projectLabel(projects, one), one.path)
+  assert.equal(projectLabel([one], one), one.name)
+  assert.deepEqual(recentTasks(projects).map((r) => r.projectId), ['two', 'one'])
+  assert.deepEqual(initialSelection(projects), { id: 'one', runId: 'same' })
+  assert.deepEqual(initialSelection(projects, 'two'), { id: 'two', runId: 'same' })
+  assert.deepEqual(initialSelection(projects, 'one', 'two', 'same'), { id: 'two', runId: 'same' })
+  assert.deepEqual(initialSelection([{ ...one, error: 'Unavailable' }, two], 'one'), { id: 'two', runId: 'same' })
+  assert.deepEqual(initialSelection([{ ...one, runs: [] }, two], 'one'), { id: 'one', runId: undefined })
 })
 
 test('a failed step shows the end of its output and escapes it', () => {

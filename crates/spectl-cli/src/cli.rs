@@ -227,11 +227,11 @@ pub enum WorkflowRuntimeCommands {
 
 #[derive(Debug, Args)]
 pub struct WorkflowRunCliArgs {
-    /// Workflow name declared under workflows.<name> (defaults to defaultWorkflow)
+    /// Workflow name (overrides GitHub suggestions and defaultWorkflow)
     #[arg(long = "type")]
     pub workflow_type: Option<String>,
 
-    /// Engineering goal, defect description or GitHub PR URL for code-review
+    /// Engineering goal, defect description or full GitHub Issue or PR URL
     #[arg(long)]
     pub goal: String,
 

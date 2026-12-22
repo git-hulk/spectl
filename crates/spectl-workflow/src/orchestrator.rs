@@ -5,6 +5,7 @@ use crate::github::{self, Source};
 use crate::guardrail::{BaselineManifest, compute_worktree_state_hash, verify_readonly_unchanged};
 use crate::model::{
     CompiledStage, CompiledWorkflow, ExecutionMode, StageKind, StageRoleBinding, WorkflowDefaults,
+    WorkflowKind,
 };
 use crate::plan::{
     CompiledFlowPlan, FlowDesign, PlanValidationContext, ShardPlan, compile_flow_plan,
@@ -264,7 +265,7 @@ pub async fn start_web_run(
         .as_ref()
         .map(|f| delivery::follow_up(&repo_root, db, &launch, f))
         .transpose()?;
-    let linked = launch.source.is_some() || github::parse_url(goal).is_some();
+    let linked = launch.source.is_some() || github::is_reference(goal);
     let github = if follow_up.is_none() && linked {
         let compiled = compile_workflows(&workflows_path)
             .map_err(|_| anyhow::anyhow!("Cannot load workflows. Reopen the task dialog."))?;
@@ -273,7 +274,7 @@ pub async fn start_web_run(
             .get(&launch.workflow)
             .filter(|_| compiled.digest == launch.workflow_digest)
             .ok_or_else(|| anyhow::anyhow!("The workflow changed. Reopen the task dialog."))?;
-        let item = github::resolve(
+        let (item, _) = github::resolve(
             &repo_root,
             launch.source.as_ref(),
             goal,
@@ -316,8 +317,66 @@ pub async fn start_web_run(
     }
 }
 
-pub async fn run_workflow(opts: WorkflowRunOptions) -> WorkflowStatus {
-    match reserve(&opts, None, None, None) {
+async fn reserve_cli(opts: &mut WorkflowRunOptions) -> AnyResult<Reservation> {
+    let Some((_, kind, _)) = github::parse_url(&opts.goal) else {
+        return reserve(opts, None, None, None);
+    };
+    let Ok(compiled) = compile_workflows(&opts.workflows_path) else {
+        // Let execute report configuration diagnostics in the normal status format.
+        return reserve(opts, None, None, None);
+    };
+    let flows = &compiled.workflows;
+    let pr = kind == github::Kind::Pr;
+    let mut review = false;
+    if let Some(name) = &opts.workflow_type {
+        // Explicit PR reviews already resolve and fetch the diff in the isolated worktree.
+        if flows.get(name).is_none_or(|flow| pr && review_only(flow)) {
+            return reserve(opts, None, None, None);
+        }
+    } else if pr {
+        opts.workflow_type = flows
+            .values()
+            .filter(|w| review_only(w))
+            .min_by_key(|w| w.kind != Some(WorkflowKind::CodeReview) && w.name != "code-review")
+            .map(|w| w.name.clone());
+        review = opts.workflow_type.is_some();
+    }
+
+    let (item, metadata) =
+        github::resolve(&opts.repo_root, None, &opts.goal, review, &opts.cancel_flag)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+    if opts.workflow_type.is_none()
+        && let Some(labels) = metadata["labels"].as_array()
+    {
+        let has = |tag: &str| {
+            labels
+                .iter()
+                .any(|l| l.as_str().is_some_and(|s| s.eq_ignore_ascii_case(tag)))
+        };
+        let suggested = if has("bug") {
+            Some(WorkflowKind::Fixes)
+        } else if has("enhancement") {
+            Some(WorkflowKind::Feature)
+        } else {
+            None
+        };
+        if let Some(kind) = suggested {
+            opts.workflow_type = flows
+                .values()
+                .find(|w| {
+                    !review_only(w)
+                        && (w.kind == Some(kind) || (w.kind.is_none() && w.name == kind.as_str()))
+                })
+                .map(|w| w.name.clone());
+        }
+    }
+    opts.goal = item.source.title.clone();
+    reserve(opts, None, Some(Arc::new(item)), None)
+}
+
+pub async fn run_workflow(mut opts: WorkflowRunOptions) -> WorkflowStatus {
+    match reserve_cli(&mut opts).await {
         Ok(Reservation::New(owner)) => run_owned(opts, owner, None).await,
         Ok(Reservation::Existing(_)) => unreachable!(),
         Err(e) => preflight_failed_status(
