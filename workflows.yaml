@@ -23,7 +23,7 @@ roles:
   backend:
     skills: ["crates/spectl-workflow/skills/spectl-backend/SKILL.md"]
     runtime: codex
-    writablePaths: ["crates/**", "docs/design/workflow-web.md"]
+    writablePaths: ["crates/**"]
   design:
     skills: ["crates/spectl-workflow/skills/spectl-design/SKILL.md"]
   correctness:
