@@ -38,6 +38,27 @@ export function liveOutput(runId, ...parts) {
   }
   return ''
 }
+const failedStep = (message) =>
+  message.match(/(?:verify check|role) '([^']+)' exited with code (-?\d+)(?:: ([\s\S]*))?/) || []
+export function failureLine(message) {
+  const line = failedStep(message)[3]?.trimEnd().split('\n').at(-1) || ''
+  return line.length > 300 ? line.slice(0, 300) + '…' : line
+}
+export function failureOutput(message, ...parts) {
+  const [, name, code, end = ''] = failedStep(message)
+  if (!name) return ''
+  // The message keeps only the end of a check's output. Its activity has the rest.
+  const cmd = parts.find((p) => p?.response?.failures?.includes(message))
+    ?.response.commands?.find((c) => c.phase === 'check' && c.name === name)
+  const text = ((cmd && commandText(cmd)) || end).trimEnd()
+  const lines = text.split('\n')
+  return `<div class="command-output">
+    <div class="group"><strong>${esc(name)}</strong><small>Exit code ${code}</small></div>
+    ${text ? `<pre class="log"><code>${syntax(lines.slice(-20).join('\n'))}</code></pre>` : '<small>No output</small>'}
+    ${lines.length > 20 ? `<details><summary>Full output (${lines.length} lines)</summary>
+      ${cmd?.outputTruncated ? '<small>Earlier output omitted</small>' : ''}<pre class="log"><code>${syntax(text)}</code></pre></details>` : ''}
+  </div>`
+}
 export function finalAnswer(runId, text, key, details = '') {
   // Split the sanitized Markdown at block boundaries so links and code stay intact.
   const answer = document.createElement('div')

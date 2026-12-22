@@ -34,8 +34,7 @@ const glyphs = {
   terminal: 'M4 5l7 7-7 7m8 0h8',
 }
 export function icon(name) {
-  // Keep the one-second rotation in sync when polling replaces the SVG.
-  const spin = name === 'spinner' ? ` class="spinner" style="animation-delay:-${performance.now() % 1000}ms"` : ''
+  const spin = name === 'spinner' ? ' class="spinner"' : ''
   return `<svg${spin} aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="${glyphs[name]}"/></svg>`
 }
 export const esc = (value) =>

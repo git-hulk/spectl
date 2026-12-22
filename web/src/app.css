@@ -395,6 +395,10 @@ button.vertex:hover{border-color:var(--ink)}
 .command-output pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--soft);padding:10px 12px;margin:7px 0 0;border-radius:6px;font:12px/1.6 var(--mono)}
 .command-output pre code{white-space:inherit}
 .command-output .live-output{max-height:20em;overflow:auto;color:var(--ink)}
+/* The reversed column starts the scroll position at the last line. */
+.command-output .log{display:flex;flex-direction:column-reverse;max-height:35em;overflow:auto;color:var(--ink)}
+.command-output .log:has(+details[open]){display:none}
+.command-output details{margin-top:8px}
 .context-text:has(.command-output){width:min(100%,90ch);max-width:100%}
 table.replay{border-collapse:collapse;table-layout:fixed;text-align:left;font-size:13px}
 .replay th,.replay td{border-bottom:1px solid var(--line);padding:8px 10px;vertical-align:top}
@@ -740,6 +744,15 @@ div.output{min-width:0;max-width:min(100%,72ch);overflow-wrap:anywhere;color:var
 .output :is(th,td){padding:5px 10px;border:1px solid var(--line)}
 .output th{background:var(--soft);font-weight:600;color:var(--ink);white-space:nowrap}
 [role=alert]{color:var(--accent);padding:12px var(--side);overflow-wrap:anywhere}
+#alerts{position:sticky;top:0;z-index:1}
+#alerts>*{background:var(--failure-bg);border-bottom:1px solid var(--failure-border)}
+#alerts [role=alert]{color:var(--failure)}
+#alerts .between:has([hidden]){display:none}
+#alerts button{flex:none;width:32px;height:32px;margin-right:var(--side);border-radius:6px;color:var(--failure)}
+#alerts button:hover{background:var(--paper)}
+#alerts button svg{width:16px;height:16px}
+body:has(#offline:not([hidden])) .spinner{animation-play-state:paused}
+@media(min-width:781px){#alerts{top:var(--header);margin-left:var(--sidebar)}}
 .piece{min-width:5px}
 #timeline .lane{height:auto}
 #timeline .ruler{height:44px}

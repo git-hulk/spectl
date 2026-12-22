@@ -24,7 +24,8 @@ export function editLine(draft, index, anchor) {
   const id = 'comment-' + index
   const trigger = $(`[data-action="line-${index}"]`)
   if (!trigger) return
-  if (document.getElementById(id)) return document.getElementById(id).focus()
+  const open = document.getElementById(id)
+  if (open) return anchor && open.focus()
   const comment = draft.comments.get(index) || { ...anchor, body: '' }
   draft.comments.set(index, comment)
   trigger.closest('tr').insertAdjacentHTML('afterend', `<tr><td colspan="2">

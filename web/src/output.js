@@ -26,7 +26,7 @@ export function syntax(text, language = outputLanguage(text)) {
   }
   return html
 }
-export const highlighter = new IntersectionObserver((entries) => {
+const highlighter = new IntersectionObserver((entries) => {
   for (const { target, isIntersecting } of entries) {
     if (!isIntersecting) continue
     highlighter.unobserve(target)
@@ -45,6 +45,14 @@ export const highlighter = new IntersectionObserver((entries) => {
     }
   }
 })
+const observed = new WeakSet()
+export function highlight(root) {
+  for (const block of root.querySelectorAll('[data-syntax]')) {
+    if (observed.has(block)) continue
+    observed.add(block)
+    highlighter.observe(block)
+  }
+}
 const markdown = new Marked({
   breaks: true,
   renderer: {

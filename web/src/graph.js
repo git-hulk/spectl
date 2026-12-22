@@ -10,7 +10,7 @@ function timestamp(task, seconds) {
 export const interval = (task, p) => timestamp(task, p.start) + ' – ' + timestamp(task, p.end)
 
 export function timeline(task, lanes, selected, inspect) {
-  const [focus] = current(lanes, selected)
+  const [focus, part] = current(lanes, selected)
   const atPercent = (t) => (100 * t) / (task.at || 1) + '%'
   if (!task.trace.activities.length)
     return empty(
@@ -61,7 +61,7 @@ export function timeline(task, lanes, selected, inspect) {
       </div>
       ${lanes.map(lane).join('')}
     </div>
-    <div id="inspector" class="inspector" aria-live="polite">${inspect()}</div>
+    <div id="inspector" data-key="${task.runId} ${part?.key}" class="inspector" aria-live="polite">${inspect()}</div>
   </section>`
 }
 
@@ -163,6 +163,6 @@ export function graph(task, lanes, selected, inspect) {
         ${endpoint('Start', start)}${lanes.map(node).join('')}${endpoint('End', end)}${history}
       </div></div>
     </div>
-    <div id="inspector" class="inspector" aria-live="polite">${inspect()}</div>
+    <div id="inspector" data-key="${task.runId} ${part?.key}" class="inspector" aria-live="polite">${inspect()}</div>
   </section>`
 }

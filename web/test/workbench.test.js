@@ -6,6 +6,10 @@ import { current, isBugFix, makeLanes, state, workflowType } from '../src/lanes.
 import Prism from '../src/prism.js'
 import { syncReviewFindings } from '../src/ui.js'
 import { commentList, feedbackRequest } from '../src/feedback.js'
+import { align } from '../src/patch.js'
+
+globalThis.IntersectionObserver = class {}
+const { failureLine, failureOutput } = await import('../src/evidence.js')
 
 test('a follow-up keeps both sides of a line and sends only nonempty drafts', () => {
   const task = { runId: 'first', workflowType: 'build', branch: 'topic', baseGitSha: 'base', trace: {} }
@@ -203,4 +207,38 @@ test('recommend only available workflows, including custom names and legacy revi
   assert.equal(suggestWorkflow([feature], true), undefined)
   assert.equal(suggestWorkflow([feature], false, ['bug']), undefined)
   assert.equal(suggestWorkflow([{ ...audit, type: undefined }], true)?.name, 'audit')
+})
+
+test('a failed step shows the end of its output and escapes it', () => {
+  const lines = Array.from({ length: 30 }, (_, i) => 'line ' + (i + 1))
+  const agent = failureOutput("role 'contracts' exited with code 1: Error: <token> expired")
+  assert.match(agent, /contracts<\/strong><small>Exit code 1/)
+  assert.match(agent, /Error: &lt;token&gt; expired/)
+  assert.doesNotMatch(agent, /Full output/)
+
+  assert.equal(failureLine("role 'contracts' exited with code 1: reading src\nError: expired\n"), 'Error: expired')
+  assert.equal(failureLine('Another task is updating this checkout.'), '')
+
+  // The message holds a shortened tail. The recorded check has every line.
+  const message = "verify check 'unit' exited with code 101: line 29\nline 30"
+  const part = { response: { failures: [message], commands: [
+    { phase: 'check', name: 'lint', output: 'clean' }, { phase: 'check', name: 'unit', output: lines.join('\n') },
+  ] } }
+  const [tail, full] = failureOutput(message, undefined, part).split('<details>')
+  assert.doesNotMatch(tail, /line 10\n/)
+  assert.match(tail, /line 11\n[\s\S]*line 30</)
+  assert.match(full, /Full output \(30 lines\)[\s\S]*line 1\n/)
+  assert.equal(failureOutput('[P1][security] src/a.ts:1: Check the key'), '')
+})
+
+test('a render keeps existing elements when others appear, disappear or change', () => {
+  const el = (nodeName, id = '') => ({ nodeName, id, dataset: {} })
+  const text = { nodeName: '#text' }
+  const tabs = el('DIV'), note = el('DIV'), panel = el('SECTION')
+  assert.deepEqual(align([tabs, text, panel], [tabs, text, note, text, panel]), [0, 1, -1, -1, 2])
+  assert.deepEqual(align([tabs, text, note, text, panel], [tabs, text, panel]), [0, 1, 4])
+  const [a, b, c] = ['a', 'b', 'c'].map((id) => el('BUTTON', id))
+  assert.deepEqual(align([a, b], [c, a, b]), [-1, 0, 1])
+  assert.deepEqual(align([a, b, c], [a, c]), [0, 2])
+  assert.deepEqual(align([el('DIV', 'first')], [el('DIV', 'second')]), [-1])
 })

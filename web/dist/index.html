@@ -19,7 +19,10 @@
   <div class="repo row" id="repo"></div>
   <div class="row topActions" id="tools"></div>
 </nav>
-<div id="error" role="alert" hidden></div>
+<div id="alerts">
+  <p id="offline" role="alert" hidden></p>
+  <div class="between"><p id="error" role="alert" hidden></p><button type="button" data-action="dismiss" aria-label="Dismiss" title="Dismiss"></button></div>
+</div>
 <div class="layout">
   <aside id="tasks" aria-label="Tasks"></aside>
   <main id="main"></main>
