@@ -112,6 +112,7 @@ pub async fn serve(root: PathBuf, workflows: PathBuf, config: PathBuf, port: u16
         .route("/api/v1/runs", get(list).post(start))
         .route("/api/v1/runs/{id}", get(detail))
         .route("/api/v1/runs/{id}/changes", get(changes))
+        .route("/api/v1/runs/{id}/rebases", post(rebase))
         .route("/api/v1/runs/{id}/cancellations", post(stop))
         .route("/api/v1/runs/{id}/landings", post(land))
         .layer(DefaultBodyLimit::max(32 * 1024))
@@ -272,13 +273,36 @@ async fn changes(State(app): State<App>, Path(id): Path<String>) -> Api {
         let task = app.db.get(&id)?.context("Task not found.")?;
         let patch = delivery::patch(&app.root, &task)?;
         let clean = delivery::clean(&app.root)?;
-        let current = delivery::head(&app.root)? == task.status.base_git_sha
-            && delivery::branch(&app.root).is_ok_and(|branch| branch == task.branch);
+        let base = delivery::delivery_base(&task);
+        let head = if delivery::branch(&app.root).is_ok_and(|branch| branch == task.branch) {
+            Some(delivery::head(&app.root)?)
+        } else {
+            None
+        };
         Ok(json!({
-            "branch": task.branch, "baseSha": task.status.base_git_sha,
-            "candidateSha": task.candidate_sha, "clean": clean, "current": current,
+            "branch": task.branch, "baseSha": base, "headSha": head,
+            "candidateSha": task.candidate_sha, "clean": clean, "current": head.as_deref() == Some(base),
             "patch": mask_secrets_and_controls(&patch,&project_secrets(&app.config))
         }))
+    })
+    .await
+}
+
+async fn rebase(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(expected): Json<delivery::RebaseRequest>,
+) -> Api {
+    blocking(move || {
+        tokio::runtime::Handle::current().block_on(delivery::rebase(
+            &app.root,
+            &app.db,
+            &id,
+            &app.workflows,
+            &app.config,
+            &expected,
+        ))?;
+        Ok(json!({"runId":id}))
     })
     .await
 }

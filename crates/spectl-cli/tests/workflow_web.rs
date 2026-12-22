@@ -385,6 +385,147 @@ async fn shared_history_rework_and_confirmed_delivery() {
 }
 
 #[tokio::test]
+async fn rebase_verifies_only_the_replayed_commits_before_confirmed_delivery() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let server = Server::new(root);
+    let ws = server.get("workspace").await;
+    let launch = json!({"branch":"main","baseSha":ws["baseSha"],"workflow":"feature",
+        "goal":"Update data","workflowDigest":ws["workflowDigest"]});
+    let run = server.post("runs", &launch).await;
+    let id = run["runId"].as_str().unwrap();
+    let task = server.wait(id).await;
+    let reference = format!("refs/spectl/candidates/{id}");
+    let original = git(root, &["rev-parse", &reference]);
+    let changes = format!("runs/{id}/changes");
+    let rebase = format!("runs/{id}/rebases");
+    let land = format!("runs/{id}/landings");
+    let old = json!({"branch":"main","baseSha":ws["baseSha"],"candidateSha":original});
+    let mut request = old.clone();
+    // All agents on the new base fail immediately. Only the integration check can pass.
+    let workflow = WORKFLOW
+        .replace("run: |\n", "run: |\n        exit 1\n")
+        .replace(
+            "test -s src/data",
+            "grep -q revised src/data && test -e ready",
+        );
+    fs::write(root.join("workflows.yaml"), &workflow).unwrap();
+    git(root, &["commit", "-am", "Require ready on the new base"]);
+    let stale = server.get(&changes).await;
+    assert_eq!(stale["current"], false);
+    assert_eq!(stale["headSha"], git(root, &["rev-parse", "HEAD"]));
+    request["headSha"] = stale["headSha"].clone();
+    let failed = server
+        .request(&rebase, Some(&request), StatusCode::CONFLICT)
+        .await;
+    assert!(
+        failed["error"].as_str().unwrap().contains("exists"),
+        "{failed}"
+    );
+    assert_eq!(git(root, &["rev-parse", &reference]), original);
+    assert_eq!(server.get(&changes).await, stale);
+
+    fs::write(root.join("ready"), "ok").unwrap();
+    git(root, &["add", "ready"]);
+    git(root, &["commit", "-m", "Ready"]);
+    let head = git(root, &["rev-parse", "HEAD"]);
+    server
+        .request(&rebase, Some(&request), StatusCode::CONFLICT)
+        .await;
+    request["headSha"] = json!(head);
+    git(root, &["switch", "-c", "other"]);
+    assert!(server.get(&changes).await["headSha"].is_null());
+    server
+        .request(&rebase, Some(&request), StatusCode::CONFLICT)
+        .await;
+    git(root, &["switch", "main"]);
+    git(root, &["update-ref", &reference, &head, &original]);
+    server
+        .request(&rebase, Some(&request), StatusCode::CONFLICT)
+        .await;
+    git(root, &["update-ref", &reference, &original, &head]);
+    fs::write(root.join("workflows.yaml"), "local edits").unwrap();
+    server.post(&rebase, &request).await;
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        fs::read_to_string(root.join("workflows.yaml")).unwrap(),
+        "local edits"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("src/data")).unwrap(),
+        "initial\n"
+    );
+    drop(server);
+    let server = Server::new(root);
+    let updated = server.get(&format!("runs/{id}")).await;
+    assert_eq!(updated["delivery"], "pending_review");
+    assert_eq!(updated["status"], task["status"]);
+    assert_eq!(updated["trace"]["rebase"]["baseSha"], head);
+    assert_eq!(updated["trace"]["activities"], task["trace"]["activities"]);
+    assert_eq!(updated["trace"]["reviews"], task["trace"]["reviews"]);
+    assert_eq!(server.get("runs").await.as_array().unwrap().len(), 1);
+    let new = server.get(&changes).await;
+    assert_eq!(new["current"], true);
+    assert_eq!(new["baseSha"], head);
+    assert_eq!(new["patch"], stale["patch"]);
+    let sha = git(root, &["rev-parse", &reference]);
+    assert_eq!(new["candidateSha"], sha);
+    assert_eq!(git(root, &["rev-parse", &format!("{sha}^")]), head);
+    let confirm = json!({"branch":"main","baseSha":head,"candidateSha":sha});
+    server
+        .request(&land, Some(&confirm), StatusCode::CONFLICT)
+        .await;
+    fs::write(root.join("workflows.yaml"), workflow).unwrap();
+    server
+        .request(&land, Some(&old), StatusCode::CONFLICT)
+        .await;
+    server
+        .request(&rebase, Some(&request), StatusCode::CONFLICT)
+        .await;
+    assert_eq!(server.post(&land, &confirm).await["delivery"], "landed");
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), sha);
+    assert_eq!(server.get(&changes).await["patch"], new["patch"]);
+}
+
+#[tokio::test]
+async fn conflicting_rebase_keeps_the_reviewed_diff_and_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let server = Server::new(root);
+    let ws = server.get("workspace").await;
+    let run = server
+        .post(
+            "runs",
+            &json!({"branch":"main","baseSha":ws["baseSha"],"workflow":"feature",
+        "goal":"Update data","workflowDigest":ws["workflowDigest"]}),
+        )
+        .await;
+    let id = run["runId"].as_str().unwrap();
+    let task = server.wait(id).await;
+    fs::write(root.join("src/data"), "different\n").unwrap();
+    git(root, &["commit", "-am", "Conflict"]);
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let request = json!({"branch":"main","baseSha":ws["baseSha"],"candidateSha":task["candidateSha"],"headSha":head});
+    let error = server
+        .request(
+            &format!("runs/{id}/rebases"),
+            Some(&request),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    assert!(
+        error["error"].as_str().unwrap().contains("conflict"),
+        "{error}"
+    );
+    let changes = server.get(&format!("runs/{id}/changes")).await;
+    assert_eq!(changes["candidateSha"], task["candidateSha"]);
+    assert_eq!(changes["baseSha"], ws["baseSha"]);
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
+    assert!(!git(root, &["worktree", "list"]).contains("integration"));
+}
+
+#[tokio::test]
 async fn live_commands_pair_with_outputs_and_leave_only_the_final_reply() {
     use std::os::unix::fs::PermissionsExt;
 

@@ -156,6 +156,17 @@ pub struct Trace {
     shards: Vec<Dependency>,
     activities: Vec<Activity>,
     reviews: Vec<Review>,
+    // Keep the original run, shard commits and agent reviews tied to their original base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rebase: Option<RebaseVerification>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RebaseVerification {
+    pub base_sha: String,
+    pub manifest_digest: String,
+    pub summary: String,
 }
 
 #[derive(Serialize, Deserialize)]

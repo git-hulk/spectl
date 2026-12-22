@@ -1,6 +1,6 @@
 //! Shared, checkout-scoped task history. Git objects stay in Git.
 use crate::sandbox::workflow_cache_root;
-use crate::status::{Trace, WorkflowRunState, WorkflowStatus, legacy_status};
+use crate::status::{RebaseVerification, Trace, WorkflowRunState, WorkflowStatus, legacy_status};
 use crate::{WorkflowDiagnostic, WorkflowDiagnosticCode};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
@@ -256,6 +256,32 @@ impl TaskDb {
         Ok(())
     }
 
+    pub(crate) fn save_rebase(
+        &self,
+        id: &str,
+        previous: &str,
+        candidate: &str,
+        verification: &RebaseVerification,
+    ) -> Result<()> {
+        let conn = connect(&self.0, true)?;
+        ensure!(
+            conn.execute(
+                "UPDATE runs SET candidate=?1,trace=json_set(trace,'$.rebase',json(?2)),
+                 delivery='pending_review',revision=revision+1
+                 WHERE id=?3 AND candidate=?4 AND delivery='rebasing' AND host='finished' AND source='web'",
+                params![candidate, serde_json::to_string(verification)?, id, previous]
+            )? == 1,
+            "Task delivery has changed."
+        );
+        Ok(())
+    }
+
+    pub(crate) fn rebase_lock(&self, id: &str) -> Result<File> {
+        ensure!(valid_id(id), "Invalid run ID");
+        lock(&self.0.with_file_name(format!("{id}.rebase.lock")))
+            .context("This candidate is already being verified.")
+    }
+
     fn owner_lock(&self, id: &str) -> Result<File> {
         ensure!(valid_id(id), "Invalid run ID");
         lock(&self.0.with_file_name(format!("{id}.lock")))
@@ -264,20 +290,30 @@ impl TaskDb {
     pub fn recover(&self, root: &Path) -> Result<()> {
         let conn = connect(&self.0, true)?;
         let mut stmt = conn.prepare(
-            "SELECT id FROM runs
- WHERE host IN ('running','stopping','finalizing') OR delivery='landing'",
+            "SELECT id,delivery FROM runs
+ WHERE host IN ('running','stopping','finalizing') OR delivery IN ('landing','rebasing')",
         )?;
         let ids = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for id in ids {
-            let Ok(_owner) = self.owner_lock(&id) else {
+        for (id, delivery) in ids {
+            let lock = if delivery == "rebasing" {
+                self.rebase_lock(&id)
+            } else {
+                self.owner_lock(&id)
+            };
+            let Ok(_owner) = lock else {
                 continue;
             };
             let Some(mut task) = self.get(&id)? else {
                 continue;
             };
-            if task.delivery == "landing" {
+            if task.delivery != delivery {
+                continue;
+            }
+            if task.delivery == "rebasing" {
+                self.delivery(&id, "rebasing", "pending_review")?;
+            } else if task.delivery == "landing" {
                 if let Ok(_guard) = self.delivery_lock() {
                     let landed = crate::delivery::head(root).ok() == task.candidate_sha
                         && crate::delivery::branch(root).is_ok_and(|b| b == task.branch);

@@ -119,6 +119,7 @@ function state(t) {
   if (t.hostState === 'stopping') return ['Stopping', 'muted', 'stop']
   if (t.hostState === 'finalizing') return ['Finishing', 'active', 'clock']
   if (running(t)) return ['Running', 'active', 'play']
+  if (t.delivery === 'rebasing') return ['Rebasing and verifying', 'active', 'clock']
   if (pending(t)) return ['Ready for review', 'good', 'shield']
   if (t.delivery === 'landed') return ['Merged', 'good', 'ok']
   if (t.delivery === 'landing') return ['Merging', 'active', 'clock']
@@ -308,11 +309,9 @@ function render() {
   const controls =
     task.hostState === 'running'
       ? button('stop', 'Stop', 'stop')
-      : pending(task) && tab !== 3
-        ? button('tab3', 'View changes', 'code', 'btn step')
-        : !running(task) && !pending(task)
-          ? button('retry', 'Run again', 'redo')
-          : ''
+      : pending(task) || task.delivery === 'rebasing'
+        ? tab === 3 ? '' : button('tab3', 'View changes', 'code', 'btn step')
+        : running(task) ? '' : button('retry', 'Run again', 'redo')
   $('#main').innerHTML = `
     <header class="between intro">
       <div>
@@ -320,7 +319,7 @@ function render() {
         <div class="meta">
           <span class="mono">${esc(task.runId)}</span><span>${source(task)}</span>
           <span>${icon('tree')}${esc(task.workflowType)}</span>
-          <span class="base mono">${icon('commit')}${esc(task.baseGitSha.slice(0, 9))}</span>
+          <span class="base mono" title="Original workflow base">${icon('commit')}${esc(task.baseGitSha.slice(0, 9))}</span>
           <span>${icon('clock')}Started <time>${dateTime(task.start)}</time></span>
         </div>
       </div>
@@ -754,22 +753,30 @@ function changes() {
   if (diffError) return `<div class="empty"><p>${esc(diffError)}</p>${button('tab3', 'Retry', 'redo')}</div>`
   if (!diff) return empty('Loading changes', 'Comparing the base and candidate commits.')
   const merged = task.delivery === 'landed'
-  const locked = !diff.current || !diff.clean
-  const action = !pending(task)
-    ? ''
-    : !diff.current
-      ? button('retry', 'Run on latest commit', 'redo')
-      : locked
-        ? button('tab3', 'Recheck', 'redo')
-        : button('merge', 'Merge into ' + esc(diff.branch), 'branch', 'btn primary')
-  const note =
-    locked && !merged
-      ? `<div class="note bad">${diff.current ? 'Commit or stash local changes before merging.' : 'The target branch or its base changed. This candidate is still available for review.'}</div>`
-      : ''
+  let action = '', note = ''
+  if (task.delivery === 'rebasing' || diff.rebasing) {
+    note = '<div class="note" role="status">Replaying the reviewed commits and running integration checks in an isolated worktree…</div>'
+  } else if (pending(task)) {
+    if (!diff.current && diff.headSha) {
+      action = button('rebase', 'Rebase &amp; Verify', 'redo', 'btn primary')
+      note = `<div class="note">${esc(diff.branch)} moved to <code>${diff.headSha.slice(0, 10)}</code>. Replay these changes and run only verification. Your checkout stays untouched until you confirm the merge.</div>`
+    } else if (!diff.current || !diff.clean) {
+      action = button('tab3', 'Recheck', 'redo')
+      note = `<div class="note bad">${diff.current ? 'Commit or stash local changes before merging.' : 'Switch back to ' + esc(diff.branch) + ' and recheck.'}</div>`
+    } else {
+      action = button('merge', 'Merge into ' + esc(diff.branch), 'branch', 'btn primary')
+    }
+    if (diff.rebaseError)
+      note = `<div class="note bad" role="alert"><p>${esc(diff.rebaseError)}</p>${button('tab3', 'Recheck', 'redo', 'link')}</div>`
+  }
+  const checks = task.trace.rebase
+    ? 'Rebased and verified'
+    : task.integratedVerify ? 'Integration checks passed' : 'Workflow passed'
   return `<section class="panel">
     <div class="between sectionHd"><div><h2>${merged ? 'Merged into local ' + esc(diff.branch) : 'Candidate ready for review'}</h2>
       <p class="group"><code title="${diff.baseSha} → ${diff.candidateSha}">${esc(diff.branch)} · ${diff.baseSha.slice(0, 10)} → ${diff.candidateSha.slice(0, 10)}</code>
-      ${badge(task.integratedVerify ? 'Integration checks passed' : 'Workflow passed', 'good', 'ok')}</p></div>${action}
+      ${badge(checks, 'good', 'ok')}</p>
+      ${task.trace.rebase ? `<small>${esc(task.trace.rebase.summary)}</small>` : ''}</div>${action}
     </div>${note}<div class="patch">${diff.html}</div></section>`
 }
 async function loadDiff() {
@@ -1016,6 +1023,20 @@ async function act(action) {
     await api('runs/' + task.runId + '/cancellations', {})
     dialog.close()
     await refresh()
+  } else if (action === 'rebase') {
+    const selection = diff
+    const { branch, baseSha, candidateSha, headSha } = selection
+    selection.rebasing = true
+    render()
+    try {
+      await api('runs/' + task.runId + '/rebases', { branch, baseSha, candidateSha, headSha })
+    } catch (e) {
+      selection.rebaseError = e.message
+    } finally {
+      selection.rebasing = false
+    }
+    await refresh()
+    if (diff === selection && tab === 3) render()
   } else if (action === 'merge') {
     target = { branch: diff.branch, baseSha: diff.baseSha, candidateSha: diff.candidateSha }
     popup(
