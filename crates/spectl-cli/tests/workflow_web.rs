@@ -2189,6 +2189,112 @@ fn workflow_must_match_the_base_before_agents_start() {
     }
 }
 
+fn run_workflow(root: &Path, name: &str) -> (Option<i32>, Value) {
+    let output = cli(root)
+        .args([
+            "run",
+            "--type",
+            name,
+            "--goal",
+            "Update data",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let status =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"));
+    (output.status.code(), status)
+}
+
+#[test]
+fn every_review_stage_must_approve() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let roles = r#"  approver:
+    command:
+      run: |
+        cat >/dev/null
+        echo '{"approved":true,"findings":[],"verificationNote":"Fine"}'
+  auditor:
+    command:
+      run: |
+        cat >/dev/null
+        echo '{"approved":false,"findings":[{"severity":"P0","title":"Unsafe","file":"src/data","line":1,"detail":"Never ship this"}],"verificationNote":"Rejected"}'
+workflows:
+"#;
+    let workflows = r#"    security_review: {kind: review, requires: [review], roles: [auditor]}
+  concurrent:
+    implement: {roles: [developer]}
+    verify:
+      requires: [implement]
+      checks: [{id: ok, script: {run: "true"}}]
+    review: {requires: [verify], roles: [approver]}
+    security_review: {kind: review, requires: [implement], roles: [auditor]}
+  audit:
+    review: {roles: [approver]}
+    security_review: {kind: review, requires: [review], roles: [auditor]}
+"#;
+    let config = WORKFLOW.replace("workflows:\n", roles) + workflows;
+    fs::write(root.join("workflows.yaml"), config).unwrap();
+    git(root, &["commit", "-am", "Add a security review"]);
+    git(root, &["switch", "-c", "topic"]);
+    fs::write(root.join("src/data"), "topic\n").unwrap();
+    git(root, &["commit", "-am", "Change data"]);
+
+    for name in ["feature", "concurrent", "audit"] {
+        let (code, status) = run_workflow(root, name);
+        assert_ne!(code, Some(0), "{name}");
+        assert_eq!(status["state"], "FAST_FAIL", "{name}: {status}");
+        let rejected = status["stages"].as_array().unwrap().last().unwrap();
+        assert_eq!(rejected["roles"][0]["name"], "auditor", "{name}: {status}");
+        assert_eq!(
+            rejected["roles"][0]["state"], "REJECTED",
+            "{name}: {status}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/data")).unwrap(),
+            "topic\n"
+        );
+    }
+}
+
+#[test]
+fn configuration_that_cannot_run_stops_before_agents_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    for (config, expected) in [
+        (
+            format!(
+                "{WORKFLOW}    ui_implement: {{kind: implement, requires: [implement], roles: [developer]}}\n"
+            ),
+            "ui_implement",
+        ),
+        (
+            format!(
+                "{WORKFLOW}    e2e: {{kind: verify, requires: [implement], checks: [{{id: e2e, script: {{run: 'true'}}}}]}}\n"
+            ),
+            "e2e",
+        ),
+        (
+            WORKFLOW.replace(
+                "    model: coder-v1\n",
+                "    model: coder-v1\n    skills: [.agents/skills/missing/SKILL.md]\n",
+            ),
+            ".agents/skills/missing/SKILL.md",
+        ),
+    ] {
+        fs::write(root.join("workflows.yaml"), config).unwrap();
+        git(root, &["commit", "-am", expected]);
+        let (code, status) = run_workflow(root, "feature");
+        assert_eq!(code, Some(2), "{status}");
+        assert_eq!(status["state"], "ERROR", "{status}");
+        assert_eq!(status["shards"], json!([]), "{status}");
+        let message = status["diagnostics"][0]["message"].as_str().unwrap();
+        assert!(message.contains(expected), "{message}");
+    }
+}
+
 #[tokio::test]
 async fn guardrail_failure_rejects_the_active_shard() {
     let temp = tempfile::tempdir().unwrap();

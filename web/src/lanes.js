@@ -25,7 +25,8 @@ export const pending = (t) => t.delivery === 'pending_review'
 export const source = (t) => ({ web: 'Web', cli: 'CLI', legacy: 'Imported' })[t.source]
 // A verification gate can also end a Code Review run before any reviewer starts.
 export const changesRequested = (t) =>
-  t.state === 'FAST_FAIL' && (t.reviewState ?? t.stages?.find((s) => s.kind === 'review')?.state) === 'FAST_FAIL'
+  t.state === 'FAST_FAIL' && (t.reviewState === 'FAST_FAIL' ||
+    !!t.stages?.some((s) => s.kind === 'review' && s.state === 'FAST_FAIL'))
 const needsFixes = ['Needs fixes', 'changes', 'comment']
 export function state(t) {
   if (t.hostState === 'interrupted') return ['Interrupted', 'bad', 'stop']
@@ -70,12 +71,12 @@ export function makeLanes(task) {
   // A guardrail could previously end a run before its active shard was marked rejected.
   const unfinished = task.shards.filter((s) => s.state === 'RUNNING' || s.state === 'REJECTED')
   const implement = stages.find((s) => s.kind === 'implement')
-  const review = stages.find((s) => s.kind === 'review')
-  const shardStage = implement || review
+  const reviews = stages.filter((s) => s.kind === 'review')
+  const shardStage = implement || reviews[0]
   const stageByName = (name) => stages.find((s) => s.name === name)
   const feedback = changesRequested(task)
   function historical(stage, role, { round, state }) {
-    const changes = feedback && stage === review && state !== 'PASSED'
+    const changes = feedback && stage.kind === 'review' && state !== 'PASSED'
     return {
       key: 'h' + rows.length + 'r' + round,
       round,
@@ -126,10 +127,12 @@ export function makeLanes(task) {
   }
   function lane(stage, role, parents, name, shard, group) {
     const pieces = group
-      ? group.pieces.filter((p) => stage === review ? p.kind === 'review' && p.role === role.name : p.kind !== 'review')
+      ? group.pieces.filter((p) => stage.kind === 'review'
+        ? p.kind === 'review' && p.stage === stage.name && p.role === role.name
+        : p.kind !== 'review')
       : activities(stage, role, shard)
     // Imported runs have no intervals. Role progress is unambiguous for a single shard.
-    if (group?.last?.historical && stage === review && role.round && ['PASSED', 'REJECTED'].includes(role.state))
+    if (group?.last?.historical && stage.kind === 'review' && role.round && ['PASSED', 'REJECTED'].includes(role.state))
       pieces.push(historical(stage, role, role))
     const last =
       pieces.find((p) => p.type === 'live') ||
@@ -205,7 +208,7 @@ export function makeLanes(task) {
       if (implement && implement.roles.length === 1) {
         parents = [lane(implement, { name: 'Awaiting plan' }, parents, 'Shards')]
         rows.push(...parents)
-      } else parents = addRoles(shardStage, shardStage.roles, parents)
+      } else for (const stage of implement ? [implement] : reviews) parents = addRoles(stage, stage.roles, parents)
     }
     for (const shard of task.shards) {
       const plan = task.trace.shards.find((s) => s.id === shard.id)
@@ -213,7 +216,7 @@ export function makeLanes(task) {
       let inputs = required.length ? required.flatMap((id) => exits.get(id)) : parents
       const name = plan?.title || shard.id
       const group = lane(shardStage, { name: shard.role }, inputs, name, shard)
-      if (review?.roles.length > 1 && (!group.last?.historical || task.shards.length === 1)) {
+      if (reviews.flatMap((s) => s.roles).length > 1 && (!group.last?.historical || task.shards.length === 1)) {
         if (implement) {
           inputs = [lane(implement, { name: shard.role }, inputs, name, shard, group)]
           rows.push(...inputs)
@@ -221,8 +224,11 @@ export function makeLanes(task) {
         let assigned = plan?.reviewRoles
         if (!assigned && shard.state === 'PASSED')
           assigned = group.pieces.filter((p) => p.kind === 'review').map((p) => p.role)
-        const roles = review.roles.filter((r) => !assigned?.length || assigned.includes(r.name))
-        exits.set(shard.id, addRoles(review, roles, inputs, group))
+        for (const stage of reviews) {
+          const roles = stage.roles.filter((r) => assigned?.includes(r.name))
+          inputs = addRoles(stage, roles.length ? roles : stage.roles, inputs, group)
+        }
+        exits.set(shard.id, inputs)
       } else {
         rows.push(group)
         exits.set(shard.id, [group])

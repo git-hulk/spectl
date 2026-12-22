@@ -396,7 +396,8 @@ async fn invoke_agent_json(
     })?;
 
     let child_env = build_isolated_agent_env(req)?;
-    let skills = load_role_skills(&req.role.spec.skills, req.repo_root);
+    let skills = load_role_skills(req.role, req.repo_root)
+        .map_err(|d| AgentCallError::Diagnostic(vec![d]))?;
     let stdin_bytes = build_stdin_payload(req, &skills);
 
     let mut tmp_holder = None;
@@ -761,9 +762,12 @@ fn build_stdin_payload(req: &AgentTurnRequest<'_>, skills: &[(String, String)]) 
     prompt.into_bytes()
 }
 
-fn load_role_skills(skill_paths: &[String], repo_root: &Path) -> Vec<(String, String)> {
+pub(crate) fn load_role_skills(
+    role: &StageRoleBinding,
+    repo_root: &Path,
+) -> Result<Vec<(String, String)>, WorkflowDiagnostic> {
     let mut loaded = Vec::new();
-    for raw in skill_paths {
+    for raw in &role.spec.skills {
         let resolved = if let Some(stripped) = raw.strip_prefix("~/") {
             std::env::var("HOME")
                 .ok()
@@ -776,14 +780,19 @@ fn load_role_skills(skill_paths: &[String], repo_root: &Path) -> Vec<(String, St
                 Some(repo_root.join(p))
             }
         };
-        if let Some(path) = resolved
-            && let Ok(bytes) = fs::read(&path)
-        {
-            let slice = &bytes[..bytes.len().min(MAX_SKILL_FILE_BYTES)];
-            loaded.push((raw.clone(), String::from_utf8_lossy(slice).to_string()));
-        }
+        let bytes = resolved
+            .ok_or_else(|| "HOME is not set".to_string())
+            .and_then(|path| fs::read(path).map_err(|e| e.to_string()))
+            .map_err(|e| {
+                WorkflowDiagnostic::new(
+                    WorkflowDiagnosticCode::SchemaError,
+                    format!("cannot read skill '{raw}' of role '{}': {e}", role.name),
+                )
+            })?;
+        let slice = &bytes[..bytes.len().min(MAX_SKILL_FILE_BYTES)];
+        loaded.push((raw.clone(), String::from_utf8_lossy(slice).to_string()));
     }
-    loaded
+    Ok(loaded)
 }
 
 fn strip_markdown_json_fence(raw: &[u8]) -> &[u8] {

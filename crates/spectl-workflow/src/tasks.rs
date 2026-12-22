@@ -198,7 +198,8 @@ impl TaskDb {
             json_extract(status,'$.state'),json_extract(status,'$.startedAt'),
             json_extract(trace,'$.workflowKind'),json_extract(trace,'$.githubSource'),
             (SELECT json_extract(value,'$.state') FROM json_each(status,'$.stages')
-             WHERE json_extract(value,'$.kind')='review' LIMIT 1)
+             WHERE json_extract(value,'$.kind')='review'
+             ORDER BY json_extract(value,'$.state')='FAST_FAIL' DESC LIMIT 1)
             FROM runs ORDER BY started_ms DESC,id DESC LIMIT 100",
         )?;
         let mut rows = stmt.query([])?;

@@ -370,6 +370,29 @@ fn compile_single_workflow(
         }
     }
 
+    for (kind, merge) in [
+        (StageKind::Implement, "roles"),
+        (StageKind::Verify, "checks"),
+    ] {
+        let mut same_kind = stage_map.values().filter(|s| s.kind == kind);
+        let first = same_kind.next();
+        for extra in same_kind {
+            diags.push(
+                WorkflowDiagnostic::new(
+                    WorkflowDiagnosticCode::SchemaError,
+                    format!(
+                        "workflow '{wf_name}' declares more than one '{}' stage ('{}' and '{}'); combine their '{merge}' in one stage",
+                        kind.as_str(),
+                        first.expect("first stage of this kind").name,
+                        extra.name
+                    ),
+                )
+                .with_file(env.display_file)
+                .with_path(format!("/workflows/{wf_name}/{}", extra.name)),
+            );
+        }
+    }
+
     let ordered = sort_stages_topologically(wf_name, &stage_map, env.display_file, diags);
 
     CompiledWorkflow {

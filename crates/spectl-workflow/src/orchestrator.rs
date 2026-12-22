@@ -12,7 +12,7 @@ use crate::plan::{
 use crate::pull_request::{self, PullRequest};
 use crate::runtime::{
     AgentCallError, AgentTurnRequest, REPRODUCE_STAGE, RegressionTest, ResearchOutput,
-    ReviewVerdict, run_design_turn, run_implement_turn,
+    ReviewVerdict, load_role_skills, run_design_turn, run_implement_turn,
 };
 use crate::sandbox::{WorktreeSandbox, expand_shard_env, lease_ports};
 use crate::status::{
@@ -440,6 +440,24 @@ async fn execute(
             stage.requires.retain(|name| name != REPRODUCE_STAGE);
         }
     }
+    let missing_skills: Vec<WorkflowDiagnostic> = workflow
+        .stages
+        .iter()
+        .flat_map(|st| &st.roles)
+        .filter_map(|role| load_role_skills(role, &opts.repo_root).err())
+        .collect();
+    if !missing_skills.is_empty() {
+        return preflight_failed_status(
+            PreflightFailure {
+                run_id: &run_id,
+                wf_type: &selected_name,
+                goal: &opts.goal,
+                started_at: &started_at,
+            },
+            missing_skills,
+            ExitCode::Invalid.as_i32(),
+        );
+    }
     let uses_profile = workflow
         .stages
         .iter()
@@ -681,17 +699,18 @@ async fn execute(
         .iter()
         .find(|s| s.kind == StageKind::Verify)
         .cloned();
-    let review_stage = workflow
+    let review_stages: Vec<CompiledStage> = workflow
         .stages
         .iter()
-        .find(|s| s.kind == StageKind::Review)
-        .cloned();
+        .filter(|s| s.kind == StageKind::Review)
+        .cloned()
+        .collect();
 
     // Bug Fixer has one implementer. Its full integration check shares the shard's retry budget.
     let verify_in_round = flow_plan.is_none()
         && implement_stage.is_some()
         && verify_stage.is_some()
-        && review_stage.is_none()
+        && review_stages.is_empty()
         && (inherited_checks
             || research_notes
                 .iter()
@@ -706,10 +725,12 @@ async fn execute(
             }
         };
 
-        let review_waits_for_verify = match (&verify_stage, &review_stage) {
-            (Some(vs), Some(rs)) => stage_depends_on(&workflow, &rs.name, &vs.name),
-            _ => true,
-        };
+        let (reviews_after_verify, reviews_with_verify): (Vec<_>, Vec<_>) =
+            review_stages.iter().cloned().partition(|rs| {
+                verify_stage
+                    .as_ref()
+                    .is_none_or(|vs| stage_depends_on(&workflow, &rs.name, &vs.name))
+            });
 
         mark_stage_state(&status, &impl_st.name, ItemState::Running);
 
@@ -751,8 +772,8 @@ async fn execute(
                     research_notes: &research_notes,
                     impl_stage: impl_st,
                     verify_stage: verify_stage.as_ref(),
-                    review_stage: review_stage.as_ref(),
-                    review_waits_for_verify,
+                    reviews_with_verify: &reviews_with_verify,
+                    reviews_after_verify: &reviews_after_verify,
                 },
                 &env,
             )
@@ -801,7 +822,7 @@ async fn execute(
         }
 
         mark_stage_state(&status, &impl_st.name, ItemState::Passed);
-        if let Some(ref rs) = review_stage {
+        for rs in &review_stages {
             mark_stage_state(&status, &rs.name, ItemState::Passed);
         }
     }
@@ -855,9 +876,10 @@ async fn execute(
         }
     }
 
-    let branch_review = review_stage.as_ref().filter(|_| implement_stage.is_none());
-    if let Some(stage) = branch_review {
-        let outcome = execute_branch_review(stage, sandbox.integration_dir(), &env).await;
+    let branch_review = implement_stage.is_none() && !review_stages.is_empty();
+    if branch_review {
+        let (stage, outcome) =
+            execute_branch_review(&review_stages, sandbox.integration_dir(), &env).await;
         // Review-only runs have nothing to deliver. Clean up before reporting completion.
         sandbox.cleanup();
         if let Some(failure) = outcome.finish_if_failed(&status, &stage.name) {
@@ -897,7 +919,7 @@ async fn execute(
         Vec::new(),
     );
     let delivered = (|| -> AnyResult<()> {
-        if branch_review.is_some() {
+        if branch_review {
             return owner.complete(&passed, "no_changes", None);
         }
         let _lock = owner.db.delivery_lock()?;
@@ -1424,8 +1446,8 @@ struct WaveExecInput<'a> {
     research_notes: &'a [ResearchNote],
     impl_stage: &'a CompiledStage,
     verify_stage: Option<&'a CompiledStage>,
-    review_stage: Option<&'a CompiledStage>,
-    review_waits_for_verify: bool,
+    reviews_with_verify: &'a [CompiledStage],
+    reviews_after_verify: &'a [CompiledStage],
 }
 
 #[derive(Clone)]
@@ -1438,8 +1460,8 @@ struct ShardTaskCtx {
     research_notes: Vec<ResearchNote>,
     impl_stage: CompiledStage,
     verify_stage: Option<CompiledStage>,
-    review_stage: Option<CompiledStage>,
-    review_waits_for_verify: bool,
+    reviews_with_verify: Vec<CompiledStage>,
+    reviews_after_verify: Vec<CompiledStage>,
 }
 
 async fn execute_wave_shards(
@@ -1458,8 +1480,8 @@ async fn execute_wave_shards(
                 research_notes: input.research_notes.to_vec(),
                 impl_stage: input.impl_stage.clone(),
                 verify_stage: input.verify_stage.cloned(),
-                review_stage: input.review_stage.cloned(),
-                review_waits_for_verify: input.review_waits_for_verify,
+                reviews_with_verify: input.reviews_with_verify.to_vec(),
+                reviews_after_verify: input.reviews_after_verify.to_vec(),
             };
             let res = run_single_shard(ctx, env, input.fix_sandbox).await;
             let should_stop = !matches!(res, ShardLoopResult::Passed);
@@ -1485,8 +1507,8 @@ async fn execute_wave_shards(
             research_notes: input.research_notes.to_vec(),
             impl_stage: input.impl_stage.clone(),
             verify_stage: input.verify_stage.cloned(),
-            review_stage: input.review_stage.cloned(),
-            review_waits_for_verify: input.review_waits_for_verify,
+            reviews_with_verify: input.reviews_with_verify.to_vec(),
+            reviews_after_verify: input.reviews_after_verify.to_vec(),
         };
         handles.push(tokio::spawn(async move {
             let _permit = sem_cl.acquire_owned().await.ok();
@@ -1682,13 +1704,9 @@ async fn run_single_shard_loop(
             }
         }
 
-        match (
-            &ctx.verify_stage,
-            &ctx.review_stage,
-            ctx.review_waits_for_verify,
-        ) {
+        match &ctx.verify_stage {
             _ if !blocking_findings.is_empty() => {}
-            (Some(vs), Some(rs), false) => {
+            Some(vs) if !ctx.reviews_with_verify.is_empty() => {
                 let pre_gate_hash = match compute_worktree_state_hash(&ctx.shard_dir) {
                     Ok(h) => h,
                     Err(d) => return ShardLoopResult::RuntimeError(vec![d]),
@@ -1721,19 +1739,9 @@ async fn run_single_shard_loop(
                     },
                     cancel_flag: &env.cancel_flag,
                 };
-                let r_in = ReviewBatchInput {
-                    review_stage: rs,
-                    shard: &ctx.shard,
-                    design: &ctx.plan_design,
-                    shard_dir: &ctx.shard_dir,
-                    diff: ReviewDiff::WorkingTree(&ctx.wave_base_sha),
-                    round,
-                    enforce_per_role_hash: false,
-                };
-
                 let (v_out, r_out) = tokio::join!(
                     env.status.verify(&v_req, round),
-                    execute_fresh_reviews(r_in, env)
+                    execute_shard_reviews(&ctx.reviews_with_verify, ctx, round, false, env)
                 );
 
                 match v_out {
@@ -1757,7 +1765,13 @@ async fn run_single_shard_loop(
                     }
                     Err(other) => return other,
                 }
-                if let Err(d) = verify_readonly_unchanged(&pre_gate_hash, &ctx.shard_dir, &rs.name)
+                let names: Vec<&str> = ctx
+                    .reviews_with_verify
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect();
+                if let Err(d) =
+                    verify_readonly_unchanged(&pre_gate_hash, &ctx.shard_dir, &names.join(", "))
                 {
                     return ShardLoopResult::GuardrailViolation(vec![d]);
                 }
@@ -1834,27 +1848,16 @@ async fn run_single_shard_loop(
                         VerifyOutcome::Cancelled => return ShardLoopResult::Cancelled,
                     }
                 }
+            }
+        }
 
-                if blocking_findings.is_empty()
-                    && let Some(ref rs) = ctx.review_stage
-                {
-                    let r_in = ReviewBatchInput {
-                        review_stage: rs,
-                        shard: &ctx.shard,
-                        design: &ctx.plan_design,
-                        shard_dir: &ctx.shard_dir,
-                        diff: ReviewDiff::WorkingTree(&ctx.wave_base_sha),
-                        round,
-                        enforce_per_role_hash: true,
-                    };
-                    match execute_fresh_reviews(r_in, env).await {
-                        Ok((blocking, advisory)) => {
-                            blocking_findings.extend(blocking);
-                            advisory_findings.extend(advisory);
-                        }
-                        Err(other) => return other,
-                    }
+        if blocking_findings.is_empty() {
+            match execute_shard_reviews(&ctx.reviews_after_verify, ctx, round, true, env).await {
+                Ok((blocking, advisory)) => {
+                    blocking_findings.extend(blocking);
+                    advisory_findings.extend(advisory);
                 }
+                Err(other) => return other,
             }
         }
 
@@ -1944,11 +1947,41 @@ async fn run_single_shard_loop(
     )])
 }
 
-async fn execute_branch_review(
-    stage: &CompiledStage,
+/// Runs review stages in dependency order and stops at the first stage that blocks the shard.
+async fn execute_shard_reviews(
+    stages: &[CompiledStage],
+    ctx: &ShardTaskCtx,
+    round: usize,
+    enforce_per_role_hash: bool,
+    env: &Arc<SharedRunEnv>,
+) -> Result<(Vec<String>, Vec<String>), ShardLoopResult> {
+    let mut advisory_findings = Vec::new();
+    for review_stage in stages {
+        let input = ReviewBatchInput {
+            review_stage,
+            shard: &ctx.shard,
+            design: &ctx.plan_design,
+            shard_dir: &ctx.shard_dir,
+            diff: ReviewDiff::WorkingTree(&ctx.wave_base_sha),
+            round,
+            enforce_per_role_hash,
+        };
+        let (blocking, advisory) = execute_fresh_reviews(input, env).await?;
+        advisory_findings.extend(advisory);
+        if !blocking.is_empty() {
+            return Ok((blocking, advisory_findings));
+        }
+    }
+    Ok((Vec::new(), advisory_findings))
+}
+
+/// Returns the last stage that ran together with the outcome of the whole review.
+async fn execute_branch_review<'a>(
+    stages: &'a [CompiledStage],
     worktree: &Path,
     env: &Arc<SharedRunEnv>,
-) -> ShardLoopResult {
+) -> (&'a CompiledStage, ShardLoopResult) {
+    let mut stage = &stages[0];
     mark_stage_state(&env.status, &stage.name, ItemState::Running);
 
     // The whole branch is one review round, with no implementation or rework.
@@ -1962,12 +1995,14 @@ async fn execute_branch_review(
     .await
     {
         Ok(pr) => pr,
-        Err(d) if d.code == WorkflowDiagnosticCode::Cancelled => return ShardLoopResult::Cancelled,
-        Err(d) => return ShardLoopResult::RuntimeError(vec![d]),
+        Err(d) if d.code == WorkflowDiagnosticCode::Cancelled => {
+            return (stage, ShardLoopResult::Cancelled);
+        }
+        Err(d) => return (stage, ShardLoopResult::RuntimeError(vec![d])),
     };
     if let Some(pr) = &pr {
         if let Err(d) = env.manifest.verify_workflow_file(worktree) {
-            return ShardLoopResult::GuardrailViolation(vec![d]);
+            return (stage, ShardLoopResult::GuardrailViolation(vec![d]));
         }
         plan.waves[0][0].title = format!("PR {:.9}...{:.9}", pr.base_ref_oid, pr.head_ref_oid);
         env.status.record_pull_request(pr);
@@ -1985,24 +2020,39 @@ async fn execute_branch_review(
         },
     );
 
-    let input = ReviewBatchInput {
-        review_stage: stage,
-        shard,
-        design: &plan.design,
-        shard_dir: worktree,
-        diff: pr
-            .as_ref()
-            .map_or(ReviewDiff::Branch, ReviewDiff::PullRequest),
-        round: 1,
-        enforce_per_role_hash: true,
-    };
-    let (blocking_findings, advisory_findings) = match execute_fresh_reviews(input, env).await {
-        Ok(findings) => findings,
-        Err(err) => {
-            mark_shard_aborted(&env.status, &stage.name, &shard.role, &shard.id);
-            return err;
+    let mut blocking_findings = Vec::new();
+    let mut advisory_findings = Vec::new();
+    for (index, next) in stages.iter().enumerate() {
+        if index > 0 {
+            mark_stage_state(&env.status, &stage.name, ItemState::Passed);
+            mark_stage_state(&env.status, &next.name, ItemState::Running);
         }
-    };
+        stage = next;
+        let input = ReviewBatchInput {
+            review_stage: stage,
+            shard,
+            design: &plan.design,
+            shard_dir: worktree,
+            diff: pr
+                .as_ref()
+                .map_or(ReviewDiff::Branch, ReviewDiff::PullRequest),
+            round: 1,
+            enforce_per_role_hash: true,
+        };
+        match execute_fresh_reviews(input, env).await {
+            Ok((blocking, advisory)) => {
+                advisory_findings.extend(advisory);
+                blocking_findings = blocking;
+            }
+            Err(err) => {
+                mark_shard_aborted(&env.status, &stage.name, &shard.role, &shard.id);
+                return (stage, err);
+            }
+        }
+        if !blocking_findings.is_empty() {
+            break;
+        }
+    }
     let (state, outcome) = if blocking_findings.is_empty() {
         (ItemState::Passed, ShardLoopResult::Passed)
     } else {
@@ -2027,27 +2077,23 @@ async fn execute_branch_review(
         },
         state,
     );
-    outcome
+    (stage, outcome)
 }
 
 async fn execute_fresh_reviews(
     input: ReviewBatchInput<'_>,
     env: &Arc<SharedRunEnv>,
 ) -> Result<(Vec<String>, Vec<String>), ShardLoopResult> {
-    let selected_roles: Vec<StageRoleBinding> = if input.shard.review_roles.is_empty() {
-        input.review_stage.roles.clone()
-    } else {
-        input
-            .review_stage
-            .roles
-            .iter()
-            .filter(|r| input.shard.review_roles.iter().any(|name| name == &r.name))
-            .cloned()
-            .collect()
-    };
-
+    let mut selected_roles: Vec<StageRoleBinding> = input
+        .review_stage
+        .roles
+        .iter()
+        .filter(|r| input.shard.review_roles.contains(&r.name))
+        .cloned()
+        .collect();
+    // A plan can narrow the reviewers of a stage, but cannot skip the stage.
     if selected_roles.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        selected_roles = input.review_stage.roles.clone();
     }
 
     let diff_text = capture_review_diff(input.shard_dir, input.diff)

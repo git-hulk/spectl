@@ -104,6 +104,29 @@ test('a blocking code review awaits fixes while execution and verification failu
   assert.equal(state({ ...summary, reviewState: 'PENDING' })[0], 'Failed')
 })
 
+test('a rejection in a later review stage stays visible', () => {
+  const task = {
+    hostState: 'finished', state: 'FAST_FAIL', workflow: workflowType('audit', 'code-review'),
+    stages: [
+      { name: 'review', kind: 'review', state: 'PASSED', roles: [{ name: 'quality' }] },
+      { name: 'security_review', kind: 'review', state: 'FAST_FAIL', roles: [{ name: 'security' }] },
+    ],
+    shards: [{ id: 'branch', round: 1, state: 'FAST_FAIL', rounds: [{ round: 1, state: 'FAST_FAIL' }] }],
+    trace: {
+      stages: [], shards: [],
+      reviews: [{ shard: 'branch', round: 1, role: 'security' }],
+      activities: [
+        { stage: 'review', shard: 'branch', round: 1, role: 'quality', passed: true },
+        { stage: 'security_review', shard: 'branch', round: 1, role: 'security', passed: false },
+      ],
+    },
+  }
+  assert.equal(state(task)[0], 'Awaiting fixes and re-review')
+  const lanes = makeLanes(task)
+  assert.deepEqual(lanes.map((l) => [l.stage.name, l.status[2]]), [['review', 'check'], ['security_review', 'comment']])
+  assert.equal(current(lanes)[1].role, 'security')
+})
+
 test('Bug Fixer uses round history for one shard, with stage fallback for older runs', () => {
   const task = { stages: [{ kind: 'implement' }, { kind: 'verify' }], shards: [{}] }
   const fix = workflowType('patch', 'fixes')
