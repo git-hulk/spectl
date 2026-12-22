@@ -6,7 +6,7 @@ Each Spec file defines a single `Scenario` document in JSON or a strict JSON-com
 
 - **Strict parsing**: Duplicate keys, multiple YAML documents, anchors (`&`), aliases (`*`), custom tags (`!`), merge keys (`<<`), non-string mapping keys, `NaN`/`Infinity`, and nesting deeper than 64 levels are rejected at load time (`PARSE_ERROR`).
 - **Exact decimal semantics**: Numbers support up to 128 significant digits and exponents within `±308`. Structural equality compares exact numerical values (`1 == 1.0`, `9007199254740993 != 9007199254740992`) without `f64` rounding, while `specDigest` preserves canonical normalized JSON number literals.
-- **Typed variable references**: Captured values from `setup` and `steps` are referenced via `{$ref: variable_name}` (preserving JSON types in bodies/GraphQL variables, and requiring string values in URL path segments and query values). No `${...}` string interpolation or scripting expressions exist.
+- **Typed variable references**: Captured values from `setup` and `steps` are referenced via `{$ref: variable_name}` (preserving JSON types in bodies, GraphQL variables and expected values, and requiring string values in URL path segments and query values). No `${...}` string interpolation or scripting expressions exist.
 
 ## Scenario Structure
 
@@ -72,6 +72,7 @@ Every decoded HTTP or GraphQL response separates transport metadata (`status`, `
   - Missing JSON fields and `null` JSON values are distinct (`exists` matches `null`; `not_exists` matches only missing fields).
   - Singular JSONPath queries unwrap the matched node; non-singular wildcard/slice/filter/descendant queries evaluate against the matched nodelist array.
   - Supported operators: `eq`, `neq`, `one_of`, `exists`, `not_exists`, `contains`, `length`, `gt`, `gte`, `lt`, `lte`.
+  - The `value` of `eq`, `neq` and `contains`, and each `one_of` item, may contain `{$ref: variable_name}`. Use a variable captured by an earlier step. Effect assertions can also use captures from the same step's response and earlier effect items. `length`, `gt`, `gte`, `lt` and `lte` accept only literal numbers. Reports redact an expected value that contains a reference in the same way as actual values.
   - GraphQL steps validate the GraphQL envelope (`data` / non-empty `errors`) and enforce `errors: none` (default), `errors: required` (requires a non-`exists` body assertion under `$.errors`), or `errors: allowed` (requires a body assertion under `$.data` or `$.errors`).
 
 ## Profile Lifecycle Hooks & Managed Service Daemons (`Config`)

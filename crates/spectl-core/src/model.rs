@@ -271,6 +271,15 @@ pub enum ValueTemplate {
 }
 
 impl ValueTemplate {
+    pub fn contains_ref(&self) -> bool {
+        match self {
+            Self::Literal(_) => false,
+            Self::Ref(_) => true,
+            Self::Array(items) => items.iter().any(Self::contains_ref),
+            Self::Object(map) => map.values().any(Self::contains_ref),
+        }
+    }
+
     pub fn to_canonical_spec_value(&self) -> SpecValue {
         match self {
             Self::Literal(v) => v.clone(),
@@ -534,12 +543,12 @@ impl CaptureSource {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssertionOp {
-    Eq(SpecValue),
-    Neq(SpecValue),
-    OneOf(Vec<SpecValue>),
+    Eq(ValueTemplate),
+    Neq(ValueTemplate),
+    OneOf(Vec<ValueTemplate>),
     Exists,
     NotExists,
-    Contains(SpecValue),
+    Contains(ValueTemplate),
     Length(u64, SpecNumber),
     Gt(SpecNumber),
     Gte(SpecNumber),
@@ -564,10 +573,24 @@ impl AssertionOp {
         }
     }
 
+    /// Expected values that may contain `{$ref: var}`.
+    pub fn templates(&self) -> &[ValueTemplate] {
+        match self {
+            Self::Eq(v) | Self::Neq(v) | Self::Contains(v) => std::slice::from_ref(v),
+            Self::OneOf(items) => items,
+            _ => &[],
+        }
+    }
+
     pub fn expected_value(&self) -> Option<SpecValue> {
         match self {
-            Self::Eq(v) | Self::Neq(v) | Self::Contains(v) => Some(v.clone()),
-            Self::OneOf(items) => Some(SpecValue::Array(items.clone())),
+            Self::Eq(v) | Self::Neq(v) | Self::Contains(v) => Some(v.to_canonical_spec_value()),
+            Self::OneOf(items) => Some(SpecValue::Array(
+                items
+                    .iter()
+                    .map(ValueTemplate::to_canonical_spec_value)
+                    .collect(),
+            )),
             Self::Exists | Self::NotExists => None,
             Self::Length(_, num)
             | Self::Gt(num)

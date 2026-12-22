@@ -5,6 +5,7 @@ use spectl_core::jsonpath::JsonPath;
 use spectl_core::loader::MAX_DOCUMENT_BYTES;
 use spectl_core::model::{
     AssertionOp, CompiledAssertion, HeaderSelection, ObservationSelector, ResponseMode,
+    ValueTemplate,
 };
 use spectl_core::parser::{MAX_NESTING_DEPTH, parse_json_strict, parse_yaml_strict};
 use spectl_core::schema::{
@@ -199,6 +200,7 @@ fn a07_exact_value_jsonpath_and_header_assertion_semantics() {
         duration: 5,
     };
 
+    let eq = |value: SpecValue| AssertionOp::Eq(ValueTemplate::Literal(value));
     let check_body = |jp: &str, op: AssertionOp| -> bool {
         let a = CompiledAssertion {
             id: "test".to_string(),
@@ -207,7 +209,9 @@ fn a07_exact_value_jsonpath_and_header_assertion_semantics() {
             },
             op,
         };
-        evaluate_assertion(&obs, &a).passed
+        evaluate_assertion(&obs, &a, &BTreeMap::new())
+            .unwrap()
+            .passed
     };
 
     let check_hdr = |name: &str, selection: HeaderSelection, op: AssertionOp| -> bool {
@@ -219,21 +223,23 @@ fn a07_exact_value_jsonpath_and_header_assertion_semantics() {
             },
             op,
         };
-        evaluate_assertion(&obs, &a).passed
+        evaluate_assertion(&obs, &a, &BTreeMap::new())
+            .unwrap()
+            .passed
     };
 
     // Header assertions (first, indexed, all, missing)
     assert!(check_hdr(
         "location",
         HeaderSelection::First,
-        AssertionOp::Eq(SpecValue::String(
+        eq(SpecValue::String(
             "https://www.aftership.com/track".to_string()
         ))
     ));
     assert!(check_hdr(
         "x-multi",
         HeaderSelection::Index(1),
-        AssertionOp::Eq(SpecValue::String("second".to_string()))
+        eq(SpecValue::String("second".to_string()))
     ));
     assert!(check_hdr(
         "x-multi",
@@ -247,36 +253,35 @@ fn a07_exact_value_jsonpath_and_header_assertion_semantics() {
     ));
 
     // Null vs missing & exact numbers
+    assert!(!check_body("$.missingField", eq(SpecValue::Null)));
     assert!(!check_body(
         "$.missingField",
-        AssertionOp::Eq(SpecValue::Null)
-    ));
-    assert!(!check_body(
-        "$.missingField",
-        AssertionOp::Neq(SpecValue::Number(SpecNumber::from_u64(5)))
+        AssertionOp::Neq(ValueTemplate::Literal(SpecValue::Number(
+            SpecNumber::from_u64(5)
+        )))
     ));
     assert!(check_body("$.nullField", AssertionOp::Exists));
-    assert!(check_body("$.nullField", AssertionOp::Eq(SpecValue::Null)));
+    assert!(check_body("$.nullField", eq(SpecValue::Null)));
     assert!(!check_body("$.nullField", AssertionOp::NotExists));
     assert!(check_body("$.missingField", AssertionOp::NotExists));
 
     assert!(!check_body(
         "$.numInt",
-        AssertionOp::Eq(SpecValue::String("200".to_string()))
+        eq(SpecValue::String("200".to_string()))
     ));
     assert!(check_body(
         "$.numDec",
-        AssertionOp::Eq(SpecValue::Number(SpecNumber::parse_strict("1").unwrap()))
+        eq(SpecValue::Number(SpecNumber::parse_strict("1").unwrap()))
     ));
     assert!(!check_body(
         "$.bigInt",
-        AssertionOp::Eq(SpecValue::Number(
+        eq(SpecValue::Number(
             SpecNumber::parse_strict("9007199254740992").unwrap()
         ))
     ));
     assert!(check_body(
         "$.bigInt",
-        AssertionOp::Eq(SpecValue::Number(
+        eq(SpecValue::Number(
             SpecNumber::parse_strict("9007199254740993").unwrap()
         ))
     ));
@@ -290,23 +295,23 @@ fn a07_exact_value_jsonpath_and_header_assertion_semantics() {
     // Bracketed key, negative index, slice, wildcard, filter, recursive descent
     assert!(check_body(
         "$['kebab-key']",
-        AssertionOp::Eq(SpecValue::String("kebab-ok".to_string()))
+        eq(SpecValue::String("kebab-ok".to_string()))
     ));
     assert!(check_body(
         "$.arr[-1]",
-        AssertionOp::Eq(SpecValue::Number(SpecNumber::from_u64(40)))
+        eq(SpecValue::Number(SpecNumber::from_u64(40)))
     ));
     let slice_exp = parse_json_strict(b"[20, 30]", 1024, 10).unwrap();
-    assert!(check_body("$.arr[1:3]", AssertionOp::Eq(slice_exp)));
+    assert!(check_body("$.arr[1:3]", eq(slice_exp)));
 
     let active_skus = parse_json_strict(br#"["A1", "C3"]"#, 1024, 10).unwrap();
     assert!(check_body(
         "$.items[?@.active == true].sku",
-        AssertionOp::Eq(active_skus)
+        eq(active_skus)
     ));
     assert!(check_body(
         "$.items[?@.price >= 25 && @.active == true].sku",
-        AssertionOp::Contains(SpecValue::String("C3".to_string()))
+        AssertionOp::Contains(ValueTemplate::Literal(SpecValue::String("C3".to_string())))
     ));
     assert!(check_body(
         "$..sku",
@@ -314,8 +319,8 @@ fn a07_exact_value_jsonpath_and_header_assertion_semantics() {
     ));
 
     let rev_arr = parse_json_strict(b"[40, 30, 20, 10]", 1024, 10).unwrap();
-    assert!(!check_body("$.arr", AssertionOp::Eq(rev_arr)));
+    assert!(!check_body("$.arr", eq(rev_arr)));
 
     let rev_obj = parse_json_strict(br#"{"b": 2, "a": 1}"#, 1024, 10).unwrap();
-    assert!(check_body("$.obj", AssertionOp::Eq(rev_obj)));
+    assert!(check_body("$.obj", eq(rev_obj)));
 }

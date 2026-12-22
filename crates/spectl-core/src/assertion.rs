@@ -1,9 +1,12 @@
+use crate::adapter::http::resolve_value_template;
 use crate::error::DiagnosticCode;
+use crate::evidence::TypedValueEvidence;
 use crate::jsonpath::Resolved;
 use crate::model::{
     AssertionOp, CaptureSource, CompiledAssertion, CompiledEffectAssertion, HeaderSelection,
-    ObservationSelector, ResponseMode,
+    ObservationSelector, ResponseMode, ValueTemplate,
 };
+use crate::transport::TransportError;
 use crate::value::{SpecNumber, SpecValue};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -91,13 +94,20 @@ pub fn extract_capture_value(
 }
 
 /// Evaluate a single compiled assertion deterministically against an `Observation`.
-pub fn evaluate_assertion(obs: &Observation, assertion: &CompiledAssertion) -> AssertionOutcome {
+///
+/// Fails when the expected value references a variable that is not bound.
+pub fn evaluate_assertion(
+    obs: &Observation,
+    assertion: &CompiledAssertion,
+    variables: &BTreeMap<String, SpecValue>,
+) -> Result<AssertionOutcome, TransportError> {
     let resolved = resolve_selector(obs, &assertion.selector);
     build_assertion_outcome(
         &assertion.id,
         assertion.selector.region_name(),
         assertion.selector.display_path(),
         (&assertion.op, resolved),
+        variables,
     )
 }
 
@@ -105,14 +115,32 @@ pub(crate) fn evaluate_effect_assertion(
     effect_name: &str,
     snapshot: &SpecValue,
     assertion: &CompiledEffectAssertion,
-) -> AssertionOutcome {
+    variables: &BTreeMap<String, SpecValue>,
+) -> Result<AssertionOutcome, TransportError> {
     let resolved = assertion.path.resolve(snapshot);
     build_assertion_outcome(
         &assertion.id,
         "effects",
         format!("{effect_name}:{}", assertion.path.as_str()),
         (&assertion.op, resolved),
+        variables,
     )
+}
+
+/// Literal expected values come from the Spec and are never redacted. Captured values
+/// follow the same rules as actual values (§12.2).
+pub(crate) fn expected_evidence(
+    op: &AssertionOp,
+    expected: Option<&SpecValue>,
+    redact: bool,
+    secret_values: &[String],
+) -> Option<TypedValueEvidence> {
+    let value = Some(expected?);
+    Some(if op.templates().iter().any(ValueTemplate::contains_ref) {
+        TypedValueEvidence::from_optional_value(value, redact, secret_values)
+    } else {
+        TypedValueEvidence::from_optional_value(value, false, &[])
+    })
 }
 
 fn build_assertion_outcome(
@@ -120,22 +148,26 @@ fn build_assertion_outcome(
     region: &str,
     display_path: String,
     target: (&AssertionOp, Resolved<'_>),
-) -> AssertionOutcome {
+    variables: &BTreeMap<String, SpecValue>,
+) -> Result<AssertionOutcome, TransportError> {
     let (op, resolved) = target;
+    let values = op
+        .templates()
+        .iter()
+        .map(|tpl| resolve_value_template(tpl, variables))
+        .collect::<Result<Vec<_>, _>>()?;
     let passed = match (op, &resolved) {
         (AssertionOp::Exists, Resolved::Present(_)) => true,
         (AssertionOp::Exists, Resolved::Missing) => false,
         (AssertionOp::NotExists, Resolved::Missing) => true,
         (AssertionOp::NotExists, Resolved::Present(_)) => false,
-        (AssertionOp::Eq(exp), Resolved::Present(act)) => act.as_ref() == exp,
+        (AssertionOp::Eq(_), Resolved::Present(act)) => *act.as_ref() == values[0],
         (AssertionOp::Eq(_), Resolved::Missing) => false,
-        (AssertionOp::Neq(exp), Resolved::Present(act)) => act.as_ref() != exp,
+        (AssertionOp::Neq(_), Resolved::Present(act)) => *act.as_ref() != values[0],
         (AssertionOp::Neq(_), Resolved::Missing) => false,
-        (AssertionOp::OneOf(candidates), Resolved::Present(act)) => {
-            candidates.iter().any(|c| c == act.as_ref())
-        }
+        (AssertionOp::OneOf(_), Resolved::Present(act)) => values.contains(act.as_ref()),
         (AssertionOp::OneOf(_), Resolved::Missing) => false,
-        (AssertionOp::Contains(exp), Resolved::Present(act)) => match (act.as_ref(), exp) {
+        (AssertionOp::Contains(_), Resolved::Present(act)) => match (act.as_ref(), &values[0]) {
             (SpecValue::String(haystack), SpecValue::String(needle)) => haystack.contains(needle),
             (SpecValue::Array(items), needle) => items.iter().any(|item| item == needle),
             _ => false,
@@ -178,7 +210,12 @@ fn build_assertion_outcome(
         Resolved::Present(v) => Some(v.into_owned()),
     };
 
-    AssertionOutcome {
+    let expected = match op {
+        AssertionOp::OneOf(_) => Some(SpecValue::Array(values)),
+        _ => values.into_iter().next().or_else(|| op.expected_value()),
+    };
+
+    Ok(AssertionOutcome {
         id: id.to_string(),
         passed,
         code: if passed {
@@ -189,7 +226,7 @@ fn build_assertion_outcome(
         region: region.to_string(),
         path: display_path,
         operator: op.name().to_string(),
-        expected: op.expected_value(),
+        expected,
         actual: actual_opt,
-    }
+    })
 }

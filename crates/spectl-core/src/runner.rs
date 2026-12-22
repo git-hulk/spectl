@@ -1,7 +1,9 @@
 use crate::adapter::AdapterDecodeOutcome;
 use crate::adapter::graphql::{decode_graphql_response, prepare_graphql_request};
 use crate::adapter::http::{decode_http_response_with_sse, prepare_http_request};
-use crate::assertion::{Observation, evaluate_assertion, extract_capture_value, resolve_selector};
+use crate::assertion::{
+    Observation, evaluate_assertion, expected_evidence, extract_capture_value, resolve_selector,
+};
 use crate::effect::{
     ActiveEffects, EffectEvalEnv, EffectEvalMutable, StepEffectsOutcome, evaluate_step_effects,
     start_effect_sinks, stop_effect_sinks,
@@ -918,7 +920,7 @@ async fn execute_single_step(
                 let should_retry = attempt < max_attempts
                     && !options.cancel_flag.load(Ordering::SeqCst)
                     && retry_policy.is_some_and(|p| p.retry_on_status.contains(&resp.status))
-                    && !status_expectations_satisfied(step, resp.status);
+                    && !status_expectations_satisfied(step, resp.status, variables);
                 if !should_retry {
                     break resp;
                 }
@@ -1081,7 +1083,24 @@ async fn execute_single_step(
     let mut all_passed = true;
 
     for assertion in &step.expect {
-        let outcome = evaluate_assertion(&obs, assertion);
+        let outcome = match evaluate_assertion(&obs, assertion, variables) {
+            Ok(outcome) => outcome,
+            Err(te) => {
+                return StepEvidence {
+                    id: step.id.clone(),
+                    phase: step.phase.as_str().to_string(),
+                    status: StepExecutionStatus::Error,
+                    http_status: Some(obs.status),
+                    exit_code: None,
+                    duration: Some(obs.duration),
+                    code: Some(te.code),
+                    message: Some(te.message),
+                    missing_variables: None,
+                    skip_reason: None,
+                    assertions: assertion_evidences,
+                };
+            }
+        };
         if outcome.passed {
             assertion_evidences.push(AssertionEvidence {
                 id: outcome.id,
@@ -1095,13 +1114,14 @@ async fn execute_single_step(
             });
         } else {
             all_passed = false;
-            // v1.1 §12.2: Static `expected` from Spec is NEVER redacted;
             // HTTP `status` actuals are always safe to show; other actuals follow `redact_actual`.
             let safe_unredacted = assertion.selector.is_status();
-            let expected_ev = outcome
-                .expected
-                .as_ref()
-                .map(|exp_val| TypedValueEvidence::from_optional_value(Some(exp_val), false, &[]));
+            let expected_ev = expected_evidence(
+                &assertion.op,
+                outcome.expected.as_ref(),
+                redact_actual,
+                &profile.secret_values,
+            );
             let actual_ev = TypedValueEvidence::from_optional_value(
                 outcome.actual.as_ref(),
                 redact_actual && !safe_unredacted,
@@ -1303,7 +1323,11 @@ fn resolve_step_retry_policy<'a>(
     None
 }
 
-fn status_expectations_satisfied(step: &CompiledStep, status: u16) -> bool {
+fn status_expectations_satisfied(
+    step: &CompiledStep,
+    status: u16,
+    variables: &BTreeMap<String, SpecValue>,
+) -> bool {
     let dummy_obs = Observation {
         status,
         headers: BTreeMap::new(),
@@ -1315,7 +1339,7 @@ fn status_expectations_satisfied(step: &CompiledStep, status: u16) -> bool {
     for assertion in &step.expect {
         if assertion.selector.is_status() {
             saw_status = true;
-            if !evaluate_assertion(&dummy_obs, assertion).passed {
+            if !evaluate_assertion(&dummy_obs, assertion, variables).is_ok_and(|o| o.passed) {
                 return false;
             }
         }

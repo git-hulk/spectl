@@ -2,7 +2,7 @@
 //! probes, and `testify`-style `eventually` convergence polling.
 
 use crate::adapter::http::resolve_value_template;
-use crate::assertion::evaluate_effect_assertion;
+use crate::assertion::{evaluate_effect_assertion, expected_evidence};
 use crate::compiler::is_json_content_type;
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::evidence::{AssertionEvidence, TypedValueEvidence, mask_secrets_and_controls};
@@ -379,7 +379,7 @@ pub(crate) async fn evaluate_step_effects(
 ) -> StepEffectsOutcome {
     let mut any_assertion_failed = false;
 
-    for (e_idx, eff_chk) in step.effects.iter().enumerate() {
+    'effects: for (e_idx, eff_chk) in step.effects.iter().enumerate() {
         if env.cancel_flag.load(Ordering::SeqCst) {
             return StepEffectsOutcome::Error(
                 DiagnosticCode::Cancelled,
@@ -481,8 +481,16 @@ pub(crate) async fn evaluate_step_effects(
                     let mut tick_evidences = Vec::with_capacity(eff_chk.expect.len());
                     let mut tick_passed = true;
                     for assertion in &eff_chk.expect {
-                        let outcome =
-                            evaluate_effect_assertion(&eff_chk.effect, &snapshot, assertion);
+                        let outcome = match evaluate_effect_assertion(
+                            &eff_chk.effect,
+                            &snapshot,
+                            assertion,
+                            state.variables,
+                        ) {
+                            Ok(outcome) => outcome,
+                            Err(_) if any_assertion_failed => continue 'effects,
+                            Err(te) => return StepEffectsOutcome::Error(te.code, te.message),
+                        };
                         if outcome.passed {
                             tick_evidences.push(AssertionEvidence {
                                 id: outcome.id,
@@ -496,9 +504,12 @@ pub(crate) async fn evaluate_step_effects(
                             });
                         } else {
                             tick_passed = false;
-                            let expected_ev = outcome.expected.as_ref().map(|exp_val| {
-                                TypedValueEvidence::from_optional_value(Some(exp_val), false, &[])
-                            });
+                            let expected_ev = expected_evidence(
+                                &assertion.op,
+                                outcome.expected.as_ref(),
+                                env.redact_actual,
+                                &env.profile.secret_values,
+                            );
                             let actual_ev = TypedValueEvidence::from_optional_value(
                                 outcome.actual.as_ref(),
                                 env.redact_actual,

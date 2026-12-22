@@ -219,7 +219,7 @@ steps:
   - At least one of `expect`, `capture`, or `diff` must be present (`SCHEMA_ERROR`).
 - **Static compiler & digest invariants**:
   - `eventually` requires non-empty `expect` on the same effect item and `interval <= timeout` (`SCHEMA_ERROR`).
-  - `params` `{$ref: var}` may reference variables captured in earlier steps, in the current step's primary `step.capture`, or in earlier `effects[0..i].capture` items on the same step (`INVALID_REFERENCE` otherwise).
+  - `{$ref: var}` in `params` and `expect[*].value` may reference variables captured in earlier steps, in the current step's primary `step.capture`, or in earlier `effects[0..i].capture` items on the same step (`INVALID_REFERENCE` otherwise).
   - Explicit assertion `id`s across `step.expect` and all `step.effects[*].expect` share one per-step uniqueness set (`DUPLICATE_ID`).
   - In `spectl diff`, a selected `Scenario` satisfies the non-vacuous projection requirement if at least one business step declares non-empty `step.diff` OR non-empty `step.effects[*].diff`.
   - `scenario_to_normalized_spec_value` omits `"effects"` when `step.effects` is empty, preserving existing `specDigest` hashes byte-for-byte.

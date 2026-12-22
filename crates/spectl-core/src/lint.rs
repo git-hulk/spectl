@@ -325,6 +325,13 @@ pub fn lint_project(config_path: &Path) -> Result<LintReport, Vec<Diagnostic>> {
                     }
                 }
             }
+
+            let effect_ops = step.effects.iter().flat_map(|e| &e.expect).map(|a| &a.op);
+            for op in step.expect.iter().map(|a| &a.op).chain(effect_ops) {
+                for tpl in op.templates() {
+                    collect_template_refs(tpl, &mut referenced_vars);
+                }
+            }
         }
 
         for step in scen.setup.iter().chain(scen.steps.iter()) {

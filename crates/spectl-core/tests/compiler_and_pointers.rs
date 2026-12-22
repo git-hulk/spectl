@@ -171,6 +171,36 @@ teardown:
     );
 }
 
+#[test]
+fn rejects_invalid_references_in_expected_values() {
+    for expect in [
+        "body: [{path: $.id, op: neq, value: {$ref: missing_id}}]",
+        "body: [{path: $.id, op: neq, value: {$ref: own_id}}]",
+        "headers: [{name: etag, op: one_of, value: [{$ref: missing_id}]}]",
+        "body: [{path: $.id, op: eq, value: {$ref: first_id, extra: 1}}]",
+        "body: [{path: $.count, op: gt, value: {$ref: first_id}}]",
+    ] {
+        let yaml = format!(
+            r#"
+apiVersion: spectl/v1alpha1
+kind: Scenario
+metadata: {{id: orders.expected_ref, title: T, owner: O}}
+rule: R
+steps:
+  - id: s1
+    request: {{method: GET, path: [orders]}}
+    expect: {{status: 200}}
+    capture: {{first_id: $.id}}
+  - id: s2
+    request: {{method: GET, path: [orders]}}
+    expect: {{status: 200, {expect}}}
+    capture: {{own_id: $.id}}
+"#
+        );
+        assert!(!parse_and_compile_err(&yaml).is_empty(), "{expect}");
+    }
+}
+
 /// A05: Missing service or auth in selected profile; missing credential env -> INVALID before any selected request.
 #[test]
 fn a05_missing_target_actor_or_env_fails_preflight() {

@@ -208,9 +208,19 @@ fn check_raw_scenario_specific_codes(
                     check_malformed_ref_in_value(ev, display_file, spec_id, step_id, diags);
                 }
             }
+            let mut assertions = Vec::new();
+            if let Some(expect) = step_obj.get("expect").and_then(SpecValue::as_object) {
+                for region in ["status", "headers", "body"] {
+                    match expect.get(region) {
+                        Some(SpecValue::Array(items)) => assertions.extend(items),
+                        Some(single) => assertions.push(single),
+                        None => {}
+                    }
+                }
+            }
             if let Some(eff_arr) = step_obj.get("effects").and_then(SpecValue::as_array) {
-                for eff_v in eff_arr {
-                    if let Some(params_v) = eff_v.as_object().and_then(|o| o.get("params")) {
+                for eff_obj in eff_arr.iter().filter_map(SpecValue::as_object) {
+                    if let Some(params_v) = eff_obj.get("params") {
                         check_malformed_ref_in_value(
                             params_v,
                             display_file,
@@ -219,7 +229,16 @@ fn check_raw_scenario_specific_codes(
                             diags,
                         );
                     }
+                    if let Some(items) = eff_obj.get("expect").and_then(SpecValue::as_array) {
+                        assertions.extend(items);
+                    }
                 }
+            }
+            for value in assertions
+                .into_iter()
+                .filter_map(|a| a.as_object()?.get("value"))
+            {
+                check_malformed_ref_in_value(value, display_file, spec_id, step_id, diags);
             }
         }
     }
@@ -359,32 +378,6 @@ fn compile_step(
         StepOperation::Script(scr)
     };
 
-    for var in &referenced_vars {
-        if !declared_captures.contains(var) {
-            diags.push(
-                Diagnostic::new(
-                    DiagnosticCode::InvalidReference,
-                    format!("step '{step_id}' references variable '{var}' before it is captured"),
-                )
-                .with_file(display_file)
-                .with_spec(spec_id)
-                .with_step(&step_id),
-            );
-        } else if phase == StepPhase::Teardown && !requires.contains(var) {
-            diags.push(
-                Diagnostic::new(
-                    DiagnosticCode::InvalidReference,
-                    format!(
-                        "teardown step '{step_id}' uses variable '{var}' without listing it in 'requires'"
-                    ),
-                )
-                .with_file(display_file)
-                .with_spec(spec_id)
-                .with_step(&step_id),
-            );
-        }
-    }
-
     let mut expect = Vec::new();
     let mut seen_assert_ids = BTreeSet::new();
     let mut effect_explicit_ids: Vec<Vec<Option<String>>> = Vec::new();
@@ -467,7 +460,7 @@ fn compile_step(
                     expect.push(CompiledAssertion {
                         id: a_id,
                         selector: ObservationSelector::Status,
-                        op: AssertionOp::Eq(v),
+                        op: AssertionOp::Eq(ValueTemplate::Literal(v)),
                     });
                 } else {
                     diags.push(
@@ -494,6 +487,7 @@ fn compile_step(
                     &step_id,
                     &mut has_valid_status_gate,
                     &mut expect,
+                    &mut referenced_vars,
                     diags,
                 );
             }
@@ -516,6 +510,7 @@ fn compile_step(
                         &step_id,
                         &mut has_valid_status_gate,
                         &mut expect,
+                        &mut referenced_vars,
                         diags,
                     );
                 }
@@ -588,7 +583,7 @@ fn compile_step(
                 );
                 continue;
             }
-            match compile_assertion_op(op_str, h_obj.get("value")) {
+            match compile_assertion_op(op_str, h_obj.get("value"), &mut referenced_vars) {
                 Ok(compiled_op) => {
                     expect.push(CompiledAssertion {
                         id: a_id,
@@ -645,7 +640,7 @@ fn compile_step(
                 }
             };
             let op_str = b_obj["op"].as_str().expect("validated op");
-            match compile_assertion_op(op_str, b_obj.get("value")) {
+            match compile_assertion_op(op_str, b_obj.get("value"), &mut referenced_vars) {
                 Ok(compiled_op) => {
                     expect.push(CompiledAssertion {
                         id: a_id,
@@ -707,6 +702,32 @@ fn compile_step(
                     }
                 }
             }
+        }
+    }
+
+    for var in &referenced_vars {
+        if !declared_captures.contains(var) {
+            diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::InvalidReference,
+                    format!("step '{step_id}' references variable '{var}' before it is captured"),
+                )
+                .with_file(display_file)
+                .with_spec(spec_id)
+                .with_step(&step_id),
+            );
+        } else if phase == StepPhase::Teardown && !requires.contains(var) {
+            diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::InvalidReference,
+                    format!(
+                        "teardown step '{step_id}' uses variable '{var}' without listing it in 'requires'"
+                    ),
+                )
+                .with_file(display_file)
+                .with_spec(spec_id)
+                .with_step(&step_id),
+            );
         }
     }
 
@@ -1137,10 +1158,11 @@ fn compile_status_assertion_item(
     step_id: &str,
     has_valid_status_gate: &mut bool,
     expect: &mut Vec<CompiledAssertion>,
+    referenced_vars: &mut Vec<String>,
     diags: &mut Vec<Diagnostic>,
 ) {
     let op_str = a_obj["op"].as_str().expect("validated op");
-    let compiled_op = match compile_assertion_op(op_str, a_obj.get("value")) {
+    let compiled_op = match compile_assertion_op(op_str, a_obj.get("value"), referenced_vars) {
         Ok(op) => op,
         Err(msg) => {
             diags.push(
@@ -1155,7 +1177,7 @@ fn compile_status_assertion_item(
     };
     match &compiled_op {
         AssertionOp::Eq(v) => {
-            if is_valid_http_status_value(v) {
+            if is_valid_http_status_template(v) {
                 *has_valid_status_gate = true;
             } else {
                 diags.push(
@@ -1171,7 +1193,7 @@ fn compile_status_assertion_item(
             }
         }
         AssertionOp::OneOf(items) => {
-            if !items.is_empty() && items.iter().all(is_valid_http_status_value) {
+            if !items.is_empty() && items.iter().all(is_valid_http_status_template) {
                 *has_valid_status_gate = true;
             } else {
                 diags.push(
@@ -1240,7 +1262,15 @@ fn is_valid_http_status_value(v: &SpecValue) -> bool {
         .is_some_and(|code| (100..=599).contains(&code))
 }
 
-fn compile_assertion_op(op_str: &str, val_opt: Option<&SpecValue>) -> Result<AssertionOp, String> {
+fn is_valid_http_status_template(tpl: &ValueTemplate) -> bool {
+    matches!(tpl, ValueTemplate::Literal(v) if is_valid_http_status_value(v))
+}
+
+fn compile_assertion_op(
+    op_str: &str,
+    val_opt: Option<&SpecValue>,
+    referenced_vars: &mut Vec<String>,
+) -> Result<AssertionOp, String> {
     match op_str {
         "exists" => {
             if val_opt.is_some() {
@@ -1256,16 +1286,15 @@ fn compile_assertion_op(op_str: &str, val_opt: Option<&SpecValue>) -> Result<Ass
                 Ok(AssertionOp::NotExists)
             }
         }
-        "eq" => Ok(AssertionOp::Eq(
-            val_opt
-                .ok_or_else(|| "'eq' assertion requires 'value'".to_string())?
-                .clone(),
-        )),
-        "neq" => Ok(AssertionOp::Neq(
-            val_opt
-                .ok_or_else(|| "'neq' assertion requires 'value'".to_string())?
-                .clone(),
-        )),
+        "eq" | "neq" | "contains" => {
+            let v = val_opt.ok_or_else(|| format!("'{op_str}' assertion requires 'value'"))?;
+            let tpl = compile_value_template(v, referenced_vars);
+            Ok(match op_str {
+                "eq" => AssertionOp::Eq(tpl),
+                "neq" => AssertionOp::Neq(tpl),
+                _ => AssertionOp::Contains(tpl),
+            })
+        }
         "one_of" => {
             let v = val_opt.ok_or_else(|| "'one_of' assertion requires 'value'".to_string())?;
             let Some(arr) = v.as_array() else {
@@ -1274,13 +1303,12 @@ fn compile_assertion_op(op_str: &str, val_opt: Option<&SpecValue>) -> Result<Ass
             if arr.is_empty() {
                 return Err("'one_of' assertion expected array must not be empty".to_string());
             }
-            Ok(AssertionOp::OneOf(arr.to_vec()))
+            Ok(AssertionOp::OneOf(
+                arr.iter()
+                    .map(|v| compile_value_template(v, referenced_vars))
+                    .collect(),
+            ))
         }
-        "contains" => Ok(AssertionOp::Contains(
-            val_opt
-                .ok_or_else(|| "'contains' assertion requires 'value'".to_string())?
-                .clone(),
-        )),
         "length" => {
             let v = val_opt.ok_or_else(|| "'length' assertion requires 'value'".to_string())?;
             let Some(num) = v.as_number() else {
@@ -1699,23 +1727,6 @@ fn compile_step_effects(
                 map
             });
 
-        for var in &eff_refs {
-            if !ctx.declared_captures.contains(var) {
-                diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::InvalidReference,
-                        format!(
-                            "effect '{effect}' in step '{}' references variable '{var}' before it is captured",
-                            ctx.step_id
-                        ),
-                    )
-                    .with_file(ctx.display_file)
-                    .with_spec(ctx.spec_id)
-                    .with_step(ctx.step_id),
-                );
-            }
-        }
-
         let mut eventually = None;
         if let Some(ev_obj) = eff_obj.get("eventually").and_then(SpecValue::as_object) {
             if !has_expect {
@@ -1804,7 +1815,7 @@ fn compile_step_effects(
                     }
                 };
                 let op_str = b_obj["op"].as_str().expect("validated op");
-                match compile_assertion_op(op_str, b_obj.get("value")) {
+                match compile_assertion_op(op_str, b_obj.get("value"), &mut eff_refs) {
                     Ok(compiled_op) => {
                         expect.push(CompiledEffectAssertion {
                             id: a_id,
@@ -1822,6 +1833,23 @@ fn compile_step_effects(
                         );
                     }
                 }
+            }
+        }
+
+        for var in &eff_refs {
+            if !ctx.declared_captures.contains(var) {
+                diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::InvalidReference,
+                        format!(
+                            "effect '{effect}' in step '{}' references variable '{var}' before it is captured",
+                            ctx.step_id
+                        ),
+                    )
+                    .with_file(ctx.display_file)
+                    .with_spec(ctx.spec_id)
+                    .with_step(ctx.step_id),
+                );
             }
         }
 

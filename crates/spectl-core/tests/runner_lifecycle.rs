@@ -440,6 +440,92 @@ teardown:
     );
 }
 
+/// A forbidden result must fail when it is compared with a captured value.
+#[tokio::test]
+async fn negative_checks_detect_equal_captures() {
+    let app = Router::new().route("/item", get(async || Json(json!({"id": "item-1"}))));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("specs")).unwrap();
+    fs::write(
+        tmp.path().join("spectl.config.yaml"),
+        format!(
+            r#"
+apiVersion: spectl/v1alpha1
+kind: Config
+name: negative
+profiles:
+  local:
+    services:
+      api: {{type: HTTP, baseUrl: "http://{addr}"}}
+"#
+        ),
+    )
+    .unwrap();
+    let write_spec = |name: &str, steps: &str| {
+        fs::write(
+            tmp.path().join(format!("specs/{name}.yaml")),
+            format!(
+                "apiVersion: spectl/v1alpha1\nkind: Scenario\nmetadata: {{id: neg.{name}, title: T, owner: qa}}\nrule: R\nsteps:\n{steps}"
+            ),
+        )
+        .unwrap();
+    };
+    for op in ["eq", "neq"] {
+        write_spec(
+            op,
+            &format!(
+                r#"
+  - id: first
+    request: {{method: GET, path: [item]}}
+    expect: {{status: 200}}
+    capture: {{item_id: $.id}}
+  - id: second
+    request: {{method: GET, path: [item]}}
+    expect:
+      status: 200
+      body: [{{id: compare, path: $.id, op: {op}, value: {{$ref: item_id}}}}]
+"#
+            ),
+        );
+    }
+
+    let proj = load_and_compile_project(&tmp.path().join("spectl.config.yaml")).unwrap();
+    let selected: Vec<_> = proj.scenarios.iter().collect();
+    let resolved =
+        resolve_profile_for_scenarios(&proj.config, "local", &selected, |_| None).unwrap();
+    let report = run_suite(
+        &selected,
+        &resolved,
+        &proj.config.defaults,
+        &proj.ledger,
+        None,
+        &RunOptions::default(),
+    )
+    .await;
+    let by_id: BTreeMap<_, _> = report
+        .scenarios
+        .iter()
+        .map(|s| (s.spec_id.as_str(), s))
+        .collect();
+    for (id, expected) in [
+        ("neg.eq", GateScenarioStatus::Pass),
+        ("neg.neq", GateScenarioStatus::Fail),
+    ] {
+        assert_eq!(by_id[id].status, expected, "{id}: {:?}", by_id[id].steps);
+    }
+    let compared = &by_id["neg.neq"].steps.as_ref().unwrap()[1].assertions;
+    let expected = compared
+        .iter()
+        .find(|a| a.id == "compare")
+        .and_then(|a| a.expected.as_ref())
+        .unwrap();
+    assert_eq!((expected.redacted, &expected.value), (Some(true), &None));
+}
+
 /// A39, A40, A46 & repeatability: Secret redaction, symlink escape & deep/oversized input rejection,
 /// and optional profile `reset` hook across 10 runs.
 #[tokio::test]
