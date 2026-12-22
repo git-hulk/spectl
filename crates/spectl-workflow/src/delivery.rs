@@ -29,6 +29,19 @@ pub fn head(root: &Path) -> Result<String> {
     git(root, &["rev-parse", "--verify", "HEAD"]).context("The repository needs an initial commit.")
 }
 
+pub(crate) fn main_branch(root: &Path) -> Result<&'static str> {
+    [
+        "refs/remotes/origin/HEAD",
+        "refs/heads/main",
+        "refs/remotes/origin/main",
+        "refs/heads/master",
+        "refs/remotes/origin/master",
+    ]
+    .into_iter()
+    .find(|reference| git(root, &["rev-parse", "--verify", reference]).is_ok())
+    .context("Cannot find the main branch. Set origin/HEAD or check out main or master.")
+}
+
 pub fn clean(root: &Path) -> Result<bool> {
     Ok(git(root, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty())
 }

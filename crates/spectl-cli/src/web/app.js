@@ -170,7 +170,7 @@ function makeLanes() {
   const stages = task.stages
   // A guardrail could previously end a run before its active shard was marked rejected.
   const unfinished = task.shards.filter((s) => s.state === 'RUNNING' || s.state === 'REJECTED')
-  const implementation = stages.find((s) => s.kind === 'implement')
+  const shardStage = stages.find((s) => s.kind === 'implement') || stages.find((s) => s.kind === 'review')
   const stageByName = (name) => stages.find((s) => s.name === name)
   function add(stage, role, column, name, shard) {
     const pieces = []
@@ -271,11 +271,11 @@ function makeLanes() {
     }
     col = rows.length ? rows.at(-1).column + 1 : col
   }
-  if (implementation) {
-    if (!task.shards.length) add(implementation, { name: 'Awaiting plan' }, col, 'Shards')
+  if (shardStage) {
+    if (!task.shards.length) add(shardStage, { name: 'Awaiting plan' }, col, 'Shards')
     for (const shard of task.shards) {
       const plan = task.trace.shards.find((s) => s.id === shard.id)
-      add(implementation, { name: shard.role }, col + shard.wave - 1, plan?.title || shard.id, shard)
+      add(shardStage, { name: shard.role }, col + shard.wave - 1, plan?.title || shard.id, shard)
     }
     col = rows.at(-1).column + 1
   }
@@ -388,7 +388,8 @@ function timeline() {
       </button></div>`
   }
   function lane(l) {
-    const name = `<span class="name"><span><b>${l.stageLabel}</b><small>${agent(l.stage, l.role, true) || esc(l.role)}</small></span></span>${badge(...l.status)}`
+    const detail = l.stage.kind === 'review' ? esc(task.branch) : agent(l.stage, l.role, true) || esc(l.role)
+    const name = `<span class="name"><span><b>${l.stageLabel}</b><small>${detail}</small></span></span>${badge(...l.status)}`
     const label = l.last
       ? button('pick-' + l.last.key, name, '', 'identity')
       : `<div class="identity">${name}</div>`
@@ -721,11 +722,11 @@ function review() {
     <div id="inspector" aria-live="polite">
       <div class="between proof-header"><div class="group"><h2>${l.name}</h2>${roundStatus(l, p)}
         ${p.round !== l.last.round ? '<small>Past round</small>' : ''}</div>${roundButtons(l, p)}</div>
-      <div class="review-info">
+      ${l.stage.kind === 'review' ? '' : `<div class="review-info">
         <div class="group"><span class="role">${icon('code')} Implementation · ${esc(l.role)} ${agent(l.stage, l.role)}</span>
           ${checks ? `<div class="mini">${icon('flask')} ${output(checks)}</div>` : ''}</div>
         ${!files.size && r?.implementSummary ? output(r.implementSummary) : ''}
-      </div>
+      </div>`}
       ${[...files].map(([file, findings]) => reviewFile(file, findings)).join('')}
       ${notes.join('')}${other.map((s) => `<div class="note">${output(s)}</div>`).join('')}
       <div class="review-end"><div class="group">${button('tab0', 'Back to graph', 'tree', 'link') + button('tab1', 'Show in timeline', 'timeline', 'link')}</div>

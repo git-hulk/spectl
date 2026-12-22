@@ -285,14 +285,19 @@ impl StatusStore {
         initial: WorkflowStatus,
     ) -> Result<Self, WorkflowDiagnostic> {
         let mut status = initial;
+        let has_implementation = workflow
+            .stages
+            .iter()
+            .any(|s| s.kind == StageKind::Implement);
         status.stages = workflow
             .stages
             .iter()
             .map(|st| {
-                let max_r = if matches!(
-                    st.kind,
-                    StageKind::Implement | StageKind::Verify | StageKind::Review
-                ) {
+                let max_r = if has_implementation
+                    && matches!(
+                        st.kind,
+                        StageKind::Implement | StageKind::Verify | StageKind::Review
+                    ) {
                     default_max_rounds
                 } else {
                     1

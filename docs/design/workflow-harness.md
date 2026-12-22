@@ -35,8 +35,8 @@ Building this deterministic control plane into `spectl` lets projects in any lan
 | Decision | Choice | Falsifiable rationale (when another choice wins) |
 | --- | --- | --- |
 | Crate boundary & zero LLM SDK dependency | Place all orchestration logic in a new `crates/spectl-workflow` crate; keep `crates/spectl-core` completely unaware of agent concepts; invoke local `claude`, `codex`, or `custom` commands via OS subprocesses (`stdin` prompt/payload -> JSON Schema-validated `stdout`) | Keeps `spectl-core` small and pure, avoids handling LLM API keys inside `spectl`, and lets teams cross-check work across heterogeneous models per role (e.g., `claude` for `@orchestrator` / `@reviewer` and `codex` for `@implementer`). Built-in HTTP SDKs would only win in environments where no local agent CLI can be installed (and even there, a 20-line wrapper script with `runtime: custom` covers it). |
-| Standalone `workflows.yaml` (decoupled from `spectl.config.yaml`) | Store workflow definitions in a standalone **`workflows.yaml`** (`apiVersion: spectl/v1alpha1`, `kind: Workflows`), initialized by default with `feature` and `fixes` workflows; make zero schema changes to `spectl.config.yaml`, loading it on demand only when a `verify` stage declares `profile` | Preserves separation of concerns (API contract environment config vs. engineering team agent orchestration), allows pure library/frontend/CLI repositories without HTTP APIs to run `spectl workflow` without creating `spectl.config.yaml`, and supports distinct full-cycle (`feature`) versus bug-fix (`fixes`) flows in the same repository. |
-| Top-level shared `roles` pool + stage composition (`roles` / `mode` / `requires`) | Declare a reusable top-level **`roles`** pool in `workflows.yaml`; reference roles inside workflow stages (`research`, `design`, `implement`, `verify`, `review`) via an ordered **`roles: [roleA, roleB]`** list (also accepting `- {"roleA": {...}}` for stage-local overrides or inline roles), control concurrency with **`mode: parallel \| sequential`**, and form a stage DAG with **`requires: [...]`** | Shares role configurations across `feature`, `fixes`, and custom workflows with zero copy-paste while keeping each workflow definition to roughly a dozen lines whose stage flow is obvious at a glance; each stage applies its own worktree checks. |
+| Standalone `workflows.yaml` (decoupled from `spectl.config.yaml`) | Store workflow definitions in a standalone **`workflows.yaml`** (`apiVersion: spectl/v1alpha1`, `kind: Workflows`), initialized with `feature`, `fixes`, and `code-review` workflows; make zero schema changes to `spectl.config.yaml`, loading it on demand only when a `verify` stage declares `profile` | Preserves separation of concerns (API contract environment config vs. engineering team agent orchestration), allows pure library/frontend/CLI repositories without HTTP APIs to run `spectl workflow` without creating `spectl.config.yaml`, and supports feature development, bug fixes, and standalone code review in the same repository. |
+| Top-level shared `roles` pool + stage composition (`roles` / `mode` / `requires`) | Declare a reusable top-level **`roles`** pool in `workflows.yaml`; reference roles inside workflow stages (`research`, `design`, `implement`, `verify`, `review`) via an ordered **`roles: [roleA, roleB]`** list (also accepting `- {"roleA": {...}}` for stage-local overrides or inline roles), control concurrency with **`mode: parallel \| sequential`**, and form a stage DAG with **`requires: [...]`** | Shares role configurations across `feature`, `fixes`, `code-review`, and custom workflows with zero copy-paste while keeping each workflow definition to roughly a dozen lines whose stage flow is obvious at a glance; each stage applies its own worktree checks. |
 | CLI and local workbench | Expose `init`, `list`, `run`, `status`, `web` and `runtime list`. Persist task progress in one SQLite database per checkout. | CLI and browser share the same engine, run IDs and review history. |
 | `requires` stage DAG + targeted rework | Schedule stages under a `workflow` in topological order over an acyclic `requires` graph (e.g., if both `verify` and `review` declare `requires: ["implement"]`, they run concurrently after implementation; if `review` declares `requires: ["verify"]`, deterministic verification gates AI review); when `verify` or `review` fails, route rework back to the responsible `implement` role by failing file path and re-run downstream dependent stages | A general `requires` DAG lets teams choose freely between token-frugal sequential gating (`implement -> verify -> review`) and low-latency parallel verification and review (`implement -> [verify, review]`) without changing engine code. |
 | Isolated worktrees and delivery | Store temporary worktrees in the per-repository cache. CLI runs apply patches by default or fast-forward with `--commit`. Web runs keep a Git ref for explicit fast-forward approval. | The checkout remains unchanged during execution, failure or review. |
@@ -121,7 +121,7 @@ Neutral grey nodes represent existing `spectl` input sources and the developer's
 
 #### 3.1 Standalone Workflow Configuration Schema (`schemas/v1alpha1/workflows.schema.json`)
 
-`spectl.config.yaml` (`kind: Config`) and `known-failures.yaml` (`kind: Baseline`) remain **100% unchanged**. A new standalone configuration file **`workflows.yaml`** (default path `./workflows.yaml`, overridable via `--workflows <PATH>`) is introduced, and `spectl workflow init` scaffolds both `feature` and `fixes` workflows by default:
+`spectl.config.yaml` (`kind: Config`) and `known-failures.yaml` (`kind: Baseline`) remain **100% unchanged**. A new standalone configuration file **`workflows.yaml`** (default path `./workflows.yaml`, overridable via `--workflows <PATH>`) is introduced, and `spectl workflow init` scaffolds three workflows by default. The following example shows how to customize their roles and checks.
 
 ```yaml
 apiVersion: spectl/v1alpha1
@@ -215,7 +215,17 @@ workflows:
       mode: parallel
       requires: ["verify"]
       roles: [correctness, security]
+
+  code-review:
+    review:
+      mode: parallel
+      requires: []
+      roles: [design, correctness, security]
 ```
+
+When a workflow has a `review` stage and no `implement` stage, the reviewers run once on the committed branch diff (`git diff <main-branch>...HEAD`). This includes changes since the merge base and excludes uncommitted edits and changes made only on the main branch. The runner checks local Git refs in order (`origin/HEAD`, `main`, `origin/main`, `master`, `origin/master`) without fetching. A missing base or empty diff stops the run before any reviewer starts.
+
+The goal sets the review focus. The CLI and workbench show findings for a single `branch` shard. Rejection or a P0–P2 finding fails the run immediately after review. P3 suggestions are advisory. There is no rework or patch to land.
 
 Field constraints and static/runtime semantics:
 
@@ -270,17 +280,18 @@ Add three Draft 2020-12 JSON Schemas under `schemas/v1alpha1/`:
 Add a top-level `spectl workflow` subcommand group in `spectl-cli` ([cli.rs](../../crates/spectl-cli/src/cli.rs)) sharing `--workflows <PATH>` (default `./workflows.yaml`):
 
 ```bash
-spectl workflow init                                      # Detect repo stack and scaffold default workflows.yaml (feature / fixes)
+spectl workflow init                                      # Detect repo stack and scaffold workflows.yaml (feature / fixes / code-review)
 spectl workflow list                                      # Validate offline and list available workflows with stage & role topology
 spectl workflow run --type "feature" --goal "..."         # Run the selected workflow through verification, review, and landing
+spectl workflow run --type code-review --goal "Check error handling on this branch"
 spectl workflow status                                    # Inspect live stage, role, and round status of the active or latest run
 spectl workflow runtime list                              # Detect local agent runtimes, versions, and authentication status
 ```
 
 | Command | Flags | Behavior |
 | --- | --- | --- |
-| `spectl workflow init` | `[--force]` | Auto-detect repository stack (`Cargo.toml`, `go.mod`, `package.json`, `pyproject.toml`, `Makefile`, plus optional `spectl.config.yaml`) and generate a `workflows.yaml` containing default `feature` and `fixes` workflows in the current directory (refusing to overwrite an existing file unless `--force` is set). |
-| `spectl workflow list` | `[--format console\|json]` | Validate `workflows.yaml` schema, `roles` references, and acyclic stage `requires` topology completely offline, then print declared workflows (e.g., `feature` [default], `fixes`) and their stage graphs in deterministic order. |
+| `spectl workflow init` | `[--force]` | Auto-detect repository stack (`Cargo.toml`, `go.mod`, `package.json`, `pyproject.toml`, `Makefile`, plus optional `spectl.config.yaml`) and generate a `workflows.yaml` containing `feature` (default), `fixes`, and `code-review` in the current directory (refusing to overwrite an existing file unless `--force` is set). |
+| `spectl workflow list` | `[--format console\|json]` | Validate `workflows.yaml` schema, `roles` references, and acyclic stage `requires` topology completely offline, then print declared workflows (e.g., `code-review`, `feature` [default], `fixes`) and their stage graphs in deterministic order. |
 | `spectl workflow run` | `[--type <NAME>] --goal <TEXT> [--commit] [--format console\|json] [--output <PATH>]` | Execute the workflow selected by `--type` (defaulting to `defaultWorkflow`): freeze `BaselineManifest`, advance the stage DAG, isolate external `git worktree`s and dynamic ports, run bounded rework loops, run full integrated verification, land changes into the main working tree, and update the shared SQLite snapshot throughout execution. |
 | `spectl workflow web` | `[--port <PORT>]` | Serve the local [workflow workbench](workflow-web.md) with the same task history as the CLI. |
 | `spectl workflow status` | `[--id <RUN_ID>] [--format console\|json]` | Read-only inspection of the currently running (or most recently completed) workflow for the repository: displays current stage, parallel role progress and active round (e.g., `implement.backend: round 2/3`), verification/review verdicts, and elapsed time; exits `4` with an informational message if no run record exists. |
@@ -325,7 +336,7 @@ Exit codes align strictly with `spectl_core::error::ExitCode`:
 ### 6. Implementation milestones
 
 1. **Milestone 1 — `workflows.yaml` compiler validation, `init`, and `list`**:
-   Create `crates/spectl-workflow`, implement `workflows.schema.json` validation, `roles` resolution, and acyclic stage `requires` DAG topological sorting, plus stack-detecting `spectl workflow init` (`feature` / `fixes` scaffolding) and offline `spectl workflow list`.
+   Create `crates/spectl-workflow`, implement `workflows.schema.json` validation, `roles` resolution, and acyclic stage `requires` DAG topological sorting, plus stack-detecting `spectl workflow init` (`feature` / `fixes` / `code-review` scaffolding) and offline `spectl workflow list`.
 2. **Milestone 2 — Sandbox guardrails and deterministic `verify` kernel**:
    Implement `FlowPlan` path-disjointness checks, `BaselineManifest` (`specDigest` + protected file hash freezing), out-of-tree `git worktree` management, `shardEnv` free-port leasing, combined white-box `checks` + `spectl-core` black-box verification, and non-destructive main-tree landing inside `spectl-workflow`.
 3. **Milestone 3 — Multi-role agent process scheduling, `spectl workflow run`, and `status`**:

@@ -465,6 +465,17 @@ fn render_workflow_status_console(status: &WorkflowStatus) -> String {
                 sh.max_rounds,
                 sha_note
             );
+            for round in &sh.rounds {
+                if round.implement_summary.is_none() {
+                    for finding in round
+                        .blocking_findings
+                        .iter()
+                        .chain(&round.advisory_findings)
+                    {
+                        let _ = writeln!(out, "    {}", mask_secrets_and_controls(finding, &[]));
+                    }
+                }
+            }
         }
     }
 

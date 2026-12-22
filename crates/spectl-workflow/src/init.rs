@@ -12,7 +12,7 @@ struct DetectedStack {
     spectl_profile: Option<String>,
 }
 
-/// Auto-detect repository stack and scaffold a default `workflows.yaml` containing `feature` and `fixes`.
+/// Auto-detect the repository stack and scaffold `feature`, `fixes`, and `code-review`.
 pub fn scaffold_workflows_yaml(project_dir: &Path, config_path: Option<&Path>) -> String {
     let stack = detect_stack(project_dir, config_path);
     render_workflows_yaml(&stack)
@@ -222,6 +222,12 @@ fn render_workflows_yaml(stack: &DetectedStack) -> String {
     let _ = writeln!(out, "      mode: parallel");
     let _ = writeln!(out, "      requires: [\"verify\"]");
     let _ = writeln!(out, "      roles: [correctness, security]");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "  code-review:");
+    let _ = writeln!(out, "    review:");
+    let _ = writeln!(out, "      mode: parallel");
+    let _ = writeln!(out, "      requires: []");
+    let _ = writeln!(out, "      roles: [design, correctness, security]");
 
     out
 }
