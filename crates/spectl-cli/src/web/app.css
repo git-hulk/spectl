@@ -332,6 +332,25 @@ button.vertex:hover{border-color:var(--ink)}
 .turns .ok svg{color:var(--success)}
 .turns .block svg{color:var(--failure)}
 .turns .live svg{color:var(--accent)}
+.round-entry{display:grid;grid-template-columns:96px minmax(0,1fr) minmax(0,1.25fr);gap:12px 20px;padding:17px 0;border-top:1px solid var(--line)}
+.round-entry:first-of-type{margin-top:14px}
+.round-entry:last-child{padding-bottom:0}
+.round-label,.round-checks{display:flex;flex-direction:column;align-items:flex-start;gap:8px}
+.round-label{padding-top:3px}
+.round-label .status,.round-activity .status{font-size:12px}
+.round-activity.context-text{gap:6px;align-content:start;font-size:13px;max-width:100%}
+.round-activity strong{font-size:14px}
+.activity-btn{border-radius:5px;padding:3px 6px;margin:-1px -6px;gap:9px}
+.activity-btn:hover,.activity-btn[aria-pressed=true]{background:var(--soft);box-shadow:inset 0 0 0 1px var(--border)}
+.round-activity time.sub{font-size:12px}
+.round-feedback{grid-column:2/-1;padding:10px 13px;border-left:3px solid var(--failure-border);border-radius:0 5px 5px 0;background:var(--failure-bg)}
+.round-feedback strong{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--failure)}
+.round-feedback pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 0;font:12px/1.6 var(--mono)}
+@media(max-width:980px){
+  .round-entry{grid-template-columns:minmax(0,1fr)}
+  .round-label{flex-direction:row;align-items:center;gap:10px;padding:0}
+  .round-feedback{grid-column:1}
+}
 .runtime-command{display:flex;align-items:flex-start;gap:8px;border-radius:6px;padding:9px 12px;background:var(--soft);margin-bottom:10px}
 .runtime-command svg{margin-top:1px;color:var(--muted)}
 .context-text:has(.runtime-command){width:min(100%,90ch);max-width:100%}

@@ -260,6 +260,42 @@ impl WorktreeSandbox {
         Ok(shard_dir)
     }
 
+    /// Build a single-shard candidate without losing the implementer's test-only index.
+    pub(crate) fn integrate_fix(
+        &self,
+        shard_dir: &Path,
+        shard_id: &str,
+        subject: &str,
+    ) -> Result<String, WorkflowDiagnostic> {
+        let tests = run_git(shard_dir, &["write-tree"], "save staged regression tests")?;
+        let commit = self
+            .commit_shard_changes(shard_dir, shard_id, subject)?
+            .ok_or_else(|| {
+                WorkflowDiagnostic::new(WorkflowDiagnosticCode::WorktreeError, "no fix to verify")
+            })?;
+        // Keep all edits on disk for rework, with just the original tests staged.
+        run_git(
+            shard_dir,
+            &["reset", "--soft", &self.base_git_sha],
+            "restore shard base",
+        )?;
+        run_git(
+            shard_dir,
+            &["read-tree", &tests],
+            "restore staged regression tests",
+        )?;
+        self.integrate_shard(&commit, shard_id)
+    }
+
+    pub(crate) fn discard_fix(&self) -> Result<(), WorkflowDiagnostic> {
+        run_git(
+            &self.integration_dir,
+            &["reset", "--hard", &self.base_git_sha],
+            "discard failed candidate in the isolated integration worktree",
+        )?;
+        Ok(())
+    }
+
     pub fn commit_shard_changes(
         &self,
         shard_dir: &Path,
@@ -470,7 +506,7 @@ fn is_working_tree_dirty(repo_root: &Path) -> Result<bool, WorkflowDiagnostic> {
     Ok(!String::from_utf8_lossy(&out.stdout).trim().is_empty())
 }
 
-fn run_git(cwd: &Path, args: &[&str], context: &str) -> Result<(), WorkflowDiagnostic> {
+fn run_git(cwd: &Path, args: &[&str], context: &str) -> Result<String, WorkflowDiagnostic> {
     let out = Command::new("git")
         .args(args)
         .current_dir(cwd)
@@ -488,5 +524,5 @@ fn run_git(cwd: &Path, args: &[&str], context: &str) -> Result<(), WorkflowDiagn
             format!("failed to {context}: {}", stderr.trim()),
         ));
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }

@@ -72,7 +72,9 @@ sequenceDiagram
         Flow->>Impl: "Mount role skills & implement changes within authorized paths"
         Flow->>Flow: "Verify BaselineManifest (anti-tamper) & ownedPaths ∩ writablePaths (scope check)"
         Flow->>Core: "Run white-box verify.checks + managed service.script + spectl black-box contracts"
-        alt "Guardrail violation or deterministic Verify failed"
+        alt "Guardrail violation or runtime error"
+          Flow-->>User: "Stop the workflow"
+        else "Deterministic Verify failed"
           Flow-->>Impl: "Feed structured failure evidence into next repair round"
         else "Deterministic Verify passed (exit 0)"
           Flow->>Rev: "Spawn fresh read-only @reviewer roles in parallel (git diff + contracts)"
@@ -228,9 +230,11 @@ The Bug Fixer workflow (`fixes`) runs `reproduce → research → implement → 
 
 The researcher receives the reproduction evidence in `context.research` and the implementer receives both reports. During `implement`, turn the script's inputs and expected behavior into a permanent test in the project's normal suite. In the isolated shard worktree, stage only the tests with `git add` before editing production code. Keep that snapshot staged through retries and leave the fix unstaged. This also works for inline tests in the same file as the fix. Run the test before and after the fix and report it in `regressionTests` on every round.
 
-Each `verify` round reruns the reproduction script on the candidate. The runner applies the staged test changes from the reported files to a fresh worktree at the shard's base commit and checks that the candidate still contains those changes. It runs the same focused command in both trees. The original must fail with the expected assertion and the candidate must pass. Both runs must print the test name and the corresponding literal output marker. An unrelated failure or timeout stops verification with an error.
+Each `verify` round reruns the reproduction script on the candidate. The runner applies the staged test changes from the reported files to a fresh worktree at the shard's base commit and checks that the candidate still contains those changes. It runs the same focused command in both trees. The original must fail with the expected assertion and the candidate must pass. Both runs must print the test name and the corresponding literal output marker. An inconclusive baseline stops verification with an error.
 
-Missing tests, names absent from added lines, a test that already passes or a persistent bug trigger rework within `maxRounds`. After integration and during **Rebase & Verify**, the reproduction script and the latest regression tests from each shard must pass on the combined changes before the configured checks and profile run. Failures block delivery.
+The Bug Fixer returns missing tests and failed verification checks to `implement` in `context.reworkFeedback`. This includes failures from the integrated candidate. The implementer keeps the previous changes and the staged tests in its isolated worktree. The runner repeats `implement → verify` without repeating `reproduce` or `research`. Each round records its failure reasons in `blockingFindings`.
+
+Both verification passes share `defaults.maxRounds`, including the first implementation attempt. The default of three rounds allows two retries. A successful round ends the loop. Exhaustion returns `FAST_FAIL` without delivering changes. Cancellation, guardrail violations and runtime errors stop the workflow immediately. A later **Rebase & Verify** reruns the reproduction script, regression tests and configured checks on the rebased candidate without starting a new repair loop.
 
 The runner executes the script and test commands from the worktree root under Bash with `-eo pipefail` and the workflow's `shardEnv`. Use a trusted, isolated runner. Commands must leave the worktree unchanged and contain no credentials. The following exit codes apply to `regressionScript` only.
 

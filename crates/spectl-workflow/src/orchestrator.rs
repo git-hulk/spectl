@@ -23,6 +23,7 @@ use anyhow::{Result as AnyResult, ensure};
 use chrono::Utc;
 use spectl_core::compiler::load_and_compile_project;
 use spectl_core::error::ExitCode;
+use spectl_core::evidence::mask_secrets_and_controls;
 use spectl_core::model::StringOrEnv;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -545,6 +546,14 @@ async fn execute(
         .find(|s| s.kind == StageKind::Review)
         .cloned();
 
+    // Bug Fixer has one implementer. Its full integration check shares the shard's retry budget.
+    let verify_in_round = flow_plan.is_none()
+        && implement_stage.is_some()
+        && verify_stage.is_some()
+        && review_stage.is_none()
+        && research_notes
+            .iter()
+            .any(|note| note.output.regression_script.is_some());
     if let Some(ref impl_st) = implement_stage {
         let plan = match flow_plan {
             Some(p) => p,
@@ -592,6 +601,7 @@ async fn execute(
 
             let wave_outcomes = execute_wave_shards(
                 WaveExecInput {
+                    fix_sandbox: verify_in_round.then_some(&sandbox),
                     wave_number: wave_idx + 1,
                     wave_base_sha: &wave_base_sha,
                     shards: &shard_dirs,
@@ -612,6 +622,9 @@ async fn execute(
                 }
             }
 
+            if verify_in_round {
+                continue;
+            }
             for (shard, shard_dir) in &shard_dirs {
                 let subject = shard.commit_subject.as_deref().unwrap_or(&shard.title);
                 match sandbox.commit_shard_changes(shard_dir, &shard.id, subject) {
@@ -651,58 +664,13 @@ async fn execute(
         }
     }
 
-    if let Some(ref vs) = verify_stage {
+    if let Some(ref vs) = verify_stage
+        && !verify_in_round
+    {
         mark_stage_state(&status, &vs.name, ItemState::Running);
-        let any_protected = env.allow_protected_plan;
-        let lease = match lease_ports(env.defaults.ports_per_shard) {
-            Ok(l) => l,
-            Err(d) => {
-                sandbox.cleanup();
-                return status.finish(
-                    WorkflowRunState::Error,
-                    ExitCode::RuntimeError.as_i32(),
-                    vec![d],
-                );
-            }
-        };
-        let ports = lease.release();
-        let shard_env = expand_shard_env(
-            &env.defaults.shard_env,
-            &ports,
-            "integrated",
-            sandbox.integration_dir(),
-        );
-        let v_req = VerifyRequest {
-            worktree_root: sandbox.integration_dir(),
-            base_git_sha: sandbox.base_git_sha(),
-            stage: vs,
-            manifest: &env.manifest,
-            shard_env: &shard_env,
-            max_parallel: env.defaults.max_parallel,
-            target: VerifyTarget::IntegratedAll {
-                allow_protected: any_protected,
-            },
-            cancel_flag: &env.cancel_flag,
-        };
-
-        match env.status.verify(&v_req, 1).await {
-            VerifyOutcome::Passed { summary } => {
-                status.mutate(|st| {
-                    st.integrated_verify = Some(VerifySummary {
-                        passed: true,
-                        summary,
-                    });
-                });
-                mark_stage_state(&status, &vs.name, ItemState::Passed);
-            }
+        match verify_integrated(&sandbox, vs, &env, 1).await {
+            VerifyOutcome::Passed { .. } => mark_stage_state(&status, &vs.name, ItemState::Passed),
             VerifyOutcome::Failed { failures } => {
-                let summary = failures.join("; ");
-                status.mutate(|st| {
-                    st.integrated_verify = Some(VerifySummary {
-                        passed: false,
-                        summary: summary.clone(),
-                    });
-                });
                 mark_stage_state(&status, &vs.name, ItemState::FastFail);
                 sandbox.cleanup();
                 return status.finish(
@@ -710,7 +678,10 @@ async fn execute(
                     ExitCode::FailureGate.as_i32(),
                     vec![WorkflowDiagnostic::new(
                         WorkflowDiagnosticCode::ProfileHookFailed,
-                        format!("post-integration verification failed: {summary}"),
+                        format!(
+                            "post-integration verification failed: {}",
+                            failures.join("; ")
+                        ),
                     )],
                 );
             }
@@ -1223,7 +1194,87 @@ Use requires for prerequisite shard IDs. Keep ownedPaths disjoint per parallel w
     Ok(latest_plan.expect("design stage has at least one role"))
 }
 
+async fn verify_integrated(
+    sandbox: &WorktreeSandbox,
+    stage: &CompiledStage,
+    env: &SharedRunEnv,
+    round: usize,
+) -> VerifyOutcome {
+    let lease = match lease_ports(env.defaults.ports_per_shard) {
+        Ok(lease) => lease,
+        Err(d) => return VerifyOutcome::RuntimeError(vec![d]),
+    };
+    let shard_env = expand_shard_env(
+        &env.defaults.shard_env,
+        &lease.release(),
+        "integrated",
+        sandbox.integration_dir(),
+    );
+    let req = VerifyRequest {
+        worktree_root: sandbox.integration_dir(),
+        base_git_sha: sandbox.base_git_sha(),
+        stage,
+        manifest: &env.manifest,
+        shard_env: &shard_env,
+        max_parallel: env.defaults.max_parallel,
+        target: VerifyTarget::IntegratedAll {
+            allow_protected: env.allow_protected_plan,
+        },
+        cancel_flag: &env.cancel_flag,
+    };
+    let result = env.status.verify(&req, round).await;
+    let (passed, summary) = match &result {
+        VerifyOutcome::Passed { summary } => (true, summary.clone()),
+        VerifyOutcome::Failed { failures } => (false, failures.join("; ")),
+        _ => return result,
+    };
+    env.status.mutate(|st| {
+        st.integrated_verify = Some(VerifySummary { passed, summary });
+    });
+    result
+}
+
+async fn verify_fix(
+    sandbox: &WorktreeSandbox,
+    req: &VerifyRequest<'_>,
+    shard: &ShardPlan,
+    env: &SharedRunEnv,
+    round: usize,
+    max_rounds: usize,
+) -> VerifyOutcome {
+    let local = env.status.verify(req, round).await;
+    if !matches!(local, VerifyOutcome::Passed { .. }) {
+        return local;
+    }
+
+    let subject = shard.commit_subject.as_deref().unwrap_or(&shard.title);
+    let sha = match sandbox.integrate_fix(req.worktree_root, &shard.id, subject) {
+        Ok(sha) => sha,
+        Err(d) => return VerifyOutcome::RuntimeError(vec![d]),
+    };
+    match verify_integrated(sandbox, req.stage, env, round).await {
+        VerifyOutcome::Passed { .. } => {
+            env.status
+                .mutate(|st| st.shards[0].integrated_commit_sha = Some(sha));
+            local
+        }
+        VerifyOutcome::Failed { mut failures } => {
+            if round < max_rounds
+                && let Err(d) = sandbox.discard_fix()
+            {
+                return VerifyOutcome::RuntimeError(vec![d]);
+            }
+            for reason in &mut failures {
+                reason.insert_str(0, "Integration verification failed. ");
+            }
+            VerifyOutcome::Failed { failures }
+        }
+        other => other,
+    }
+}
+
 struct WaveExecInput<'a> {
+    fix_sandbox: Option<&'a WorktreeSandbox>,
     wave_number: usize,
     wave_base_sha: &'a str,
     shards: &'a [(ShardPlan, PathBuf)],
@@ -1268,7 +1319,7 @@ async fn execute_wave_shards(
                 review_stage: input.review_stage.cloned(),
                 review_waits_for_verify: input.review_waits_for_verify,
             };
-            let res = run_single_shard(ctx, env).await;
+            let res = run_single_shard(ctx, env, input.fix_sandbox).await;
             let should_stop = !matches!(res, ShardLoopResult::Passed);
             results.push(res);
             if should_stop {
@@ -1297,7 +1348,7 @@ async fn execute_wave_shards(
         };
         handles.push(tokio::spawn(async move {
             let _permit = sem_cl.acquire_owned().await.ok();
-            run_single_shard(ctx, &env_cl).await
+            run_single_shard(ctx, &env_cl, None).await
         }));
     }
 
@@ -1316,8 +1367,12 @@ async fn execute_wave_shards(
     results
 }
 
-async fn run_single_shard(ctx: ShardTaskCtx, env: &Arc<SharedRunEnv>) -> ShardLoopResult {
-    let result = run_single_shard_loop(&ctx, env).await;
+async fn run_single_shard(
+    ctx: ShardTaskCtx,
+    env: &Arc<SharedRunEnv>,
+    fix_sandbox: Option<&WorktreeSandbox>,
+) -> ShardLoopResult {
+    let result = run_single_shard_loop(&ctx, env, fix_sandbox).await;
     if matches!(
         result,
         ShardLoopResult::GuardrailViolation(_) | ShardLoopResult::RuntimeError(_)
@@ -1365,7 +1420,11 @@ fn added_regression_test(
     }))
 }
 
-async fn run_single_shard_loop(ctx: &ShardTaskCtx, env: &Arc<SharedRunEnv>) -> ShardLoopResult {
+async fn run_single_shard_loop(
+    ctx: &ShardTaskCtx,
+    env: &Arc<SharedRunEnv>,
+    fix_sandbox: Option<&WorktreeSandbox>,
+) -> ShardLoopResult {
     let Some(impl_role) = ctx
         .impl_stage
         .roles
@@ -1385,10 +1444,10 @@ async fn run_single_shard_loop(ctx: &ShardTaskCtx, env: &Arc<SharedRunEnv>) -> S
         .research_notes
         .iter()
         .any(|note| note.output.regression_script.is_some());
-    let mut impl_prompt = "Implement the assigned shard inside the current isolated worktree, staying strictly within shard.ownedPaths ∩ role.writablePaths without touching protected files, and emit JSON { \"summary\": string, \"assumptions\": string[], \"selfVerified\": boolean }.".to_owned();
+    let mut impl_prompt = "Implement the assigned shard inside the current isolated worktree, staying strictly within shard.ownedPaths ∩ role.writablePaths without touching protected files. Address any reworkFeedback. Emit JSON { \"summary\": string, \"assumptions\": string[], \"selfVerified\": boolean }. Include checks run in summary and set selfVerified to true only after verifying the required behavior.".to_owned();
     if needs_regression {
         impl_prompt.push_str(
-            r#" Turn research[].output.regressionScript into a permanent regression test in the project's normal suite. In this isolated worktree, git add ONLY the test changes before editing production code, even for inline tests. Keep that test-only snapshot staged on retries and leave the fix unstaged. Do not commit. Run each new test before and after the fix. Include "regressionTests": [{"file":"repository-relative test path","name":"exact new case name","command":"focused Bash command to run this case","failure":"literal output identifying the expected test failure","success":"literal output identifying the test pass"}]. The same command must print the case name and the corresponding distinct marker, exit nonzero for the reported failure and zero for success. Use normal test runner output, no credentials or worktree edits."#,
+            r#" Turn research[].output.regressionScript into a permanent regression test in the project's normal suite. In this isolated worktree, git add ONLY the test changes before editing production code, even for inline tests. Keep that test-only snapshot staged on retries and leave the fix unstaged. On each retry, address the previous verification failures in context.reworkFeedback in the same worktree. Do not commit. Run each new test before and after the fix. Include "regressionTests": [{"file":"repository-relative test path","name":"exact new case name","command":"focused Bash command to run this case","failure":"literal output identifying the expected test failure","success":"literal output identifying the test pass"}]. The same command must print the case name and the corresponding distinct marker, exit nonzero for the reported failure and zero for success. Use normal test runner output, no credentials or worktree edits."#,
         );
     }
 
@@ -1589,7 +1648,33 @@ async fn run_single_shard_loop(ctx: &ShardTaskCtx, env: &Arc<SharedRunEnv>) -> S
                         cancel_flag: &env.cancel_flag,
                     };
 
-                    match env.status.verify(&v_req, round).await {
+                    let outcome = if let Some(sandbox) = fix_sandbox {
+                        env.status.mutate(|st| {
+                            st.current_stage = Some(vs.name.clone());
+                            st.integrated_verify = None;
+                            if let Some(stage) = st.stages.iter_mut().find(|s| s.name == vs.name) {
+                                stage.state = ItemState::Running;
+                                for role in &mut stage.roles {
+                                    role.round = round;
+                                    role.state = ItemState::Running;
+                                }
+                            }
+                        });
+                        let result =
+                            verify_fix(sandbox, &v_req, &ctx.shard, env, round, max_rounds).await;
+                        let state = match result {
+                            VerifyOutcome::Passed { .. } => ItemState::Passed,
+                            VerifyOutcome::Failed { .. } if round == max_rounds => {
+                                ItemState::FastFail
+                            }
+                            _ => ItemState::Rejected,
+                        };
+                        mark_stage_state(&env.status, &vs.name, state);
+                        result
+                    } else {
+                        env.status.verify(&v_req, round).await
+                    };
+                    match outcome {
                         VerifyOutcome::Passed { summary } => verify_summary = Some(summary),
                         VerifyOutcome::Failed { failures } => {
                             verify_summary = Some(format!("FAILED ({} issue(s))", failures.len()));
@@ -1687,17 +1772,25 @@ async fn run_single_shard_loop(ctx: &ShardTaskCtx, env: &Arc<SharedRunEnv>) -> S
                     note: None,
                 },
             );
+            let code = if fix_sandbox.is_some() {
+                WorkflowDiagnosticCode::ProfileHookFailed
+            } else {
+                WorkflowDiagnosticCode::ReviewRejected
+            };
             return ShardLoopResult::FastFail(vec![WorkflowDiagnostic::new(
-                WorkflowDiagnosticCode::ReviewRejected,
+                code,
                 format!(
-                    "shard '{}' exhausted maxRounds ({max_rounds}) without passing verification and review: {}",
+                    "shard '{}' exhausted maxRounds ({max_rounds}): {}",
                     ctx.shard.id,
                     blocking_findings.join("; ")
                 ),
             )]);
         }
 
-        rework_feedback = blocking_findings;
+        rework_feedback = blocking_findings
+            .iter()
+            .map(|reason| mask_secrets_and_controls(reason, &env.secret_values))
+            .collect();
     }
 
     ShardLoopResult::FastFail(vec![WorkflowDiagnostic::new(

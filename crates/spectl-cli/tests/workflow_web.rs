@@ -355,6 +355,142 @@ async fn fixes_requires_reproduction_before_research_and_implementation() {
 }
 
 #[tokio::test]
+async fn fixes_retries_verification_with_feedback_within_one_round_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let mut workflow = json!({
+        "apiVersion":"spectl/v1alpha1","kind":"Workflows",
+        "defaults":{"runtime":"custom","shardEnv":{"SHARD":"${SHARD_ID}"}},
+        "roles":{
+            "reproducer":{"command":{"run":r#"
+                echo '{"summary":"Stale data","reproduced":true,"regressionScript":"grep -qx fixed src/data"}'
+            "#}},
+            "researcher":{"command":{"run":r#"echo '{"summary":"Missing update"}'"#}},
+            "developer":{"writablePaths":["src/**"],"command":{"run":r#"
+                request=$(cat)
+                case "$request" in
+                  *'"round":1'*)
+                    echo 'if grep -qx fixed src/data; then echo fresh_data_pass; else echo fresh_data_fail; exit 1; fi' > src/test.sh
+                    git add src/test.sh
+                    echo incomplete >src/data ;;
+                  *'"round":2'*)
+                    echo "$request" | grep -q '"reworkFeedback":\["Bug still reproduces'
+                    grep -qx incomplete src/data
+                    echo fixed >src/data ;;
+                  *'"round":3'*)
+                    echo "$request" | grep -q '"reworkFeedback":\[.*missing index'
+                    grep -qx fixed src/data
+                    git diff --cached --name-only | grep -qx src/test.sh
+                    echo ready >src/index ;;
+                  *) exit 1 ;;
+                esac
+                echo '{"summary":"Update data","assumptions":[],"selfVerified":true,"regressionTests":[{"file":"src/test.sh","name":"fresh_data","command":"sh src/test.sh","failure":"fresh_data_fail","success":"fresh_data_pass"}]}'
+            "#}}
+        },
+        "workflows":{"fixes":{
+            "reproduce":{"kind":"research","roles":["reproducer"]},
+            "research":{"requires":["reproduce"],"roles":["researcher"]},
+            "implement":{"requires":["research"],"roles":["developer"]},
+            "verify":{"requires":["implement"],"checks":[{"id":"index","script":{"run":r#"
+                if [ "$SHARD" = integrated ] && [ ! -s src/index ]; then echo 'missing index' >&2; exit 1; fi
+            "#}}]}
+        }}
+    });
+    for limit in [2, 3] {
+        workflow["defaults"]["maxRounds"] = json!(limit);
+        fs::write(root.join("workflows.yaml"), workflow.to_string()).unwrap();
+        git(root, &["commit", "-am", "Set repair limit"]);
+        let output = cli(root)
+            .args([
+                "run",
+                "--type",
+                "fixes",
+                "--goal",
+                "Refresh data",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rounds = status["shards"][0]["rounds"].as_array().unwrap();
+        assert_eq!(rounds.len(), limit, "{status}");
+        assert_eq!(status["stages"][3]["state"], status["state"]);
+        assert_eq!(status["stages"][3]["roles"][0]["round"], limit);
+        assert_eq!(rounds[0]["state"], "REJECTED");
+        assert!(
+            rounds[1]["blockingFindings"][0]
+                .as_str()
+                .is_some_and(|s| s.contains("missing index")),
+            "{status}"
+        );
+        if limit == 2 {
+            assert_eq!(status["state"], "FAST_FAIL");
+            assert_eq!(rounds[1]["state"], "FAST_FAIL");
+            assert_eq!(status["integratedVerify"]["passed"], false);
+            assert!(status["shards"][0].get("integratedCommitSha").is_none());
+            assert!(
+                status["diagnostics"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("missing index")
+            );
+            assert!(git(root, &["status", "--porcelain"]).is_empty());
+        } else {
+            assert_eq!(status["state"], "PASSED", "{status}");
+            assert_eq!(rounds[1]["state"], "REJECTED");
+            assert_eq!(rounds[2]["state"], "PASSED");
+            assert_eq!(status["integratedVerify"]["passed"], true);
+            assert!(root.join("src/index").is_file());
+            let task = Server::new(root)
+                .get(&format!("runs/{}", status["runId"].as_str().unwrap()))
+                .await;
+            let activities = task["trace"]["activities"].as_array().unwrap();
+            let stages: Vec<_> = activities
+                .iter()
+                .map(|a| (a["stage"].as_str().unwrap(), a["round"].as_u64().unwrap()))
+                .collect();
+            assert_eq!(
+                stages,
+                [
+                    ("reproduce", 1),
+                    ("research", 1),
+                    ("implement", 1),
+                    ("verify", 1),
+                    ("implement", 2),
+                    ("verify", 2),
+                    ("verify", 2),
+                    ("implement", 3),
+                    ("verify", 3),
+                    ("verify", 3),
+                ]
+            );
+            assert_eq!(
+                activities[3]["response"]["failures"],
+                rounds[0]["blockingFindings"]
+            );
+            assert!(
+                activities[5]["response"]["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("passed after the fix")
+            );
+            assert!(
+                activities[6]["response"]["failures"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("missing index")
+            );
+            assert_eq!(
+                activities[9]["response"]["summary"],
+                status["integratedVerify"]["summary"]
+            );
+            assert_eq!(task["status"]["shards"][0]["rounds"], json!(rounds));
+        }
+    }
+}
+
+#[tokio::test]
 async fn web_bundles_colored_runtime_icons_and_markdown() {
     let temp = tempfile::tempdir().unwrap();
     let server = Server::new(&repo(&temp));

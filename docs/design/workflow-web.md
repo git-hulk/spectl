@@ -44,6 +44,8 @@ Set `roles.<name>.model` to a runtime model identifier or alias. The model is op
 
 In Graph and Timeline, select a round and role to follow its execution. During the turn, show the runtime launcher and the full shell commands reported by Codex or Claude Code. Pair each command with its output and status by call ID, even when parallel commands finish out of order. Render commands and their output as plain text. Keep the scroll position when the reader scrolls up.
 
+For Bug Fixer, select **Implement** or **Verify** in Graph or Timeline, or open **Review**, to see **Round history**. Each round pairs the implementation summary with the verification result. Show the shard and integration checks separately and keep their original results after retries. List every failure sent to the next implementation round as plain text under the failed round. If no retry started, label the reasons **Failure details**. Older tasks use the summaries and findings recorded for each round.
+
 When a turn finishes, replace the live transcript with the final answer rendered as Markdown. Use the validated summary or the reviewer's verification note. Keep failures and blockers separate. Expand **Response details** for citations, constraints, design contracts, assumptions, self-verification or review findings. Older tasks retain their original summaries.
 
 For Claude Code design turns, the launcher includes the full `--json-schema` argument. The runner reads Claude's structured result when available and validates the plan against the full FlowPlan schema. Invalid JSON diagnostics include the line, column and a short excerpt around the error.

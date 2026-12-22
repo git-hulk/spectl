@@ -354,16 +354,15 @@ async fn run_regression_test(
         CheckExecResult::Failed {
             code: Some(1..=125),
             message,
+            ..
+        } if !before_fix => Err(regression_failure(format!(
+            "Regression test '{name}' still fails. {message}"
+        ))),
+        CheckExecResult::Failed {
+            code: Some(1..=125),
             output,
-        } if output.contains(name) && output.contains(&test.failure) => {
-            if before_fix {
-                Ok(())
-            } else {
-                Err(regression_failure(format!(
-                    "Regression test '{name}' still fails. {message}"
-                )))
-            }
-        }
+            ..
+        } if output.contains(name) && output.contains(&test.failure) => Ok(()),
         CheckExecResult::Failed { message, .. } => {
             Err(VerifyOutcome::RuntimeError(vec![WorkflowDiagnostic::new(
                 WorkflowDiagnosticCode::ProfileHookFailed,
@@ -792,11 +791,23 @@ async fn execute_blackbox_scenarios(req: &VerifyRequest<'_>, profile_name: &str)
                     sc.status,
                     GateScenarioStatus::Fail | GateScenarioStatus::Xpass
                 ) {
-                    failures.push(format!(
+                    let mut reason = format!(
                         "scenario '{}' ended with status {}",
                         sc.spec_id,
                         sc.status.as_str()
-                    ));
+                    );
+                    for step in sc.steps.iter().flatten() {
+                        for assertion in step.assertions.iter().filter(|a| a.status == "FAIL") {
+                            reason.push_str(&format!(
+                                ", step '{}' assertion '{}' failed on {} '{}'",
+                                step.id,
+                                assertion.id,
+                                assertion.region.as_deref().unwrap_or("body"),
+                                assertion.path.as_deref().unwrap_or("")
+                            ));
+                        }
+                    }
+                    failures.push(reason);
                 }
             }
             if failures.is_empty() {

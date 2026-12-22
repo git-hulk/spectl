@@ -241,7 +241,10 @@ impl Trace {
             let (Some(id), Some(response)) = (activity.shard.as_deref(), &activity.response) else {
                 continue;
             };
-            if shard.is_some_and(|s| id != s) || !seen.insert(id) {
+            if response.get("selfVerified").is_none()
+                || shard.is_some_and(|s| id != s)
+                || !seen.insert(id)
+            {
                 continue;
             }
             let tests = serde_json::from_value::<Vec<crate::RegressionTest>>(
@@ -552,11 +555,22 @@ impl StatusStore {
             Ok(checks) => run_verify_with_replay(req, &checks).await,
             Err(d) => VerifyOutcome::RuntimeError(vec![d]),
         };
+        // Keep each check's result even when a later integration attempt replaces the task summary.
+        let response = match &result {
+            VerifyOutcome::Passed { summary } => Some(serde_json::json!({ "summary": summary })),
+            VerifyOutcome::Failed { failures } => Some(serde_json::json!({ "failures": failures })),
+            VerifyOutcome::GuardrailOrScopeViolation(diags)
+            | VerifyOutcome::RuntimeError(diags) => {
+                let failures: Vec<_> = diags.iter().map(|d| &d.message).collect();
+                Some(serde_json::json!({ "failures": failures }))
+            }
+            VerifyOutcome::Cancelled => None,
+        };
         self.end(
             index,
             (!matches!(result, VerifyOutcome::Cancelled))
                 .then_some(matches!(result, VerifyOutcome::Passed { .. })),
-            None,
+            response,
         );
         result
     }

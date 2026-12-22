@@ -166,9 +166,15 @@ function runDiagnostics({ diagnostics, baseGitSha }) {
     .filter((d) => d.code !== code || d.file !== file || d.message !== duplicate)
     .map((d) => (d === missing ? { ...d, message } : d))
 }
+function isBugFix() {
+  return task.shards.length === 1 &&
+    (task.workflowType === 'fixes' || task.stages.some((s) => s.name === 'reproduce')) &&
+    !task.stages.some((s) => s.kind === 'review' || s.kind === 'design')
+}
 function makeLanes() {
   const rows = []
   const stages = task.stages
+  const fix = isBugFix()
   // A guardrail could previously end a run before its active shard was marked rejected.
   const unfinished = task.shards.filter((s) => s.state === 'RUNNING' || s.state === 'REJECTED')
   const shardStage = stages.find((s) => s.kind === 'implement') || stages.find((s) => s.kind === 'review')
@@ -177,10 +183,15 @@ function makeLanes() {
     const pieces = []
     const tracks = []
     task.trace.activities.forEach((a, i) => {
-      if (shard ? a.shard !== shard.id : a.shard || a.stage !== stage.name || a.role !== role.name) return
+      if (fix) {
+        if (a.stage !== stage.name || a.role !== role.name) return
+      } else if (shard ? a.shard !== shard.id : a.shard || a.stage !== stage.name || a.role !== role.name) return
       const activityStage = stageByName(a.stage)
       const { kind } = activityStage
-      const round = shard ? a.round : 0
+      const integrated = fix && kind === 'verify' && !a.shard
+      // Older tasks recorded one final integration check without its implementation round.
+      const round = integrated && !role.round && !a.response ? task.shards[0].round :
+        shard || (kind === 'verify' && fix) ? a.round : 0
       const start = a.startMs / 1000,
         end = a.endMs == null ? task.at : a.endMs / 1000
       let track = tracks.findIndex((t) => t <= start)
@@ -188,7 +199,8 @@ function makeLanes() {
       tracks[track] = end
       const type =
         a.passed == null ? (a.endMs == null && running(task) ? 'live' : 'stopped') : a.passed ? 'ok' : 'block'
-      const short = kind === 'implement' ? (round > 1 ? 'Rework' : 'Code') : title(activityStage.name)
+      const short = integrated ? 'Integration' :
+        kind === 'implement' ? (round > 1 ? 'Rework' : 'Code') : title(activityStage.name)
       pieces.push({
         ...a,
         key: 'p' + i,
@@ -224,7 +236,7 @@ function makeLanes() {
       task.state === 'ERROR' &&
       (state === 'REJECTED' ||
         (stage.state === 'REJECTED' && shard && unfinished.length === 1 && unfinished[0] === shard))
-    if (failed && last?.type === 'ok' && shard && !shard.rounds.some((r) => r.round === last.round)) {
+    if (!fix && failed && last?.type === 'ok' && shard && !shard.rounds.some((r) => r.round === last.round)) {
       last.type = 'block'
       last.label += task.diagnostics[0]?.code === 'GUARDRAIL_VIOLATION' ? ' · Check failed' : ' · Failed'
     }
@@ -297,7 +309,7 @@ function current() {
 function render() {
   if (!task) return
   const focus = document.activeElement.dataset.action
-  const expanded = $('.inspector details[open]')?.id
+  const expanded = [...document.querySelectorAll('.inspector details[open]')].map((d) => d.id)
   const previous = $('.live-output')
   const offset = previous && previous.scrollTop + previous.clientHeight < previous.scrollHeight - 1
     ? previous.scrollTop : null
@@ -335,7 +347,7 @@ function render() {
         : [graph, timeline, review, changes][tab]()
     }`
   if ($('.canvas-scroll')) $('.canvas-scroll').scrollLeft = scroll
-  if (expanded) document.getElementById(expanded)?.setAttribute('open', '')
+  for (const id of expanded) document.getElementById(id)?.setAttribute('open', '')
   const live = $('.live-output')
   if (live) live.scrollTop = previous?.id === live.id && offset != null ? offset : live.scrollHeight
   if (focus && !dialog.open)
@@ -447,7 +459,8 @@ function graph() {
   let loops = '',
     history = ''
   for (const row of rows) {
-    const prev = row.pieces.findLast((p) => p.type === 'block' && p.round < row.shard.round)
+    const prev = row.pieces.findLast((p) => p.round < row.shard.round &&
+      (p.type === 'block' || (isBugFix() && roundRecord(row, p)?.state === 'REJECTED')))
     if (!prev) continue
     const top = row.y - (100 * (small ? 53 : 59)) / size
     const dx = Math.min(8, 36 / count)
@@ -466,7 +479,7 @@ function graph() {
     const active = p?.type === 'live'
     const stage = active ? task.stages.find((s) => s.name === p.stage) : l.stage
     const role = active ? p.role : l.role
-    const sub = l.shard && p ? `${small ? 'R' : 'Round '}${p.round} · ${status}` : status
+    const sub = p?.round ? `${small ? 'R' : 'Round '}${p.round} · ${status}` : status
     const progress = active && p.reviewRole
       ? `R${p.round} · <span class="review-stage">${status} · </span>${p.reviewRole}`
       : sub
@@ -578,9 +591,75 @@ function responseDetails(p, verdict) {
   if (!html) return ''
   return `<details id="response-${esc(task.runId)}-${p.key}"><summary>Response details</summary>${html}</details>`
 }
+function fixHistory(selectedPart) {
+  const lane = lanes.find((l) => l.shard)
+  const checks = lanes.find((l) => l.stage.kind === 'verify')?.pieces || []
+  const rounds = [...new Set([...lane.shard.rounds, ...lane.pieces].map((a) => a.round))].sort((a, b) => a - b)
+  const route = tab === 0 ? button('tab1', 'Show in timeline', 'timeline', 'link') :
+    button('tab0', 'Show in graph', 'tree', 'link')
+
+  function activity(label, part, summary, fallback) {
+    const type = part?.type || fallback
+    const status = {
+      ok: [label === 'Implement' ? 'Completed' : 'Passed', 'good', 'check'],
+      block: ['Failed', 'bad', 'reject'],
+      live: ['Running', 'active', 'play'],
+      stopped: ['Stopped', 'muted', 'stop'],
+      waiting: ['Waiting', 'muted', 'clock'],
+      skipped: ['Not run', 'muted', 'clock'],
+      unknown: ['Not recorded', 'muted', 'clock'],
+    }[type]
+    const heading = `<strong>${label}</strong>${badge(...status)}`
+    const time = part ? interval(part) : ''
+    const control = time ? button('pick-' + part.key, heading, '', 'activity-btn',
+      `aria-pressed="${selectedPart === part}" title="${label} · Round ${part.round} · ${time}"`) : heading
+    const text = part?.response?.summary || summary
+    let body = ''
+    if (type === 'live' && part.command) body = liveOutput(part)
+    else if (text) body = output(text) + (part ? responseDetails(part) : '')
+    return `<div class="round-activity context-text"><div class="group">${control}
+      ${selectedPart === part && time ? `<time class="sub">${time}</time>` : ''}</div>${body}</div>`
+  }
+
+  function entry(n) {
+    const record = lane.shard.rounds.find((r) => r.round === n)
+    const impl = lane.pieces.find((a) => a.round === n && !a.historical)
+    const check = checks.find((a) => a.round === n && a.shard)
+    const combined = checks.find((a) => a.round === n && !a.shard)
+    const latest = n === rounds.at(-1)
+    const active = latest && running(task) && !record
+    const finalCheck = latest && (combined || (!checks.length && record)) && task.integratedVerify
+    let result = active ? ['Running', 'active', 'play'] : lane.status
+    if (record) result = record.state === 'PASSED' ? ['Passed', 'good', 'ok'] : ['Rejected', 'bad', 'reject']
+    if (record?.state === 'FAST_FAIL' || finalCheck?.passed === false) result = ['Failed', 'bad', 'reject']
+    const verify = record?.verifySummary
+    const failed = verify?.startsWith('FAILED')
+    const fallback = verify ? (failed ? 'block' : 'ok') : active ? 'waiting' : 'skipped'
+    const reasons = record?.blockingFindings || combined?.response?.failures || check?.response?.failures ||
+      (finalCheck?.passed === false ? [finalCheck.summary] : latest && lane.failure ? [lane.failure] : [])
+    const next = rounds.includes(n + 1)
+    const feedback = next ? 'Feedback to Implement · Round ' + (n + 1) : 'Failure details'
+    return `<section class="round-entry" aria-label="Round ${n}" ${selectedPart?.round === n ? 'aria-current="step"' : ''}>
+      <div class="round-label"><h3>Round ${n}</h3>${badge(...result)}</div>
+      ${activity('Implement', impl, record?.implementSummary, record?.implementSummary ? 'ok' : 'unknown')}
+      <div class="round-checks">
+        ${activity('Verify', check, failed ? '' : verify, fallback)}
+        ${combined || finalCheck ? activity('Integration', combined, finalCheck?.passed && finalCheck.summary, finalCheck?.passed ? 'ok' : 'block') : ''}
+      </div>
+      ${reasons.length ? `<div class="round-feedback"><strong>${icon(next ? 'redo' : 'reject')}${feedback}</strong>
+        ${reasons.map((s) => `<pre>${esc(s)}</pre>`).join('')}</div>` : ''}
+    </section>`
+  }
+
+  return `<div class="between"><div class="group"><h2>Round history</h2>
+    <span class="sub role">${esc(lane.role)} ${agent(lane.stage, lane.role)}</span></div>
+    <div class="route">${route}${task.candidateSha ? button('tab3', 'View changes', 'code', 'btn step') : ''}</div>
+    </div>${rounds.map(entry).join('')}`
+}
 function inspect() {
   const [l, p] = current()
   if (!p) return '<p>No activities recorded yet.</p>'
+  if (isBugFix() && (l.shard || l.stage.kind === 'verify')) return fixHistory(p)
   const r = roundRecord(l, p)
   const stage = task.stages.find((s) => s.name === p.stage)
   const role = p.role
@@ -673,6 +752,8 @@ function review() {
   let [l, p] = current()
   const shards = lanes.filter((r) => r.shard && r.last)
   if (!shards.length) return empty('No reviews yet', 'Select a shard once implementation begins.')
+  if (isBugFix())
+    return `<section class="panel"><div id="inspector" class="inspector" aria-live="polite">${fixHistory(p)}</div></section>`
   if (!l?.shard) {
     l = shards[0]
     p = l.last
