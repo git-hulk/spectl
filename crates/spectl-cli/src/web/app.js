@@ -2,6 +2,9 @@ const $ = (selector) => document.querySelector(selector)
 const glyphs = {
   timeline: 'M3 4v16h18M7 8h5m-2 4h7m-3 4h7',
   plus: 'M5 12h14M12 5v14',
+  chevron: 'M6 9l6 6 6-6',
+  spinner: 'M21.5 12a9.5 9.5 0 1 1-9.5-9.5',
+  canceled: 'M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M5.3 18.7 18.7 5.3',
   list: 'M9 6h12M9 12h12M9 18h12M3 6h.5M3 12h.5M3 18h.5',
   repo: 'M5 20V5a2 2 0 0 1 2-2h12v18H7a2 2 0 1 1 0-4h12M9 3v7l2-1.8 2 1.8V3',
   branch: 'M6 3v12M6 15c0-6 12 0 12-7M9 18a3 3 0 1 1-6 0 3 3 0 1 1 6 0M21 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
@@ -487,7 +490,7 @@ function graph() {
       <div class="maphead"><div class="row"><strong>${title}</strong><span>${rows.length ? ready + ' of ' + rows.length + (rows.length === 1 ? ' shard' : ' shards') + ' passed' : 'Waiting for shards'}</span></div>
         <div class="group">${badge('Complete', 'good', 'ok')}${lanes.some((l) => l.status[1] === 'bad') ? badge('Failed', 'bad', 'reject') : ''}${live.map((s) => badge(s, s === 'Rework' ? 'heat' : 'active', s === 'Review' ? 'shield' : s === 'Rework' ? 'redo' : 'play')).join('')}</div>
       </div>
-      <div class="canvas-scroll"><div class="flow" style="height:${size}px;min-width:${small ? (wide > 3 ? wide * 116 : 0) : count * 178}px">
+      <div class="canvas-scroll"><div class="flow" style="height:${size}px;min-width:${small ? (wide > 3 ? wide * 116 : 0) : count * 170}px">
         <svg class="wires" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${links}${loops}</svg>
         ${lanes.map(node).join('')}${history}
       </div></div>
@@ -852,6 +855,8 @@ async function newTask(retry) {
 }
 function updateWorkspace(ws) {
   workspace = ws
+  const branch = ws.branch || 'No branch'
+  $('#repo').title = ws.name + ' / ' + branch
   $('#repo').innerHTML =
     icon('repo') +
     '<b>' +
@@ -859,7 +864,7 @@ function updateWorkspace(ws) {
     '</b><span class="slash">/</span>' +
     icon('branch') +
     '<span class="mono">' +
-    esc(ws.branch || 'No branch') +
+    esc(branch) +
     '</span>'
 }
 function showError(e) {
@@ -867,23 +872,42 @@ function showError(e) {
   alert.textContent = e.message
   alert.hidden = false
 }
-function taskRow(t) {
+function taskRow(t, compact) {
+  const goal = esc(t.goal)
+  const details = `${esc(source(t))} · ${esc(t.workflowType)} · ${dateTime(new Date(t.startedAt))}`
+  const [label, color] = state(t)
+  const result = t.state === 'CANCELLED' ? 'canceled' : { good: 'ok', bad: 'reject', active: 'spinner' }[color]
+  const status = result ? badge(compact ? '' : label, color, result) : `<span class="status ${color}">${label}</span>`
+  const current = `aria-current="${task?.runId === t.runId}"`
   return button(
     'task-' + esc(t.runId),
-    `<span><b>${esc(t.goal)}</b><small>${esc(source(t))} · ${esc(t.workflowType)} · ${dateTime(new Date(t.startedAt))}</small></span>${badge(...state(t))}`,
+    compact ? `${status}<b>${goal}</b>` : `<span><b>${goal}</b><small>${details}</small></span>${status}`,
     '',
     'taskRow',
-    `aria-current="${task?.runId === t.runId}"`,
+    compact ? `${current} aria-label="${goal} · ${label}" title="${goal}&#10;${label} · ${details}"` : current,
   )
 }
-function taskRows(list) {
-  return list.map(taskRow).join('') || '<div class="empty">No tasks yet.</div>'
+function taskRows(list, compact = false) {
+  return list.map((t) => taskRow(t, compact)).join('') || '<div class="empty">No tasks yet.</div>'
 }
+const day = new Intl.DateTimeFormat('en', { dateStyle: 'medium' })
 function renderSidebar() {
   const sidebar = $('#tasks')
   const scroll = sidebar.scrollTop
   const focus = sidebar.contains(document.activeElement) && document.activeElement.dataset.action
-  sidebar.innerHTML = '<h2>Tasks</h2>' + taskRows(tasks)
+  const folded = new Set(Array.from(sidebar.querySelectorAll('details:not([open]) summary'), (s) => s.dataset.action))
+  const now = new Date()
+  const today = day.format(now)
+  const yesterday = day.format(now.setDate(now.getDate() - 1))
+  const groups = Map.groupBy(tasks, (t) => day.format(new Date(t.startedAt)))
+  let html = ''
+  for (const [date, list] of groups) {
+    const heading = date === today ? 'Today' : date === yesterday ? 'Yesterday' : date
+    html += `<details ${folded.has(date) ? '' : 'open'}>
+      <summary data-action="${date}">${heading}${icon('chevron')}</summary>${taskRows(list, true)}</details>`
+  }
+  $('#activeCount').textContent = tasks.filter(running).length + ' active'
+  sidebar.innerHTML = html || taskRows([])
   sidebar.scrollTop = scroll
   if (focus) sidebar.querySelector(`[data-action="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true })
 }
@@ -1008,7 +1032,7 @@ async function act(action) {
 document.addEventListener('click', async (event) => {
   const control = event.target.closest('button[data-action]')
   if (!control || control.disabled) return
-  control.disabled = true
+  if (!control.closest('#tasks')) control.disabled = true
   try {
     await act(control.dataset.action)
   } catch (e) {
@@ -1020,6 +1044,7 @@ document.addEventListener('click', async (event) => {
 window.addEventListener('resize', () => {
   if (task && tab < 2) render()
 })
+$('.brand button').innerHTML = icon('plus')
 $('#tools').innerHTML =
   button('history', 'All tasks', 'list', 'quiet') + button('new', 'New task', 'plus', 'btn primary')
 poll()
