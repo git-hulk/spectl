@@ -1111,7 +1111,10 @@ async fn execute_design_stage(
             "knownSpecIds": env.known_spec_ids,
             "research": input.research_notes,
         });
-        let prompt = "Synthesize research findings in read-only mode and emit a valid spectl/v1alpha1 FlowPlan JSON object with disjoint ownedPaths per parallel wave.";
+        let prompt = r#"Synthesize research in read-only mode. Emit a JSON object with apiVersion "spectl/v1alpha1", kind "FlowPlan", the original goal, design and a nonempty shards array.
+Include design.summary (string), design.contracts (string array) and optional design.assumptions (string array).
+Give each shard a unique id, title, role from implementRoles, nonempty ownedPaths within that role's writable paths, designNotes (one string) and acceptanceCriteria (nonempty string array).
+Use requires for prerequisite shard IDs. Keep ownedPaths disjoint per parallel wave and exclude protected files. Use only knownSpecIds for specIds. Omit reviewRoles unless selecting a subset of the supplied reviewers."#;
         let req = AgentTurnRequest {
             stage_name: &input.stage.name,
             stage_kind: StageKind::Design,
@@ -1955,7 +1958,7 @@ async fn invoke_single_reviewer(
         "shard": input.shard,
         "gitDiff": input.diff_text,
     });
-    let prompt = "Conduct a fresh, read-only adversarial code review of gitDiff against shard acceptanceCriteria and design contracts. Do NOT modify any files. Emit JSON { \"approved\": boolean, \"findings\": [{ \"severity\": \"P0\"|\"P1\"|\"P2\"|\"P3\", \"title\": string, \"file\": string, \"line\"?: integer, \"detail\": string }], \"verificationNote\": string }.";
+    let prompt = "Conduct a fresh, read-only adversarial code review of gitDiff against shard acceptanceCriteria and design contracts. Do NOT modify any files. Emit JSON { \"approved\": boolean, \"findings\": [{ \"severity\": \"P0\"|\"P1\"|\"P2\"|\"P3\", \"title\": string, \"file\": string, \"line\"?: integer, \"detail\": string }], \"verificationNote\": string }. P0 (critical), P1 (high) and P2 (medium) block approval. P3 suggestions are advisory. Use verificationNote to describe what you checked and any gaps.";
     let req = AgentTurnRequest {
         stage_name: input.stage_name,
         stage_kind: StageKind::Review,

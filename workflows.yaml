@@ -13,22 +13,23 @@ defaults:
 
 roles:
   reproducer:
-    description: "Reproduce the bug locally. Return the exact steps as a read-only Bash regressionScript that checks the expected behavior, or explain why reproduction failed."
+    skills: ["crates/spectl-workflow/skills/spectl-reproducer/SKILL.md"]
   codebase:
-    description: "Research codebase module boundaries, call graphs, and adjacent implementations"
+    skills: ["crates/spectl-workflow/skills/spectl-codebase/SKILL.md"]
   contracts:
-    description: "Research external API specifications, backward compatibility, and data model constraints"
+    skills: ["crates/spectl-workflow/skills/spectl-contracts/SKILL.md"]
   orchestrator:
-    description: "Synthesize research evidence, define cross-module contracts, and decompose implementation shards"
+    skills: ["crates/spectl-workflow/skills/spectl-orchestrator/SKILL.md"]
   backend:
+    skills: ["crates/spectl-workflow/skills/spectl-backend/SKILL.md"]
     runtime: codex
     writablePaths: ["crates/**", "docs/design/workflow-web.md"]
   design:
-    description: "Review module orthogonality, minimal public surface area, and adherence to design contracts"
+    skills: ["crates/spectl-workflow/skills/spectl-design/SKILL.md"]
   correctness:
-    description: "Review business logic, boundary conditions, error handling, and resource lifecycles"
+    skills: ["crates/spectl-workflow/skills/spectl-correctness/SKILL.md"]
   security:
-    description: "Review authentication/authorization, data isolation, and secret leakage"
+    skills: ["crates/spectl-workflow/skills/spectl-security/SKILL.md"]
 
 workflows:
   feature:

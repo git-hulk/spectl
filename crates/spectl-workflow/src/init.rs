@@ -12,10 +12,20 @@ struct DetectedStack {
     spectl_profile: Option<String>,
 }
 
-/// Auto-detect the repository stack and scaffold `feature`, `fixes`, and `code-review`.
+pub struct WorkflowScaffold {
+    pub yaml: String,
+    pub skills: Vec<(String, &'static str)>,
+}
+
+/// Render only the configuration, without writing any files.
 pub fn scaffold_workflows_yaml(project_dir: &Path, config_path: Option<&Path>) -> String {
+    scaffold_workflows(project_dir, config_path).yaml
+}
+
+/// Auto-detect the stack and pair the workflow configuration with its project-relative skills.
+pub fn scaffold_workflows(project_dir: &Path, config_path: Option<&Path>) -> WorkflowScaffold {
     let stack = detect_stack(project_dir, config_path);
-    render_workflows_yaml(&stack)
+    render_workflows(&stack)
 }
 
 fn detect_stack(project_dir: &Path, config_path: Option<&Path>) -> DetectedStack {
@@ -107,7 +117,7 @@ fn detect_spectl_profile(project_dir: &Path, config_path: Option<&Path>) -> Opti
     }
 }
 
-fn render_workflows_yaml(stack: &DetectedStack) -> String {
+fn render_workflows(stack: &DetectedStack) -> WorkflowScaffold {
     let mut out = String::with_capacity(2048);
     let _ = writeln!(out, "apiVersion: spectl/v1alpha1");
     let _ = writeln!(out, "kind: Workflows");
@@ -123,53 +133,53 @@ fn render_workflows_yaml(stack: &DetectedStack) -> String {
     let _ = writeln!(out, "    APP_BASE_URL: \"http://127.0.0.1:${{PORT_0}}\"");
     let _ = writeln!(out);
     let _ = writeln!(out, "roles:");
-    let _ = writeln!(out, "  reproducer:");
-    let _ = writeln!(
-        out,
-        "    description: \"Reproduce the bug locally. Return the exact steps as a read-only Bash regressionScript that checks the expected behavior, or explain why reproduction failed.\""
-    );
-    let _ = writeln!(out, "  codebase:");
-    let _ = writeln!(
-        out,
-        "    description: \"Research codebase module boundaries, call graphs, and adjacent implementations\""
-    );
-    let _ = writeln!(out, "  contracts:");
-    let _ = writeln!(
-        out,
-        "    description: \"Research external API specifications, backward compatibility, and data model constraints\""
-    );
-    let _ = writeln!(out, "  orchestrator:");
-    let _ = writeln!(
-        out,
-        "    description: \"Synthesize research evidence, define cross-module contracts, and decompose implementation shards\""
-    );
-    let _ = writeln!(out, "  backend:");
-    let _ = writeln!(out, "    runtime: codex");
-    let formatted_paths: Vec<String> = stack
-        .backend_paths
-        .iter()
-        .map(|p| format!("\"{p}\""))
-        .collect();
-    let _ = writeln!(out, "    writablePaths: [{}]", formatted_paths.join(", "));
-    if stack.has_frontend {
-        let _ = writeln!(out, "  frontend:");
-        let _ = writeln!(out, "    writablePaths: [\"web/**\", \"frontend/**\"]");
+    let mut skills = Vec::new();
+    for (role, content) in [
+        (
+            "reproducer",
+            include_str!("../skills/spectl-reproducer/SKILL.md"),
+        ),
+        (
+            "codebase",
+            include_str!("../skills/spectl-codebase/SKILL.md"),
+        ),
+        (
+            "contracts",
+            include_str!("../skills/spectl-contracts/SKILL.md"),
+        ),
+        (
+            "orchestrator",
+            include_str!("../skills/spectl-orchestrator/SKILL.md"),
+        ),
+        ("backend", include_str!("../skills/spectl-backend/SKILL.md")),
+        (
+            "frontend",
+            include_str!("../skills/spectl-frontend/SKILL.md"),
+        ),
+        ("design", include_str!("../skills/spectl-design/SKILL.md")),
+        (
+            "correctness",
+            include_str!("../skills/spectl-correctness/SKILL.md"),
+        ),
+        (
+            "security",
+            include_str!("../skills/spectl-security/SKILL.md"),
+        ),
+    ] {
+        if role == "frontend" && !stack.has_frontend {
+            continue;
+        }
+        let path = format!(".agents/skills/spectl-{role}/SKILL.md");
+        let _ = writeln!(out, "  {role}:");
+        let _ = writeln!(out, "    skills: [\"{path}\"]");
+        if role == "backend" {
+            let _ = writeln!(out, "    runtime: codex");
+            let _ = writeln!(out, "    writablePaths: {:?}", stack.backend_paths);
+        } else if role == "frontend" {
+            let _ = writeln!(out, "    writablePaths: [\"web/**\", \"frontend/**\"]");
+        }
+        skills.push((path, content));
     }
-    let _ = writeln!(out, "  design:");
-    let _ = writeln!(
-        out,
-        "    description: \"Review module orthogonality, minimal public surface area, and adherence to design contracts\""
-    );
-    let _ = writeln!(out, "  correctness:");
-    let _ = writeln!(
-        out,
-        "    description: \"Review business logic, boundary conditions, error handling, and resource lifecycles\""
-    );
-    let _ = writeln!(out, "  security:");
-    let _ = writeln!(
-        out,
-        "    description: \"Review authentication/authorization, data isolation, and secret leakage\""
-    );
     let _ = writeln!(out);
     let _ = writeln!(out, "workflows:");
     let _ = writeln!(out, "  feature:");
@@ -234,5 +244,5 @@ fn render_workflows_yaml(stack: &DetectedStack) -> String {
     let _ = writeln!(out, "      requires: []");
     let _ = writeln!(out, "      roles: [design, correctness, security]");
 
-    out
+    WorkflowScaffold { yaml: out, skills }
 }

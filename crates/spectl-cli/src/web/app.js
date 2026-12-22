@@ -837,7 +837,7 @@ async function newTask(retry) {
   if (ws.errors.length) {
     popup(
       'Workflow setup',
-      `<div class="content"><p>${esc(ws.errors.join('\n'))}</p><p>Check your branch and configuration. To create workflows.yaml, run <code>spectl workflow init</code> in the repository root, then review and commit the file.</p></div>`,
+      `<div class="content"><p>${esc(ws.errors.join('\n'))}</p><p>Check your branch and configuration. To create workflows.yaml, run <code>spectl workflow init</code> in the repository root, then review and commit <code>workflows.yaml</code> and <code>.agents/skills/spectl-*</code>.</p></div>`,
       'Recheck',
       'new',
     )
@@ -976,7 +976,7 @@ async function refresh() {
       $('#main').innerHTML =
         `<section class="empty"><h1>${workspace.errors.length ? 'Set up workflows' : 'Start your first task'}</h1>
       <p>${workspace.errors.length ? esc(workspace.errors.join(' ')) : 'Choose a workflow to follow its agents, review their findings and merge changes locally.'}</p>
-      ${workspace.errors.length ? '<p>Run <code>spectl workflow init</code> in your repository, then review and commit workflows.yaml.</p>' : ''}
+      ${workspace.errors.length ? '<p>Run <code>spectl workflow init</code> in your repository, then review and commit <code>workflows.yaml</code> and <code>.agents/skills/spectl-*</code>.</p>' : ''}
       ${button('new', workspace.errors.length ? 'Check setup' : 'New task', 'plus', 'btn primary')}</section>`
     return
   }

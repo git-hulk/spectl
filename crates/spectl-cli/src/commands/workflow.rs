@@ -4,13 +4,16 @@ use crate::cli::{
 };
 use crate::commands::{build_protected_paths, spawn_ctrlc_listener};
 use crate::reporter::writer::write_file_atomically;
+use anyhow::Context;
 use serde::Serialize;
 use spectl_core::compiler::load_and_compile_project;
 use spectl_core::error::ExitCode;
 use spectl_core::evidence::mask_secrets_and_controls;
+use spectl_core::loader::resolve_contained_path;
+use spectl_workflow::init::scaffold_workflows;
 use spectl_workflow::{
     StageKind, WorkflowDiagnostic, WorkflowRunOptions, WorkflowStatus, compile_workflows,
-    inspect_runtimes, load_workflow_status, run_workflow, scaffold_workflows_yaml,
+    inspect_runtimes, load_workflow_status, run_workflow,
 };
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -117,7 +120,12 @@ fn execute_workflow_init(workflows_path: &Path, config_path: &Path, force: bool)
         }
     }
 
-    let yaml = scaffold_workflows_yaml(base_dir, Some(config_path));
+    let scaffold = scaffold_workflows(base_dir, Some(config_path));
+    if let Err(e) = write_missing_skills(base_dir, &scaffold.skills) {
+        eprintln!("[PARSE_ERROR] failed to initialize role skills: {e:#}");
+        return ExitCode::Invalid.as_i32();
+    }
+    let yaml = scaffold.yaml;
 
     if force && workflows_path.exists() {
         if let Err(msg) = write_file_atomically(workflows_path, yaml.as_bytes()) {
@@ -140,10 +148,27 @@ fn execute_workflow_init(workflows_path: &Path, config_path: &Path, force: bool)
     }
 
     println!(
-        "Initialized workflows configuration at '{}'",
-        workflows_path.display()
+        "Initialized workflows configuration at '{}' and role skills in '{}'",
+        workflows_path.display(),
+        base_dir.join(".agents/skills").display()
     );
     ExitCode::Success.as_i32()
+}
+
+fn write_missing_skills(base_dir: &Path, skills: &[(String, &str)]) -> anyhow::Result<()> {
+    let root = fs::canonicalize(base_dir)?;
+    for (relative, content) in skills {
+        let path = resolve_contained_path(&root, relative, "role skill")
+            .map_err(|d| anyhow::anyhow!(d.message))?;
+        if path.is_file() {
+            continue;
+        }
+        fs::create_dir_all(path.parent().unwrap())
+            .and_then(|()| fs::File::create_new(&path))
+            .and_then(|mut file| file.write_all(content.as_bytes()))
+            .with_context(|| format!("cannot create '{}'", path.display()))?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]

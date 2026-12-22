@@ -70,6 +70,72 @@ fn init_version_a37_no_match_and_a44_offline_validate() {
     assert_eq!(run_miss.status.code(), Some(4));
 }
 
+#[test]
+fn workflow_init_binds_each_role_to_its_own_project_skill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let existing = root.join(".agents/skills/backend");
+    fs::create_dir_all(&existing).unwrap();
+    fs::write(existing.join("SKILL.md"), "Team skill").unwrap();
+    let args = ["workflow", "--workflows", "project/workflows.yaml", "init"];
+    let init = run_spectl(&args, &[], tmp.path());
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let path = root.join("workflows.yaml");
+    let initial = spectl_workflow::compile_workflows(&path).unwrap();
+    assert_eq!(initial.roles.len(), 8);
+    assert!(!initial.roles.contains_key("frontend"));
+    assert!(!root.join(".agents/skills/spectl-frontend").exists());
+    assert!(!root.join(".spectl").exists());
+    for (name, role) in &initial.roles {
+        let skill = format!(".agents/skills/spectl-{name}/SKILL.md");
+        assert_eq!(role.skills, [skill.as_str()], "{name}");
+        let text = fs::read_to_string(root.join(skill)).unwrap();
+        assert!(text.starts_with(&format!("---\nname: spectl-{name}\n")));
+        assert!(!text.split_once("\n---\n").unwrap().1.trim().is_empty());
+    }
+
+    let backend = root.join(&initial.roles["backend"].skills[0]);
+    fs::write(&backend, "Local coding conventions").unwrap();
+    fs::create_dir(root.join("web")).unwrap();
+    let mut force = args.to_vec();
+    force.push("--force");
+    let update = run_spectl(&force, &[], tmp.path());
+    assert!(
+        update.status.success(),
+        "{}",
+        String::from_utf8_lossy(&update.stderr)
+    );
+    let updated = spectl_workflow::compile_workflows(&path).unwrap();
+    let frontend = &updated.roles["frontend"];
+    assert_eq!(frontend.skills, [".agents/skills/spectl-frontend/SKILL.md"]);
+    let text = fs::read_to_string(root.join(&frontend.skills[0])).unwrap();
+    assert!(text.starts_with("---\nname: spectl-frontend\n"));
+    assert_eq!(
+        fs::read_to_string(existing.join("SKILL.md")).unwrap(),
+        "Team skill"
+    );
+    assert_eq!(
+        fs::read_to_string(backend).unwrap(),
+        "Local coding conventions"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn workflow_init_refuses_symlinks_in_role_skill_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join(".agents")).unwrap();
+    let init = run_spectl(&["workflow", "init", "--force"], &[], tmp.path());
+    assert_eq!(init.status.code(), Some(2));
+    assert!(!tmp.path().join("workflows.yaml").exists());
+    assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+}
+
 /// A28–A32, A38, A41–A43: Strict Known-Failure regression ratchet, JUnit/JSON stdout purity,
 /// atomic report file protections, and `spectl next` backlog ordering.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

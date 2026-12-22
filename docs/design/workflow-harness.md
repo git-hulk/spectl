@@ -143,27 +143,26 @@ defaults:
 # 1. Top-level shared role pool: define once, reuse by name across multiple workflows
 roles:
   reproducer:
-    description: "Reproduce the bug locally. Return the exact steps as a read-only Bash regressionScript that checks the expected behavior, or explain why reproduction failed."
+    skills: [".agents/skills/spectl-reproducer/SKILL.md"]
   codebase:
-    description: "Research codebase module boundaries, upstream/downstream call graphs, and adjacent implementations"
+    skills: [".agents/skills/spectl-codebase/SKILL.md"]
   contracts:
-    description: "Research external API specifications, backward compatibility, and data model constraints"
+    skills: [".agents/skills/spectl-contracts/SKILL.md"]
   orchestrator:
-    description: "Synthesize research evidence, define cross-module interface contracts, and decompose implementation shards"
+    skills: [".agents/skills/spectl-orchestrator/SKILL.md"]
   backend:
+    skills: [".agents/skills/spectl-backend/SKILL.md"]
     runtime: codex
     writablePaths: ["crates/**", "internal/**"]
-    skills: ["~/.agents/skills/wise-coding/SKILL.md"]
   frontend:
+    skills: [".agents/skills/spectl-frontend/SKILL.md"]
     writablePaths: ["web/**"]
-    skills: ["~/.agents/skills/impeccable/SKILL.md"]
   design:
-    description: "Review module orthogonality, minimal public surface area, and adherence to top-level design contracts"
+    skills: [".agents/skills/spectl-design/SKILL.md"]
   correctness:
-    skills: ["~/.agents/skills/wise-code-review/SKILL.md"]
-    description: "Review business logic, boundary conditions, error handling, and resource lifecycles"
+    skills: [".agents/skills/spectl-correctness/SKILL.md"]
   security:
-    description: "Review authentication/authorization, cross-tenant data isolation, and secret leakage"
+    skills: [".agents/skills/spectl-security/SKILL.md"]
 
 # 2. Multi-workflow orchestration: compose shared roles above, controlling concurrency and order via mode and requires
 workflows:
@@ -251,6 +250,7 @@ Field constraints and static/runtime semantics:
 - **`defaults`** (global defaults overridable per workflow or role):
   - `runtime` (default `"claude"`), `maxParallel` (`1..=32`, default `4`), `maxRounds` (`1..=10`, default `3`), `portsPerShard` (`1..=16`, default `3`), `shardEnv` (dynamic port template map), and `protectedPaths` (at runtime, `workflows.yaml` itself—plus `spectl.config.yaml`, `knownFailuresFile`, and `specDir/**` whenever `spectl.config.yaml` is present—are automatically merged into the immutable set).
 - **`roles.<name>`** (top-level reusable role pool):
+  - `spectl workflow init` creates `.agents/skills/spectl-<role>/SKILL.md` alongside the workflow configuration for each generated role, including `frontend` when detected. Edit these files to customize the role procedures and commit them with the configuration. The runner resolves relative `skills` paths from the workflow directory and includes the file contents in each role's prompt or custom command input.
   - Centrally declares each role's `runtime` (`"claude" | "codex" | "custom"`), optional `model`, `command` (`configScriptBlock`), `description`, `skills`, `instructions`, `writablePaths` (enforced only in `implement` stages), and `timeout`.
   - An explicit `model` is passed as `--model` for built-in agents or as the optional `model` field in the JSON input of a role command. A stage can override the role model. Changing the runtime clears an inherited model. Omitting the model preserves runtime defaults. The [workbench](workflow-web.md#node-status-and-runtime) records the requested identifier with the run.
   - Built-in agents run with **Full Access** in every stage. Codex uses `--dangerously-bypass-approvals-and-sandbox` and Claude Code uses `--dangerously-skip-permissions`. A role with a custom `command` controls its own permissions. Use a trusted repository and an isolated runner. Worktree checks cannot prevent changes elsewhere on the host.
@@ -299,7 +299,7 @@ Add three Draft 2020-12 JSON Schemas under `schemas/v1alpha1/`:
 Add a top-level `spectl workflow` subcommand group in `spectl-cli` ([cli.rs](../../crates/spectl-cli/src/cli.rs)) sharing `--workflows <PATH>` (default `./workflows.yaml`):
 
 ```bash
-spectl workflow init                                      # Detect repo stack and scaffold workflows.yaml (feature / fixes / code-review)
+spectl workflow init                                      # Detect repo stack and scaffold workflows.yaml and role skills
 spectl workflow list                                      # Validate offline and list available workflows with stage & role topology
 spectl workflow run --type "feature" --goal "..."         # Run the selected workflow through verification, review, and landing
 spectl workflow run --type code-review --goal "Check error handling on this branch"
@@ -309,7 +309,7 @@ spectl workflow runtime list                              # Detect local agent r
 
 | Command | Flags | Behavior |
 | --- | --- | --- |
-| `spectl workflow init` | `[--force]` | Auto-detect repository stack (`Cargo.toml`, `go.mod`, `package.json`, `pyproject.toml`, `Makefile`, plus optional `spectl.config.yaml`) and generate a `workflows.yaml` containing `feature` (default), `fixes`, and `code-review` in the current directory (refusing to overwrite an existing file unless `--force` is set). |
+| `spectl workflow init` | `[--force]` | Auto-detect the repository stack (`Cargo.toml`, `go.mod`, `package.json`, `pyproject.toml`, `Makefile`, plus optional `spectl.config.yaml`) and generate `workflows.yaml` with `feature` (default), `fixes`, `code-review` and their role skills. Use `--force` to replace the workflow configuration. Existing skill files are preserved. |
 | `spectl workflow list` | `[--format console\|json]` | Validate `workflows.yaml` schema, `roles` references, and acyclic stage `requires` topology completely offline, then print declared workflows (e.g., `code-review`, `feature` [default], `fixes`) and their stage graphs in deterministic order. |
 | `spectl workflow run` | `[--type <NAME>] --goal <TEXT> [--commit] [--format console\|json] [--output <PATH>]` | Execute the workflow selected by `--type` (defaulting to `defaultWorkflow`): freeze `BaselineManifest`, advance the stage DAG, isolate external `git worktree`s and dynamic ports, run bounded rework loops, run full integrated verification, land changes into the main working tree, and update the shared SQLite snapshot throughout execution. |
 | `spectl workflow web` | `[--port <PORT>]` | Serve the local [workflow workbench](workflow-web.md) with the same task history as the CLI. |
