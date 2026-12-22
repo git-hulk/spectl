@@ -526,6 +526,140 @@ async fn conflicting_rebase_keeps_the_reviewed_diff_and_checkout() {
 }
 
 #[tokio::test]
+async fn selected_branch_receives_only_the_confirmed_candidate() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let server = Server::new(root);
+    let ws = server.get("workspace").await;
+    let launch = json!({"branch":"main","baseSha":ws["baseSha"],"workflow":"feature",
+        "goal":"Update data","workflowDigest":ws["workflowDigest"]});
+    let run = server.post("runs", &launch).await;
+    let id = run["runId"].as_str().unwrap();
+    let task = server.wait(id).await;
+    let sha = task["candidateSha"].as_str().unwrap();
+    let base = ws["baseSha"].as_str().unwrap();
+    git(root, &["branch", "release/test"]);
+    git(root, &["branch", "spectl-wf/test/integration"]);
+    git(root, &["worktree", "add", "-b", "busy", "../busy"]);
+    git(root, &["tag", "tag-only"]);
+    let land = format!("runs/{id}/landings");
+    let mut confirm = json!({"branch":"main","baseSha":base,"candidateSha":sha,
+        "targetBranch":"release/test","targetCurrent":false});
+    git(root, &["switch", "release/test"]);
+    server
+        .request(&land, Some(&confirm), StatusCode::CONFLICT)
+        .await;
+    git(root, &["switch", "main"]);
+    fs::write(root.join("src/data"), "my edits\n").unwrap();
+    let path = format!("runs/{id}/changes");
+    let changes = server.get(&path).await;
+    let branches = changes["branches"].as_array().unwrap();
+    assert_eq!(branches.len(), 3);
+    assert!(
+        branches
+            .iter()
+            .any(|b| b["name"] == "busy" && b["busy"] == true)
+    );
+    assert!(
+        branches
+            .iter()
+            .any(|b| b["name"] == "release/test" && b["headSha"] == base)
+    );
+
+    for invalid in [
+        "main",
+        "busy",
+        "missing",
+        "tag-only",
+        "spectl-wf/test/integration",
+        "HEAD~1",
+    ] {
+        confirm["targetBranch"] = json!(invalid);
+        confirm["targetCurrent"] = json!(invalid == "main");
+        server
+            .request(&land, Some(&confirm), StatusCode::CONFLICT)
+            .await;
+    }
+    confirm["targetBranch"] = json!("release/test");
+    git(root, &["branch", "-D", "release/test"]);
+    server
+        .request(&land, Some(&confirm), StatusCode::CONFLICT)
+        .await;
+    git(root, &["branch", "release/test"]);
+    assert_eq!(server.post(&land, &confirm).await["delivery"], "landed");
+    assert_eq!(server.post(&land, &confirm).await["delivery"], "landed");
+    assert_eq!(git(root, &["rev-parse", "release/test"]), sha);
+    assert_eq!(git(root, &["branch", "--show-current"]), "main");
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), base);
+    assert_eq!(
+        fs::read_to_string(root.join("src/data")).unwrap(),
+        "my edits\n"
+    );
+    drop(server);
+    let server = Server::new(root);
+    assert_eq!(server.get(&path).await["branch"], "release/test");
+    confirm["targetBranch"] = json!("main");
+    server
+        .request(&land, Some(&confirm), StatusCode::CONFLICT)
+        .await;
+}
+
+#[tokio::test]
+async fn selected_branch_with_a_different_tip_requires_its_own_verification() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    git(root, &["branch", "release"]);
+    fs::write(root.join("main-only"), "main change").unwrap();
+    git(root, &["add", "main-only"]);
+    git(
+        root,
+        &["commit", "-m", "Advance main beyond the release point"],
+    );
+    let server = Server::new(root);
+    let ws = server.get("workspace").await;
+    let launch = json!({"branch":"main","baseSha":ws["baseSha"],"workflow":"feature",
+        "goal":"Update data","workflowDigest":ws["workflowDigest"]});
+    let run = server.post("runs", &launch).await;
+    let id = run["runId"].as_str().unwrap();
+    let task = server.wait(id).await;
+    git(root, &["switch", "release"]);
+    fs::write(root.join("release"), "keep").unwrap();
+    git(root, &["add", "release"]);
+    git(root, &["commit", "-m", "Release changes"]);
+    let tip = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["switch", "main"]);
+    let land = format!("runs/{id}/landings");
+    let rebase = format!("runs/{id}/rebases");
+    let mut request = json!({"branch":"main","targetBranch":"release",
+        "baseSha":ws["baseSha"],"candidateSha":task["candidateSha"]});
+    server
+        .request(&land, Some(&request), StatusCode::CONFLICT)
+        .await;
+    request["headSha"] = ws["baseSha"].clone();
+    server
+        .request(&rebase, Some(&request), StatusCode::CONFLICT)
+        .await;
+    request["headSha"] = json!(tip);
+    server.post(&rebase, &request).await;
+    let changes = server.get(&format!("runs/{id}/changes")).await;
+    assert_eq!(changes["branch"], "release");
+    assert_eq!(changes["baseSha"], tip);
+    assert_eq!(git(root, &["rev-parse", "release"]), tip);
+    let confirm = json!({"branch":"release","targetBranch":"release",
+        "baseSha":tip,"candidateSha":changes["candidateSha"]});
+    server.post(&land, &confirm).await;
+    assert_eq!(
+        git(root, &["rev-parse", "release"]),
+        changes["candidateSha"]
+    );
+    assert_eq!(git(root, &["show", "release:src/data"]), "revised");
+    assert_eq!(git(root, &["show", "release:release"]), "keep");
+    assert_eq!(git(root, &["ls-tree", "release", "main-only"]), "");
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), ws["baseSha"]);
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
+}
+
+#[tokio::test]
 async fn live_commands_pair_with_outputs_and_leave_only_the_final_reply() {
     use std::os::unix::fs::PermissionsExt;
 

@@ -76,11 +76,13 @@ Start requests are deduplicated in SQLite. A running owner observes stop request
 
 CLI runs preserve their current behavior. The default applies a patch and `--commit` fast-forwards. Web runs use the same sandbox, verification, protected paths and fresh reviews. Require a named branch and an unchanged launch baseline. After all configured gates pass retain the exact integration commit at `refs/spectl/candidates/<run-id>` before temporary worktrees are cleaned up. Unchanged trees, failures and cancellations have no merge action.
 
-Read a UTF-8 diff capped at 1 MiB and 20,000 lines between the two stored commits with external diff and text conversion disabled. A confirmation includes the full base, candidate and branch the user inspected. Under the repository delivery lock check the task, ref, ancestry, current branch, HEAD and clean worktree again. Only fast-forward to the exact candidate. Reject a stale base or replaced ref, keep the candidate available for inspection and never force, push or open a pull request. Persist the result before deleting the matching ref. Reopening history must never retry a Git write automatically.
+Read a UTF-8 diff capped at 1 MiB and 20,000 lines between the two stored commits with external diff and text conversion disabled. In **Changes**, the **Target branch** selector defaults to the task's branch and lists existing local branches. Exclude workflow sandbox refs and disable branches checked out in another worktree.
 
-When the target branch advances, **Changes → Rebase & Verify** replays the retained commits onto the displayed local HEAD in an isolated worktree. It runs only the workflow's integration checks and configured profile from that commit. Local edits stay out of verification. The original run and reviews remain available. A conflict, failed check or changed target leaves the previous candidate intact.
+If the target points to the verified base, choose **Merge into branch → Confirm merge**. Under the repository delivery lock, recheck the task, candidate ref, ancestry, target tip and checkout state. Fast-forward the current branch only with a clean worktree. For an inactive branch, atomically update its ref from the verified base to the exact candidate without switching branches or touching local edits. Reject stale confirmations and never force, push or open a pull request. Persist the destination and result before deleting the matching candidate ref. Reopening history must never retry a Git write automatically.
 
-On success the same task shows the new commit pair and diff. Review it and choose **Merge into branch → Confirm merge** with a clean checkout. The original confirmation cannot authorize a rebased candidate. The latest verified base, manifest digest and summary are recorded in `trace.rebase`.
+If the target points to a different commit, **Changes → Rebase & Verify** replays the retained commits onto the selected branch tip in an isolated worktree. It runs only the workflow's integration checks and configured profile from that commit. Local edits stay out of verification. The original run and reviews remain available. A conflict, failed check or changed target leaves the previous candidate intact.
+
+On success the same task shows the selected destination, new commit pair and diff. Review it and confirm the merge separately. The original confirmation cannot authorize a rebased candidate. The latest verified base, manifest digest and summary are recorded in `trace.rebase`.
 
 ## Local API and verification
 
@@ -91,8 +93,10 @@ The browser polls once per second while active and every three seconds when idle
 | Launch | `Idempotency-Key` header and `{workflow, goal, branch, baseSha, workflowDigest}` |
 | Recent history | Latest 100 runs ordered by start, each with a run ID and revision |
 | Detail | `{source, branch, revision, hostState, delivery, candidateSha, status, trace}` |
-| Changes | `{branch, baseSha, candidateSha, patch, clean, current, headSha}`. `headSha` is null on a different branch. |
-| POST `/runs/{id}/rebases` | `{branch, baseSha, candidateSha, headSha}` |
-| Confirm | `{branch, baseSha, candidateSha}` |
+| Changes | `{branch, baseSha, candidateSha, patch, clean, current, headSha, branches}`. Top-level `headSha` is null on a different branch. Each branch includes `{name, headSha, current, busy}`. |
+| POST `/runs/{id}/rebases` | `{branch, baseSha, candidateSha, targetBranch, headSha}` with the selected branch's tip. |
+| POST `/runs/{id}/landings` | `{branch, baseSha, candidateSha, targetBranch, targetCurrent}` with the selected branch's checkout state. |
+
+`branch` identifies the task's recorded destination and `targetBranch` selects a local branch for this operation. Older clients that omit the selection can only deliver to the task's checked-out branch.
 
 Test against temporary Git repositories with deterministic custom agents. Cover parallel execution, rejection followed by approval, cross-process status and stop, stale or dirty targets, restart and confirmed delivery. Verify the existing example contracts against the local mock and run the workspace regression suite.

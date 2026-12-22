@@ -155,7 +155,15 @@ impl WorktreeSandbox {
         }
 
         let base_git_sha = git_rev_parse_head(&canon_repo)?;
-        let cache_root = workflow_cache_root(&canon_repo)?;
+        Self::create_at(&canon_repo, run_id, &base_git_sha)
+    }
+
+    pub(crate) fn create_at(
+        canon_repo: &Path,
+        run_id: &str,
+        base_git_sha: &str,
+    ) -> Result<Self, WorkflowDiagnostic> {
+        let cache_root = workflow_cache_root(canon_repo)?;
         let run_dir = cache_root.join(run_id);
         let integration_dir = run_dir.join("integration");
         let integration_branch = format!("spectl-wf/{run_id}/integration");
@@ -171,25 +179,25 @@ impl WorktreeSandbox {
         })?;
 
         run_git(
-            &canon_repo,
+            canon_repo,
             &[
                 "worktree",
                 "add",
                 "-b",
                 &integration_branch,
                 integration_dir.to_string_lossy().as_ref(),
-                &base_git_sha,
+                base_git_sha,
             ],
             "create integration worktree",
         )?;
 
         Ok(Self {
-            repo_root: canon_repo,
+            repo_root: canon_repo.to_owned(),
             run_id: run_id.to_string(),
             run_dir,
             integration_dir,
             integration_branch,
-            base_git_sha,
+            base_git_sha: base_git_sha.to_owned(),
             shard_branches: Vec::new(),
             cleaned: false,
         })

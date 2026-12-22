@@ -243,13 +243,13 @@ impl TaskDb {
             .context("Another task is updating this checkout.")
     }
 
-    pub(crate) fn delivery(&self, id: &str, from: &str, to: &str) -> Result<()> {
+    pub(crate) fn delivery(&self, id: &str, from: &str, to: &str, branch: &str) -> Result<()> {
         let conn = connect(&self.0, true)?;
         ensure!(
             conn.execute(
-                "UPDATE runs SET delivery=?1,revision=revision+1 WHERE id=?2 AND delivery=?3
+                "UPDATE runs SET delivery=?1,branch=?4,revision=revision+1 WHERE id=?2 AND delivery=?3
             AND host='finished' AND source='web'",
-                params![to, id, from]
+                params![to, id, from, branch]
             )? == 1,
             "Task delivery has changed."
         );
@@ -262,14 +262,15 @@ impl TaskDb {
         previous: &str,
         candidate: &str,
         verification: &RebaseVerification,
+        branch: &str,
     ) -> Result<()> {
         let conn = connect(&self.0, true)?;
         ensure!(
             conn.execute(
                 "UPDATE runs SET candidate=?1,trace=json_set(trace,'$.rebase',json(?2)),
-                 delivery='pending_review',revision=revision+1
+                 delivery='pending_review',branch=?5,revision=revision+1
                  WHERE id=?3 AND candidate=?4 AND delivery='rebasing' AND host='finished' AND source='web'",
-                params![candidate, serde_json::to_string(verification)?, id, previous]
+                params![candidate, serde_json::to_string(verification)?, id, previous, branch]
             )? == 1,
             "Task delivery has changed."
         );
@@ -312,15 +313,17 @@ impl TaskDb {
                 continue;
             }
             if task.delivery == "rebasing" {
-                self.delivery(&id, "rebasing", "pending_review")?;
+                self.delivery(&id, "rebasing", "pending_review", &task.branch)?;
             } else if task.delivery == "landing" {
                 if let Ok(_guard) = self.delivery_lock() {
-                    let landed = crate::delivery::head(root).ok() == task.candidate_sha
-                        && crate::delivery::branch(root).is_ok_and(|b| b == task.branch);
+                    let landed = crate::delivery::local_branches(root)?.iter().any(|b| {
+                        b.name == task.branch && Some(&b.head_sha) == task.candidate_sha.as_ref()
+                    });
                     self.delivery(
                         &id,
                         "landing",
                         if landed { "landed" } else { "pending_review" },
+                        &task.branch,
                     )?;
                 }
             } else if task.status.state == WorkflowRunState::Running {

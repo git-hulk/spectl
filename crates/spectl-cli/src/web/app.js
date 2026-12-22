@@ -753,18 +753,29 @@ function changes() {
   if (diffError) return `<div class="empty"><p>${esc(diffError)}</p>${button('tab3', 'Retry', 'redo')}</div>`
   if (!diff) return empty('Loading changes', 'Comparing the base and candidate commits.')
   const merged = task.delivery === 'landed'
-  let action = '', note = ''
+  const branch = diff.destination
+  let picker = '', action = '', note = ''
   if (task.delivery === 'rebasing' || diff.rebasing) {
     note = '<div class="note" role="status">Replaying the reviewed commits and running integration checks in an isolated worktree…</div>'
   } else if (pending(task)) {
-    if (!diff.current && diff.headSha) {
-      action = button('rebase', 'Rebase &amp; Verify', 'redo', 'btn primary')
-      note = `<div class="note">${esc(diff.branch)} moved to <code>${diff.headSha.slice(0, 10)}</code>. Replay these changes and run only verification. Your checkout stays untouched until you confirm the merge.</div>`
-    } else if (!diff.current || !diff.clean) {
+    picker = `<label class="merge-target" for="merge-branch">Target branch
+      <select id="merge-branch">
+        ${branch ? '' : '<option selected disabled>Choose a local branch</option>'}
+        ${diff.branches.map((b) =>
+          `<option value="${esc(b.name)}"${b === branch ? ' selected' : ''}${b.busy ? ' disabled' : ''}>${esc(b.name)}${b.busy ? ' (in another worktree)' : b.current ? ' (current)' : ''}</option>`,
+        ).join('')}
+      </select></label>`
+    if (!branch || branch.busy) {
       action = button('tab3', 'Recheck', 'redo')
-      note = `<div class="note bad">${diff.current ? 'Commit or stash local changes before merging.' : 'Switch back to ' + esc(diff.branch) + ' and recheck.'}</div>`
+      note = '<div class="note">Choose an available local branch to merge into.</div>'
+    } else if (branch.headSha !== diff.baseSha) {
+      action = button('rebase', 'Rebase &amp; Verify', 'redo', 'btn primary')
+      note = `<div class="note">${esc(branch.name)} is at <code>${branch.headSha.slice(0, 10)}</code>. Replay these changes there and run only verification before merging.</div>`
+    } else if (branch.current && !diff.clean) {
+      action = button('tab3', 'Recheck', 'redo')
+      note = '<div class="note bad">Commit or stash local changes before merging into the current branch.</div>'
     } else {
-      action = button('merge', 'Merge into ' + esc(diff.branch), 'branch', 'btn primary')
+      action = button('merge', 'Merge into ' + esc(branch.name), 'branch', 'btn primary')
     }
     if (diff.rebaseError)
       note = `<div class="note bad" role="alert"><p>${esc(diff.rebaseError)}</p>${button('tab3', 'Recheck', 'redo', 'link')}</div>`
@@ -774,13 +785,15 @@ function changes() {
     : task.integratedVerify ? 'Integration checks passed' : 'Workflow passed'
   return `<section class="panel">
     <div class="between sectionHd"><div><h2>${merged ? 'Merged into local ' + esc(diff.branch) : 'Candidate ready for review'}</h2>
-      <p class="group"><code title="${diff.baseSha} → ${diff.candidateSha}">${esc(diff.branch)} · ${diff.baseSha.slice(0, 10)} → ${diff.candidateSha.slice(0, 10)}</code>
+      <p class="group"><code title="${diff.baseSha} → ${diff.candidateSha}">${diff.baseSha.slice(0, 10)} → ${diff.candidateSha.slice(0, 10)}</code>
       ${badge(checks, 'good', 'ok')}</p>
-      ${task.trace.rebase ? `<small>${esc(task.trace.rebase.summary)}</small>` : ''}</div>${action}
+      ${task.trace.rebase ? `<small>${esc(task.trace.rebase.summary)}</small>` : ''}</div>
+      ${picker ? `<div class="group merge-controls">${picker}${action}</div>` : ''}
     </div>${note}<div class="patch">${diff.html}</div></section>`
 }
 async function loadDiff() {
   const runId = task.runId
+  const previous = diff?.candidateSha === task.candidateSha ? diff?.destination?.name : null
   diff = null
   diffError = ''
   render()
@@ -799,6 +812,7 @@ async function loadDiff() {
     })
     diff = {
       ...data,
+      destination: data.branches.find((b) => b.name === (previous || data.branch)),
       html: DOMPurify.sanitize(html, {
         FORBID_TAGS: ['style', 'img', 'a', 'input', 'form'],
         FORBID_ATTR: ['style'],
@@ -974,7 +988,7 @@ async function refresh() {
     if (currentEpoch !== epoch || data.revision < task.revision) return
     const oldCandidate = task.candidateSha
     setTask(data)
-    if (tab === 3 && task.candidateSha !== oldCandidate) return loadDiff()
+    if (tab === 3 && (task.candidateSha !== oldCandidate || (diff && task.branch !== diff.branch))) return loadDiff()
     render()
   } else if (running(task) && tab !== 2) {
     task.at = Math.max(task.at, (Date.now() - task.start) / 1000)
@@ -1025,11 +1039,13 @@ async function act(action) {
     await refresh()
   } else if (action === 'rebase') {
     const selection = diff
-    const { branch, baseSha, candidateSha, headSha } = selection
+    const { branch, baseSha, candidateSha, destination } = selection
     selection.rebasing = true
     render()
     try {
-      await api('runs/' + task.runId + '/rebases', { branch, baseSha, candidateSha, headSha })
+      await api('runs/' + task.runId + '/rebases', {
+        branch, baseSha, candidateSha, targetBranch: destination.name, headSha: destination.headSha,
+      })
     } catch (e) {
       selection.rebaseError = e.message
     } finally {
@@ -1038,10 +1054,11 @@ async function act(action) {
     await refresh()
     if (diff === selection && tab === 3) render()
   } else if (action === 'merge') {
-    target = { branch: diff.branch, baseSha: diff.baseSha, candidateSha: diff.candidateSha }
+    const { branch, baseSha, candidateSha, destination } = diff
+    target = { branch, baseSha, candidateSha, targetBranch: destination.name, targetCurrent: destination.current }
     popup(
-      'Merge into ' + esc(target.branch) + '?',
-      `<div class="content"><p>Fast-forward your local branch to the reviewed commit. Nothing will be pushed.</p>
+      'Merge into ' + esc(target.targetBranch) + '?',
+      `<div class="content"><p>Fast-forward this local branch to the reviewed commit. ${target.targetCurrent ? 'Your working tree will update.' : 'Your current checkout will stay unchanged.'} Nothing will be pushed.</p>
       <dl><dt>Base</dt><dd><code>${target.baseSha}</code></dd><dt>Candidate</dt><dd><code>${target.candidateSha}</code></dd></dl></div>`,
       'Confirm merge',
       'land',
@@ -1053,6 +1070,13 @@ async function act(action) {
     updateWorkspace(await api('workspace'))
   }
 }
+document.addEventListener('change', (event) => {
+  if (event.target.id !== 'merge-branch') return
+  diff.destination = diff.branches.find((b) => b.name === event.target.value)
+  diff.rebaseError = ''
+  render()
+  $('#merge-branch')?.focus({ preventScroll: true })
+})
 document.addEventListener('click', async (event) => {
   const control = event.target.closest('button[data-action]')
   if (!control || control.disabled) return

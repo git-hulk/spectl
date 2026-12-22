@@ -274,14 +274,14 @@ async fn changes(State(app): State<App>, Path(id): Path<String>) -> Api {
         let patch = delivery::patch(&app.root, &task)?;
         let clean = delivery::clean(&app.root)?;
         let base = delivery::delivery_base(&task);
-        let head = if delivery::branch(&app.root).is_ok_and(|branch| branch == task.branch) {
-            Some(delivery::head(&app.root)?)
-        } else {
-            None
-        };
+        let branches = delivery::local_branches(&app.root)?;
+        let head = branches
+            .iter()
+            .find(|b| b.current && b.name == task.branch)
+            .map(|b| b.head_sha.as_str());
         Ok(json!({
-            "branch": task.branch, "baseSha": base, "headSha": head,
-            "candidateSha": task.candidate_sha, "clean": clean, "current": head.as_deref() == Some(base),
+            "branch": task.branch, "branches": branches, "baseSha": base, "headSha": head,
+            "candidateSha": task.candidate_sha, "clean": clean, "current": head == Some(base),
             "patch": mask_secrets_and_controls(&patch,&project_secrets(&app.config))
         }))
     })

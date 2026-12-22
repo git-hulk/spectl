@@ -6,7 +6,7 @@ use crate::{
     WorktreeSandbox, compile_workflows, expand_shard_env, lease_ports, run_verify_stage,
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use spectl_core::evidence::mask_secrets_and_controls;
 use std::io::Read;
 use std::path::Path;
@@ -52,6 +52,55 @@ pub fn clean(root: &Path) -> Result<bool> {
     Ok(git(root, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty())
 }
 
+#[derive(PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalBranch {
+    pub name: String,
+    pub head_sha: String,
+    pub current: bool,
+    pub busy: bool,
+}
+
+pub fn local_branches(root: &Path) -> Result<Vec<LocalBranch>> {
+    let format = "--format=%(refname:strip=2)%09%(objectname)%09%(HEAD)%09%(symref)%09%(if)%(worktreepath)%(then)1%(else)0%(end)";
+    let refs = git(root, &["for-each-ref", format, "refs/heads/"])?;
+    Ok(refs
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let name = fields.next()?;
+            let head_sha = fields.next()?;
+            let current = fields.next()? == "*";
+            if !fields.next()?.is_empty() || name.starts_with("spectl-wf/") {
+                return None;
+            }
+            Some(LocalBranch {
+                name: name.to_owned(),
+                head_sha: head_sha.to_owned(),
+                current,
+                busy: !current && fields.next()? == "1",
+            })
+        })
+        .collect())
+}
+
+fn target(root: &Path, original: &str, selected: Option<&str>) -> Result<LocalBranch> {
+    let branch = local_branches(root)?
+        .into_iter()
+        .find(|b| b.name == selected.unwrap_or(original))
+        .context("The target branch is unavailable. Refresh Changes.")?;
+    ensure!(
+        !branch.busy,
+        "The target branch is checked out in another worktree."
+    );
+    // Older clients only confirmed delivery into the current checkout.
+    ensure!(
+        selected.is_some() || branch.current,
+        "The checked-out branch changed."
+    );
+    Ok(branch)
+}
+
 fn candidate_ref(id: &str) -> String {
     format!("refs/spectl/candidates/{id}")
 }
@@ -81,6 +130,8 @@ pub(crate) fn publish(
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Confirmation {
     pub branch: String,
+    pub target_branch: Option<String>,
+    pub target_current: Option<bool>,
     pub base_sha: String,
     pub candidate_sha: String,
 }
@@ -89,6 +140,7 @@ pub struct Confirmation {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RebaseRequest {
     pub branch: String,
+    pub target_branch: Option<String>,
     pub base_sha: String,
     pub candidate_sha: String,
     pub head_sha: String,
@@ -279,9 +331,10 @@ pub async fn rebase(
     let sha = candidate(&task)?;
     let base = delivery_base(&task);
     let latest = &expected.head_sha;
+    let selected = expected.target_branch.as_deref();
     let check_target = || -> Result<()> {
         ensure!(
-            branch(root)? == task.branch && head(root)? == *latest,
+            target(root, &task.branch, selected)?.head_sha == *latest,
             "The branch or HEAD changed. Refresh Changes and try again."
         );
         Ok(())
@@ -298,20 +351,21 @@ pub async fn rebase(
         );
         check_target()?;
         let reference = check_ref(root, id, base, sha)?;
-        git(root, &["merge-base", "--is-ancestor", base, latest])
-            .context("The target no longer contains the reviewed base.")?;
-        db.delivery(id, "pending_review", "rebasing")?;
+        if selected.is_some_and(|name| name != task.branch) {
+            git(root, &["merge-base", base, latest])
+                .context("The target has no common history with the reviewed base.")?;
+        } else {
+            git(root, &["merge-base", "--is-ancestor", base, latest])
+                .context("The target no longer contains the reviewed base.")?;
+        }
+        db.delivery(id, "pending_review", "rebasing", &task.branch)?;
         reference
     };
 
     // Do not hold the checkout lock or a database transaction while checks run.
     let result = async {
-        let sandbox = WorktreeSandbox::create(root, &next_workflow_run_id(), false)
+        let sandbox = WorktreeSandbox::create_at(root, &next_workflow_run_id(), latest)
             .map_err(|d| anyhow::anyhow!(d.message))?;
-        ensure!(
-            sandbox.base_git_sha() == latest,
-            "The target commit changed."
-        );
         let dir = sandbox.integration_dir();
         let workflows = dir.join(
             workflows
@@ -336,7 +390,13 @@ pub async fn rebase(
         let _lock = db.delivery_lock()?;
         check_target()?;
         git(root, &["update-ref", &reference, &rebased, sha])?;
-        if let Err(e) = db.save_rebase(id, sha, &rebased, &verification) {
+        if let Err(e) = db.save_rebase(
+            id,
+            sha,
+            &rebased,
+            &verification,
+            selected.unwrap_or(&task.branch),
+        ) {
             git(root, &["update-ref", &reference, sha, &rebased])?;
             return Err(e);
         }
@@ -344,7 +404,7 @@ pub async fn rebase(
     }
     .await;
     if result.is_err() {
-        db.delivery(id, "rebasing", "pending_review")?;
+        db.delivery(id, "rebasing", "pending_review", &task.branch)?;
     }
     result
 }
@@ -354,10 +414,14 @@ pub fn land(root: &Path, db: &TaskDb, id: &str, expected: &Confirmation) -> Resu
     let task = db.get(id)?.context("Unknown task.")?;
     let sha = candidate(&task)?;
     let base = delivery_base(&task);
+    let selected = expected.target_branch.as_deref();
+    let confirmed = if task.delivery == "landed" {
+        selected.unwrap_or(&expected.branch)
+    } else {
+        &expected.branch
+    };
     ensure!(
-        expected.base_sha == base
-            && expected.candidate_sha == sha
-            && expected.branch == task.branch,
+        expected.base_sha == base && expected.candidate_sha == sha && confirmed == task.branch,
         "The selection changed. Review the commits again."
     );
     if task.delivery == "landed" {
@@ -368,34 +432,63 @@ pub fn land(root: &Path, db: &TaskDb, id: &str, expected: &Confirmation) -> Resu
         "Wait for verification to finish."
     );
     let reference = check_ref(root, id, base, sha)?;
+    let destination = target(root, &task.branch, selected)?;
     ensure!(
-        clean(root)?,
-        "Commit or stash local changes before merging."
-    );
-    ensure!(
-        branch(root)? == task.branch && head(root)? == base,
+        destination.head_sha == base
+            && expected
+                .target_current
+                .is_none_or(|current| current == destination.current),
         "The branch or base changed. Refresh Changes before merging."
     );
-    db.delivery(id, "pending_review", "landing")?;
-    if let Err(e) = git(
-        root,
-        &[
-            "merge",
-            "--ff-only",
-            "--no-autostash",
-            "--no-overwrite-ignore",
-            sha,
-        ],
-    ) {
-        db.delivery(id, "landing", "pending_review")?;
+    let name = &destination.name;
+    db.delivery(id, "pending_review", "landing", name)?;
+    if let Err(e) = fast_forward(root, &destination, sha) {
+        db.delivery(id, "landing", "pending_review", &task.branch)?;
         return Err(e);
     }
     ensure!(
-        branch(root)? == task.branch && head(root)? == sha,
-        "Verify the branch and HEAD before continuing."
+        local_branches(root)?
+            .iter()
+            .any(|b| b.name == *name && b.head_sha == sha),
+        "Verify the target branch before continuing."
     );
-    db.delivery(id, "landing", "landed")?;
+    db.delivery(id, "landing", "landed", name)?;
     git(root, &["update-ref", "-d", &reference, sha])
         .context("Merged, but the candidate ref could not be removed.")?;
+    Ok(())
+}
+
+fn fast_forward(root: &Path, destination: &LocalBranch, sha: &str) -> Result<()> {
+    ensure!(
+        !destination.current || clean(root)?,
+        "Commit or stash local changes before merging."
+    );
+    ensure!(
+        local_branches(root)?.contains(destination),
+        "The target branch changed. Refresh Changes before merging."
+    );
+    if destination.current {
+        git(
+            root,
+            &[
+                "merge",
+                "--ff-only",
+                "--no-autostash",
+                "--no-overwrite-ignore",
+                sha,
+            ],
+        )?;
+    } else {
+        git(
+            root,
+            &[
+                "update-ref",
+                "--no-deref",
+                &format!("refs/heads/{}", destination.name),
+                sha,
+                &destination.head_sha,
+            ],
+        )?;
+    }
     Ok(())
 }
