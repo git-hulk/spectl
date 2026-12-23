@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use spectl_core::{compiler::sha256_prefixed, loader::load_document_file};
 use spectl_workflow::{
-    compile_workflows, delivery, github,
+    compile_workflows, data_dir, delivery, github,
     orchestrator::project_secrets,
     tasks::{TaskDb, database_path},
     workflow_cache_root,
@@ -146,12 +146,7 @@ fn read_paths(file: &Path) -> Result<Vec<PathBuf>> {
 
 impl Projects {
     pub(super) fn load(dir: PathBuf, mut workflows: PathBuf, mut config: PathBuf) -> Result<Self> {
-        let file = env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
-            .context("Set HOME or XDG_CONFIG_HOME for workflow projects.")?
-            .join("spectl/projects.yaml");
+        let file = data_dir()?.join("projects.yaml");
         let mut paths = read_paths(&file)?;
         let mut current = None;
         let mut legacy = None;

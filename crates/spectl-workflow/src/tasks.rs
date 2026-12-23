@@ -1,4 +1,5 @@
 //! Shared, checkout-scoped task history. Git objects stay in Git.
+use crate::data::data_dir;
 use crate::sandbox::workflow_cache_root;
 use crate::status::{RebaseVerification, Trace, WorkflowRunState, WorkflowStatus, legacy_status};
 use crate::{WorkflowDiagnostic, WorkflowDiagnosticCode};
@@ -35,21 +36,8 @@ pub(crate) fn diagnostic(error: impl std::fmt::Display) -> WorkflowDiagnostic {
 
 pub fn database_path(root: &Path) -> Result<PathBuf> {
     let cache = workflow_cache_root(root).map_err(|e| anyhow::anyhow!(e.message))?;
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .filter(|s| Path::new(s).is_absolute())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| {
-                PathBuf::from(home).join(if cfg!(target_os = "macos") {
-                    "Library/Application Support"
-                } else {
-                    ".local/state"
-                })
-            })
-        })
-        .context("Set HOME or XDG_STATE_HOME for workflow history")?;
-    Ok(state
-        .join("spectl/workflows")
+    Ok(data_dir()?
+        .join("workflows")
         .join(cache.file_name().unwrap())
         .join("tasks.sqlite3"))
 }
@@ -62,7 +50,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn lock(path: &Path) -> Result<File> {
+pub(crate) fn lock(path: &Path) -> Result<File> {
     let file = File::options()
         .create(true)
         .truncate(false)

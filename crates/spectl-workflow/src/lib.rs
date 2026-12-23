@@ -1,6 +1,7 @@
 //! Deterministic multi-agent workflow compiler, sandbox guardrails, and runtime harness.
 
 pub mod compiler;
+mod data;
 pub mod delivery;
 pub mod error;
 pub mod github;
@@ -19,6 +20,7 @@ pub mod tasks;
 pub mod verify;
 
 pub use compiler::{compile_workflows, load_workflows};
+pub use data::{data_dir, prepare_data_dir};
 pub use error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
 pub use guardrail::{
     BaselineManifest, compute_worktree_state_hash, verify_readonly_unchanged, verify_write_scope,

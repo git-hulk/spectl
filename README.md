@@ -73,7 +73,7 @@ Generated roles can edit any files within their assigned shard except protected 
 
 When the base commit has no workflow file, the runner uses your local `workflows.yaml` and role skills as they are. These files stay out of the task's changes. Commit them to share them with your team. If the base commit has a workflow file, the local copy must match it. CLI `--commit` and merging into the checked-out branch still require a clean checkout.
 
-The [workflow workbench](docs/design/workflow-web.md) shares local SQLite history with `spectl workflow run` and `spectl workflow status`. Web tasks retain the reviewed commit until you confirm a local fast-forward in **Changes**. CLI tasks keep their existing patch and `--commit` behavior.
+The [workflow workbench](docs/design/workflow-web.md) shares local SQLite history with `spectl workflow run` and `spectl workflow status`. History, saved projects and temporary worktrees live in `~/.spectl`. Web tasks retain the reviewed commit until you confirm a local fast-forward in **Changes**. CLI tasks keep their existing patch and `--commit` behavior.
 
 ## To start developing spectl
 

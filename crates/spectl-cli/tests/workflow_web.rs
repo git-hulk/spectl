@@ -67,9 +67,10 @@ workflows:
 fn cli(root: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_spectl"));
     cmd.current_dir(root)
-        .env("XDG_CONFIG_HOME", root.parent().unwrap().join("config"))
-        .env("XDG_STATE_HOME", root.parent().unwrap().join("state"))
-        .env("XDG_CACHE_HOME", root.parent().unwrap().join("cache"))
+        .env("HOME", root.parent().unwrap())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CACHE_HOME")
         .arg("workflow");
     cmd
 }
@@ -497,7 +498,7 @@ async fn delete_task_checks_project_and_revision_and_preserves_git() {
         .await;
     assert_eq!(server.get("runs").await[0]["runId"], id);
     // Reproduce a finished run whose owner is still cleaning up worktrees.
-    let lease = fs::read_dir(temp.path().join("state/spectl/workflows"))
+    let lease = fs::read_dir(temp.path().join(".spectl/workflows"))
         .unwrap()
         .map(|entry| entry.unwrap().path().join(format!("{id}.lock")))
         .find(|path| path.is_file())
@@ -2523,15 +2524,11 @@ async fn web_cancels_cli_run_without_delivering_changes() {
     assert_eq!(git(root, &["status", "--porcelain"]), "");
 }
 
-#[tokio::test]
-async fn read_only_status_then_import_legacy_history_once() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = &temp.path().join("repo");
-    fs::create_dir(root).unwrap();
+fn legacy_run(temp: &tempfile::TempDir, root: &Path) -> (std::path::PathBuf, Value) {
     let cache = spectl_workflow::workflow_cache_root(root).unwrap();
     let dir = temp
         .path()
-        .join("cache/spectl/workflows")
+        .join(".spectl/worktrees")
         .join(cache.file_name().unwrap())
         .join("wf-old");
     fs::create_dir_all(&dir).unwrap();
@@ -2544,6 +2541,58 @@ async fn read_only_status_then_import_legacy_history_once() {
     });
     let path = dir.join("status.json");
     fs::write(&path, old.to_string()).unwrap();
+    (path, old)
+}
+
+#[tokio::test]
+async fn data_from_earlier_releases_moves_once_no_task_uses_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp).canonicalize().unwrap();
+    legacy_run(&temp, root);
+    drop(Server::new(root));
+    let [data, state, config, outside] =
+        [".spectl", "state", "config", "outside"].map(|name| temp.path().join(name));
+    let history = state.join("spectl/workflows");
+    for dir in [&state.join("spectl"), &config.join("spectl"), &outside] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::rename(data.join("workflows"), &history).unwrap();
+    fs::rename(
+        data.join("projects.yaml"),
+        config.join("spectl/projects.yaml"),
+    )
+    .unwrap();
+    fs::remove_dir_all(&data).unwrap();
+    let upgraded = || {
+        let mut cmd = cli(&outside);
+        cmd.env("XDG_STATE_HOME", &state)
+            .env("XDG_CONFIG_HOME", &config);
+        cmd
+    };
+
+    let project = fs::read_dir(&history).unwrap().next().unwrap().unwrap();
+    let owner = fs::File::create(project.path().join("wf-busy.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&owner).unwrap();
+    let busy = upgraded().arg("status").output().unwrap();
+    assert_eq!(busy.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("still working on a task"));
+    assert!(project.path().join("tasks.sqlite3").is_file());
+    drop(owner);
+
+    let server = Server::start(upgraded());
+    let projects = server.get("projects").await;
+    assert_eq!(projects["projects"][0]["path"], json!(root));
+    assert_eq!(projects["projects"][0]["runs"][0]["runId"], "wf-old");
+    assert!(!state.join("spectl").exists());
+    assert!(!config.join("spectl").exists());
+}
+
+#[tokio::test]
+async fn read_only_status_then_import_legacy_history_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &temp.path().join("repo");
+    fs::create_dir(root).unwrap();
+    let (path, old) = legacy_run(&temp, root);
     let offline = cli(root)
         .args(["status", "--format", "json"])
         .output()
@@ -2552,7 +2601,7 @@ async fn read_only_status_then_import_legacy_history_once() {
         serde_json::from_slice::<Value>(&offline.stdout).unwrap(),
         old
     );
-    assert!(!temp.path().join("state").exists());
+    assert!(!temp.path().join(".spectl/workflows").exists());
     let server = Server::new(root);
     let item = server.get("runs/wf-old").await;
     assert_eq!(item["source"], "legacy");

@@ -1,5 +1,7 @@
+use crate::data::data_dir;
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
 use crate::guardrail::git_rev_parse_head;
+use crate::tasks::diagnostic;
 use spectl_core::compiler::sha256_prefixed;
 use std::collections::BTreeMap;
 use std::fs;
@@ -77,8 +79,7 @@ pub fn expand_shard_env(
     out
 }
 
-/// Resolve the out-of-tree cache directory for all runs of `repo_root`:
-/// `$XDG_CACHE_HOME/spectl/workflows/<repo-id>` (or `~/Library/Caches/spectl/workflows/<repo-id>` on macOS).
+/// Temporary worktrees for all runs of `repo_root`: `~/.spectl/worktrees/<repo-id>`.
 pub fn workflow_cache_root(repo_root: &Path) -> Result<PathBuf, WorkflowDiagnostic> {
     let canon_repo = fs::canonicalize(repo_root).map_err(|e| {
         WorkflowDiagnostic::new(
@@ -90,24 +91,6 @@ pub fn workflow_cache_root(repo_root: &Path) -> Result<PathBuf, WorkflowDiagnost
         )
     })?;
 
-    let base_cache = if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        PathBuf::from(xdg)
-    } else {
-        let home = std::env::var("HOME").map_err(|_| {
-            WorkflowDiagnostic::new(
-                WorkflowDiagnosticCode::WorktreeError,
-                "neither XDG_CACHE_HOME nor HOME is set in environment",
-            )
-        })?;
-        if cfg!(target_os = "macos") {
-            PathBuf::from(home).join("Library").join("Caches")
-        } else {
-            PathBuf::from(home).join(".cache")
-        }
-    };
-
     let repo_name = canon_repo
         .file_name()
         .and_then(|s| s.to_str())
@@ -116,7 +99,8 @@ pub fn workflow_cache_root(repo_root: &Path) -> Result<PathBuf, WorkflowDiagnost
     let short_hash = digest.strip_prefix("sha256:").unwrap_or(&digest);
     let repo_id = format!("{repo_name}-{}", &short_hash[..12.min(short_hash.len())]);
 
-    Ok(base_cache.join("spectl").join("workflows").join(repo_id))
+    let data = data_dir().map_err(diagnostic)?;
+    Ok(data.join("worktrees").join(repo_id))
 }
 
 /// Out-of-tree `git worktree` sandbox managing integration and per-shard branches for a single workflow run.

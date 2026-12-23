@@ -22,7 +22,7 @@ You can browse and select ordinary folders. Only Git working trees can be added.
 
 **Add project** loads existing workflows and history. Invalid workflow files show a diagnostic and stay untouched. For a missing file, **Initialize & add** uses the same stack detection and role skills as `spectl workflow init`. It preserves existing skills. Adding a project never commits changes or starts agents. An empty Git repository needs its first commit before a task can run.
 
-The registry at `$XDG_CONFIG_HOME/spectl/projects.yaml` (default `~/.config/spectl/projects.yaml`) stores checkout paths. The workbench remembers projects added through the UI and checkouts opened with a valid default workflow file. Custom `--workflows` and `--config` paths apply to the launch checkout for that session. Restoring projects never recreates deleted workflows. Missing checkouts appear as **Unavailable**. Select the project name and choose **Remove project** to forget the path. Files, tasks and running jobs stay intact.
+The registry at `~/.spectl/projects.yaml` stores checkout paths. The workbench remembers projects added through the UI and checkouts opened with a valid default workflow file. Custom `--workflows` and `--config` paths apply to the launch checkout for that session. Restoring projects never recreates deleted workflows. Missing checkouts appear as **Unavailable**. Select the project name and choose **Remove project** to forget the path. Files, tasks and running jobs stay intact.
 
 ## Interface
 
@@ -168,7 +168,17 @@ Use `#1f2328` for plain code, `#59636e` for secondary text and `#f6f8fa` for fil
 
 ## Shared storage and execution
 
-Store `tasks.sqlite3` under `spectl/workflows/<repo-id>` in the user's state directory (`XDG_STATE_HOME`, otherwise `~/Library/Application Support` on macOS or `~/.local/state` on Linux). Reuse the canonical checkout identity used for temporary worktrees. Restrict directory and file permissions. Use bundled SQLite, WAL, full synchronization, a bounded busy timeout and versioned schema. Keep transactions short. Never hold a transaction across an agent turn or Git operation.
+spectl keeps everything it stores outside a repository in `~/.spectl`, which only the user can read:
+
+| Path | Contents |
+| --- | --- |
+| `projects.yaml` | Saved projects |
+| `workflows/<repo-id>` | Task history (`tasks.sqlite3`), reviewed diffs and locks |
+| `worktrees/<repo-id>` | Temporary worktrees of running tasks |
+
+Earlier releases used the system's state, cache and config directories, or the matching `XDG_*` variables. The first `workflow web`, `run` or `status` moves that data into `~/.spectl`. It stops without moving anything while an earlier release is still working on a task, and never replaces what is already in `~/.spectl`. Restart any workbench that was open before the move, because it still looks in the old location.
+
+Reuse the canonical checkout identity used for temporary worktrees. Restrict directory and file permissions. Use bundled SQLite, WAL, full synchronization, a bounded busy timeout and versioned schema. Keep transactions short. Never hold a transaction across an agent turn or Git operation.
 
 Each run has one owner and an increasing revision. Store the strict `WorkflowStatus` snapshot alongside the source, branch, host state, delivery state, candidate SHA and trace. The trace adds stage dependencies, shard titles, elapsed intervals and structured findings keyed by shard and round. Mask configured secrets before persistence. Keep prompts, raw agent protocol events, credentials and full diffs out of SQLite. Import valid legacy snapshots on first initialization without moving the originals. Historical rows cannot authorize delivery. `workflow status` remains an offline, read-only command with its existing JSON schema.
 

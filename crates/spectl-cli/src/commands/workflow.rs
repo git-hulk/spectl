@@ -13,7 +13,7 @@ use spectl_core::loader::resolve_contained_path;
 use spectl_workflow::init::scaffold_workflows;
 use spectl_workflow::{
     StageKind, WorkflowDiagnostic, WorkflowRunOptions, WorkflowStatus, github, inspect_runtimes,
-    load_workflow_status, load_workflows, run_workflow,
+    load_workflow_status, load_workflows, prepare_data_dir, run_workflow,
 };
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -21,6 +21,14 @@ use std::io::Write as IoWrite;
 use std::path::Path;
 
 pub async fn execute_workflow(config_path: &Path, args: WorkflowArgs) -> i32 {
+    let uses_data = matches!(
+        args.command,
+        WorkflowCommands::Web { .. } | WorkflowCommands::Run(_) | WorkflowCommands::Status(_)
+    );
+    if uses_data && let Err(error) = prepare_data_dir() {
+        eprintln!("[WORKTREE_ERROR] {error:#}");
+        return ExitCode::RuntimeError.as_i32();
+    }
     match args.command {
         WorkflowCommands::Web { port } => {
             match crate::web::serve(
