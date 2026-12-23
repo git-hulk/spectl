@@ -38,25 +38,82 @@ export function liveOutput(runId, ...parts) {
   }
   return ''
 }
-const failedStep = (message) =>
-  message.match(/(?:verify check|role) '([^']+)' exited with code (-?\d+)(?:: ([\s\S]*))?/) || []
-export function failureLine(message) {
-  const line = failedStep(message)[3]?.trimEnd().split('\n').at(-1) || ''
-  return line.length > 300 ? line.slice(0, 300) + '…' : line
+function failedStep(message, parts) {
+  const match = message.match(/(verify check|role) '([^']+)' exited with code (-?\d+)(?:: ([\s\S]*))?/)
+  if (!match) return
+  const [, kind, name, code, tail = ''] = match
+  const part = parts.findLast((p) => p?.response?.failures?.includes(message))
+  // The before-fix run may have had the same exit code as the failed after-fix run.
+  const cmd = kind === 'verify check' && part?.response.commands?.findLast(
+    (c) => c.name === name && (c.exitCode == null || c.exitCode === Number(code)))
+  const reason = message.slice(0, match.index).trim().replace(` for '${name}'.`, '.')
+  const text = ((cmd && commandText(cmd)) || tail).trimEnd()
+  return { kind, name, code, text, part, cmd, reason }
 }
+
+const brief = (s) => s.length > 300 ? s.slice(0, 300) + '…' : s
+function failureLine({ text, reason }) {
+  const lines = text.split('\n')
+  const line = lines.find((s) => /\b(?:error(?:\[\w+\])?|fatal|panic):\s/i.test(s)) ||
+    lines.find((s) => /:\d+(?::\d+)?:\s+\S/.test(s)) || reason || lines.at(-1)
+  return brief(line.trim().replace(/; to add it:$/, ''))
+}
+
+function missingTests(findings) {
+  const cases = findings.map((s) => s.match(/^regressionTests lists '([^']+)' in '([^']+)', but the staged test patch does not add that case\. (.+)$/))
+  if (!cases.length || !cases.every((c) => c && c[2] === cases[0][2] && c[3] === cases[0][3])) return
+  const summary = `Could not match ${cases.length} regression test${cases.length === 1 ? '' : 's'} to the staged changes in <code>${esc(cases[0][2])}</code>.`
+  return { summary, names: cases.map((c) => c[1]), action: cases[0][3] }
+}
+
+export function diagnostic({ code, message }, task) {
+  const limit = message.match(/^shard '([^']+)' exhausted maxRounds \((\d+)\): /)
+  const findings = limit && task.shards.find((s) => s.id === limit[1])?.rounds.at(-1)?.blockingFindings
+  const first = findings?.[0] || (limit ? message.slice(limit[0].length) : message)
+  const step = failedStep(first, task.trace.activities)
+  let heading = title(code.toLowerCase().replaceAll('_', ' '))
+  let context = ''
+  if (limit) {
+    const [, shard, rounds] = limit
+    heading = 'Round limit reached'
+    context = `${esc(shard)} · ${rounds} round${rounds === '1' ? '' : 's'}`
+    if (findings?.length > 1) context += ` · ${findings.length} blockers`
+  } else if (step) {
+    heading = step.kind === 'role' ? 'Agent failed' : 'Verification failed'
+    const round = step.part?.round
+    context = `${round ? 'Round ' + esc(round) + ' · ' : ''}${step.cmd ? checkName(step.cmd) : esc(step.name)} · Exit code ${step.code}`
+  }
+  const body = missingTests(findings || [])?.summary || esc(step ? failureLine(step) : brief(first))
+  return `<section class="diagnostic" data-key="diagnostic-${esc(task.runId)}">
+    <div class="group"><strong>${icon('reject')}${esc(heading)}</strong>${context ? `<span>${context}</span>` : ''}</div>
+    ${body ? `<p>${body}</p>` : ''}
+    <details><summary>Diagnostic details</summary><pre>${esc(code)}\n${esc(message)}</pre></details>
+  </section>`
+}
+
+export function roundFailures(reasons, ...parts) {
+  const missing = missingTests(reasons)
+  if (missing) return `<p>${missing.summary}</p>
+    <ul>${missing.names.map((name) => `<li><code>${esc(name)}</code></li>`).join('')}</ul><p>${esc(missing.action)}</p>`
+  return reasons.map((message) => {
+    const step = failedStep(message, parts)
+    if (!step) return `<p>${esc(message)}</p>`
+    return (step.reason ? `<p>${esc(step.reason)}</p>` : '') + stepOutput(step)
+  }).join('')
+}
+
 export function failureOutput(message, ...parts) {
-  const [, name, code, end = ''] = failedStep(message)
-  if (!name) return ''
-  // The message keeps only the end of a check's output. Its activity has the rest.
-  const cmd = parts.find((p) => p?.response?.failures?.includes(message))
-    ?.response.commands?.find((c) => c.phase === 'check' && c.name === name)
-  const text = ((cmd && commandText(cmd)) || end).trimEnd()
+  const step = failedStep(message, parts)
+  return step ? stepOutput(step) : ''
+}
+function stepOutput({ name, code, cmd, text }) {
   const lines = text.split('\n')
   return `<div class="command-output">
-    <div class="group"><strong>${esc(name)}</strong><small>Exit code ${code}</small></div>
+    <div class="group"><strong>${cmd ? checkName(cmd) : esc(name)}</strong><small>Exit code ${code}</small></div>
+    ${cmd?.outputTruncated ? '<small>Earlier output omitted</small>' : ''}
     ${text ? `<pre class="log"><code>${syntax(lines.slice(-20).join('\n'))}</code></pre>` : '<small>No output</small>'}
     ${lines.length > 20 ? `<details><summary>Full output (${lines.length} lines)</summary>
-      ${cmd?.outputTruncated ? '<small>Earlier output omitted</small>' : ''}<pre class="log"><code>${syntax(text)}</code></pre></details>` : ''}
+      <pre class="log"><code>${syntax(text)}</code></pre></details>` : ''}
   </div>`
 }
 export function finalAnswer(runId, text, key, details = '') {

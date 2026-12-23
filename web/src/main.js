@@ -5,11 +5,11 @@ import './app.css'
 import { api as requestApi } from './api.js'
 import { githubLink, referenceCard, sourceLink, suggestWorkflow } from './github.js'
 import { $, agent, badge, button, clock, dateTime, empty, esc, glyphFor, icon, runtimeLabel, syncReviewFindings, title } from './ui.js'
-import { highlight, output, syntax } from './output.js'
+import { highlight, output } from './output.js'
 import { patch } from './patch.js'
 import { canDeleteTask, changesRequested, current, isBugFix, makeLanes, pending, reviewOnly, roundRecord, runDiagnostics, running, source, state, workflowType } from './lanes.js'
 import { graph, interval, timeline } from './graph.js'
-import { failureLine, failureOutput, finalAnswer, findingDetails, liveOutput, replayTable, responseDetails, reviewFindings, verificationSummary } from './evidence.js'
+import { diagnostic, failureOutput, finalAnswer, findingDetails, liveOutput, replayTable, responseDetails, reviewFindings, roundFailures, verificationSummary } from './evidence.js'
 import { patchHtml, reviewFile } from './diff.js'
 import { commentList, editLine, feedbackRequest } from './feedback.js'
 import { addProjectForm, initialSelection, projectLabel, recentTasks } from './projects.js'
@@ -109,10 +109,7 @@ function render() {
         button('tab-' + name, title(name), views[name].glyph, 'tab', name === tab ? 'aria-current="page"' : ''),
       ).join('')}
     </div>
-    ${diagnostics.map((d) => {
-      const line = failureLine(d.message)
-      return `<div class="note bad"><b>${esc(d.code)}</b><p>${esc(failureSummary(d.message))}${line ? `<br><code>${esc(line)}</code>` : ''}</p></div>`
-    }).join('')}
+    ${diagnostics.map((d) => diagnostic(d, task)).join('')}
     ${
       task.state === 'ERROR' && task.stages.every((s) => s.state === 'PENDING') && !task.trace.activities.length
         ? empty('Workflow could not start', 'No agents ran. Resolve the error above before starting a new task.', tab !== 'graph')
@@ -221,7 +218,7 @@ function fixHistory(selectedPart) {
     const verify = record?.verifySummary
     const failed = verify?.startsWith('FAILED')
     const fallback = verify ? (failed ? 'block' : 'ok') : active ? 'waiting' : 'skipped'
-    const reasons = record?.blockingFindings || combined?.response?.failures || check?.response?.failures ||
+    const reasons = [record?.blockingFindings, combined?.response?.failures, check?.response?.failures].find((list) => list?.length) ||
       (finalCheck?.passed === false ? [finalCheck.summary] : latest && lane.failure ? [lane.failure] : [])
     const next = rounds.includes(n + 1)
     const feedback = next ? 'Feedback to Implement · Round ' + (n + 1) : 'Failure details'
@@ -235,7 +232,7 @@ function fixHistory(selectedPart) {
       ${liveOutput(task.runId, impl, check, combined)}
       ${replayTable(task.runId, scripts, impl, check, combined)}
       ${reasons.length ? `<div class="round-feedback"><strong>${icon(next ? 'redo' : 'reject')}${feedback}</strong>
-        ${reasons.map((s) => `<pre>${syntax(failureSummary(s))}</pre>${failureOutput(s, check, combined)}`).join('')}</div>` : ''}
+        ${roundFailures(reasons, check, combined)}</div>` : ''}
     </section>`
   }
 
@@ -277,7 +274,7 @@ function inspect() {
   else if (stage.kind === 'verify') content = verificationSummary(p, note)
   else if (summary) content = finalAnswer(task.runId, summary, p.key, responseDetails(p, verdict))
   if (verdict) content += reviewFindings(task.runId, p.key, verdict.findings, workspace.fixSummary)
-  if (failure) content += `<p>${syntax(failureSummary(failure))}</p>${failureOutput(failure, p)}`
+  if (failure) content += roundFailures([failure], p)
   else if (issue)
     content += `<div class="row finding">${prior}<span class="severity">${issue.severity}</span><strong>${output(issue.title, true)}</strong>
     <code class="file">${icon('file')}${esc(issue.file)}${issue.line ? ':' + issue.line : ''}</code></div>`

@@ -188,6 +188,14 @@ dialog:has(>.patch){width:min(1060px,94vw)}
 .sectionHd p,.note p,.empty p,dialog p{margin-top:6px;color:var(--mid);max-width:72ch;overflow-wrap:anywhere;line-height:1.7}
 .note{background:var(--ground);line-height:1.7}
 .note.bad{background:var(--failure-bg);color:var(--failure)}
+.diagnostic,.round-feedback{border-left:3px solid var(--failure-border);border-radius:0 6px 6px 0;background:var(--failure-bg);overflow-wrap:anywhere}
+.diagnostic{padding:12px 16px;margin-bottom:14px}
+.diagnostic .group,.round-feedback{font-size:13px;color:var(--mid)}
+.diagnostic strong,.round-feedback>strong{display:flex;align-items:center;gap:7px;color:var(--failure)}
+.diagnostic strong{font-size:14px}
+.diagnostic p,.round-feedback p{white-space:pre-wrap;color:var(--ink);margin-top:6px}
+.diagnostic summary,.round-feedback summary{margin-top:6px;font-size:13px;color:var(--mid);font-weight:550}
+.diagnostic pre{white-space:pre-wrap;margin:8px 0 0;padding:10px 12px;background:var(--paper);max-height:20em;overflow:auto;font:12px/1.6 var(--mono);border-radius:5px}
 .empty{padding-block:48px;text-align:center}
 .empty p{margin:10px auto 18px}
 .add::first-letter{color:var(--accent);font-weight:700}
@@ -385,9 +393,10 @@ button.vertex:hover{border-color:var(--ink)}
 .activity-btn{border-radius:5px;padding:3px 6px;margin:-1px -6px;gap:9px}
 .activity-btn:hover,.activity-btn[aria-pressed=true]{background:var(--soft);box-shadow:inset 0 0 0 1px var(--border)}
 .round-activity time.sub{font-size:12px}
-.round-feedback{grid-column:2/-1;padding:10px 13px;border-left:3px solid var(--failure-border);border-radius:0 5px 5px 0;background:var(--failure-bg)}
-.round-feedback strong{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--failure)}
-.round-feedback pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 0;font:12px/1.6 var(--mono)}
+.round-feedback{grid-column:2/-1;padding:10px 13px}
+.round-feedback ul{margin:6px 0;padding-left:20px}
+.round-feedback .command-output{margin-top:8px}
+.round-feedback .log{background:var(--paper)}
 .round-entry>.command-output,.replay{grid-column:2/-1;width:100%;color:var(--mid)}
 .check-results{color:var(--mid);min-width:0}
 .check-results ul{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 20px;list-style:none;padding:0;margin:0;width:fit-content;min-width:min(30ch,100%);max-width:100%}

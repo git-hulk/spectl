@@ -10,7 +10,7 @@ import { commentList, feedbackRequest } from '../src/feedback.js'
 import { align } from '../src/patch.js'
 
 globalThis.IntersectionObserver = class {}
-const { failureLine, failureOutput } = await import('../src/evidence.js')
+const { diagnostic, failureOutput, roundFailures } = await import('../src/evidence.js')
 
 test('a follow-up keeps both sides of a line and sends only nonempty drafts', () => {
   const task = { runId: 'first', workflowType: 'build', branch: 'topic', baseGitSha: 'base', trace: {} }
@@ -245,6 +245,54 @@ test('task selection and recent history distinguish checkouts even with identica
   assert.deepEqual(initialSelection([{ ...one, runs: [] }, two], 'one'), { id: 'one', runId: undefined })
 })
 
+test('the failed replay identifies the round, phase and compiler error ahead of hints and log noise', () => {
+  const reason = 'storage/kafka/manager_test.go:21:2: no required module provides package example.org/kfake'
+  const log = `FAIL\tstorage/kafka [setup failed]\n${reason}; to add it:\n\tgo get example.org/kfake\nFAIL`
+  const message = `Could not confirm the expected assertion for 'TestPanic'. verify check 'TestPanic' exited with code 1: ${log}`
+  const part = { round: 2, response: { failures: [message], commands: [
+    { phase: 'beforeFix', name: 'TestPanic', exitCode: 1, output: log },
+  ] } }
+  const task = { runId: 'replay', trace: { activities: [part] } }
+  const [brief, details] = diagnostic({ code: 'PROFILE_HOOK_FAILED', message }, task).split('<details>')
+  assert.match(brief, /Round 2.*Before fix · TestPanic.*Exit code 1/s)
+  assert.ok(brief.includes(reason))
+  assert.doesNotMatch(brief, /go get|to add it|PROFILE_HOOK_FAILED/)
+  assert.match(details, /PROFILE_HOOK_FAILED/)
+  assert.match(details, /go get example.org\/kfake/)
+  const feedback = roundFailures([message], part)
+  assert.match(feedback, /Before fix · TestPanic/)
+  assert.equal(feedback.match(/TestPanic/g).length, 1)
+})
+
+test('an expected failure before the fix does not hide a failed check after the fix', () => {
+  const message = "Regression test 'unit' still fails. verify check 'unit' exited with code 1: FAIL"
+  const part = { response: { failures: [message], commands: [
+    { name: 'unit', phase: 'beforeFix', exitCode: 1, output: 'expected failure' },
+    { name: 'unit', phase: 'afterFix', exitCode: 1, output: 'Error: bad input\nFAIL', outputTruncated: true },
+  ] } }
+  const task = { runId: 'after', trace: { activities: [part] } }
+  const [brief] = diagnostic({ code: 'PROFILE_HOOK_FAILED', message }, task).split('<details>')
+  assert.match(brief, /After fix · unit.*Error: bad input/s)
+  assert.doesNotMatch(brief, /expected failure/)
+  assert.match(failureOutput(message, part), /Earlier output omitted/)
+})
+
+test('round limit summarizes repeated feedback and round history keeps every missing case', () => {
+  const findings = ['TestA', 'Test<B>'].map((name) =>
+    `regressionTests lists '${name}' in 'file.go', but the staged test patch does not add that case. Stage only the test changes and report the exact name and path.`)
+  const message = "shard 'main' exhausted maxRounds (3): " + findings.join('; ')
+  const task = { runId: 'limit', shards: [{ id: 'main', rounds: [{ blockingFindings: findings }] }], trace: { activities: [] } }
+  const [brief, details] = diagnostic({ code: 'PROFILE_HOOK_FAILED', message }, task).split('<details>')
+  assert.match(brief, /3 rounds/)
+  assert.match(brief, /2 regression tests/)
+  assert.doesNotMatch(brief, /regressionTests lists/)
+  assert.match(details, /TestA.*Test&lt;B&gt;/)
+  const feedback = roundFailures(findings)
+  assert.equal(feedback.match(/file.go/g).length, 1)
+  assert.match(feedback, /TestA.*Test&lt;B&gt;/s)
+  assert.doesNotMatch(feedback, /<B>/)
+})
+
 test('a failed step shows the end of its output and escapes it', () => {
   const lines = Array.from({ length: 30 }, (_, i) => 'line ' + (i + 1))
   const agent = failureOutput("role 'contracts' exited with code 1: Error: <token> expired")
@@ -252,8 +300,10 @@ test('a failed step shows the end of its output and escapes it', () => {
   assert.match(agent, /Error: &lt;token&gt; expired/)
   assert.doesNotMatch(agent, /Full output/)
 
-  assert.equal(failureLine("role 'contracts' exited with code 1: reading src\nError: expired\n"), 'Error: expired')
-  assert.equal(failureLine('Another task is updating this checkout.'), '')
+  const task = { runId: 'agent', trace: { activities: [] } }
+  const messageFor = (message) => diagnostic({ code: 'AGENT_EXECUTION_FAILED', message }, task).split('<details>')[0]
+  assert.match(messageFor("role 'contracts' exited with code 1: reading src\nError: expired\n"), /<p>Error: expired<\/p>/)
+  assert.match(messageFor('Another task is updating this checkout.'), /<p>Another task is updating this checkout\.<\/p>/)
 
   // The message holds a shortened tail. The recorded check has every line.
   const message = "verify check 'unit' exited with code 101: line 29\nline 30"
