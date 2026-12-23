@@ -8,6 +8,8 @@ export function commentList(comments) {
   return comments.map((c) => `<div class="feedback-item">${location(c)}<p>${esc(c.body)}</p></div>`).join('')
 }
 
+export const written = (draft) => [...draft.comments.values()].filter((c) => c.body.trim())
+
 export function feedbackRequest(task, draft, workflowDigest) {
   return {
     workflow: task.workflowType, branch: task.branch, workflowDigest,
@@ -15,9 +17,21 @@ export function feedbackRequest(task, draft, workflowDigest) {
     goal: draft.message.trim(),
     followUp: {
       runId: task.runId, candidateSha: draft.candidateSha,
-      comments: [...draft.comments.values()].filter((c) => c.body.trim()),
+      comments: written(draft),
     },
   }
+}
+
+export const commentHint = (n) => n ? `${n} line comment${n === 1 ? '' : 's'} below will be sent` : ''
+
+export function composer(draft, version) {
+  return `<section class="composer" data-key="composer" aria-label="Ask agent" ${draft.sending ? 'inert' : ''}>
+    <label for="agent-message">Ask agent to change version ${version}</label>
+    <textarea id="agent-message" placeholder="Describe what you want to change">${esc(draft.message)}</textarea>
+    <div class="between">${draft.error ? `<p class="bad" role="alert">${esc(draft.error)}</p>`
+      : `<p class="muted" id="composer-hint">${commentHint(written(draft).length)}</p>`}
+      <div class="row">${button('close-composer', 'Cancel')}${button('send-feedback', draft.sending ? 'Starting…' : 'Send to agent', '', 'btn primary')}</div></div>
+  </section>`
 }
 
 export function editLine(draft, index, anchor) {
@@ -35,11 +49,12 @@ export function editLine(draft, index, anchor) {
       <div class="row">${button('ask-agent', 'Review &amp; send')}<button type="button" class="link" data-remove>Remove</button></div>
     </div></td></tr>`)
   const input = document.getElementById(id)
-  const count = $('#comment-count')
   function update() {
     draft.key = crypto.randomUUID()
-    const n = [...draft.comments.values()].filter((c) => c.body.trim()).length
-    count.textContent = n ? ` (${n})` : ''
+    const n = written(draft).length
+    const [count, hint] = [$('#comment-count'), $('#composer-hint')]
+    if (count) count.textContent = n ? ` (${n})` : ''
+    if (hint) hint.textContent = commentHint(n)
   }
   input.oninput = () => {
     comment.body = input.value

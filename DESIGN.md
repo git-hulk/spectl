@@ -326,7 +326,7 @@ Icons are one drawn set: 24-unit grid, 1.85 stroke, round caps and joins, no fil
 Square, bordered and quiet until one is the decision.
 - **Shape:** Square corners (0px), 36px high, 16px side padding, 1px border, regular weight.
 - **Default:** White with a wire-gray border. Soft gray on hover.
-- **Primary:** Action blue with white text. Darker blue on hover. Used for Merge, Rebase & Verify, View changes, Comment or Approve, and the button that submits a form or confirms a dialog.
+- **Primary:** Action blue with white text. Darker blue on hover. Used for Create or Update pull request, View changes, Comment or Approve, and the button that submits a form or confirms a dialog.
 - **Danger:** Red with white text, 12% darker on hover. Used only to confirm Stop, Delete and Remove inside a dialog.
 - **Focus:** 2px blue outline with a 2px offset. Inside the rail the outline moves inward.
 - **Disabled:** 50% opacity.
@@ -344,6 +344,7 @@ The task list reads like a mailbox.
 ### Tabs
 - **Style:** Text only, 28px apart, on a 1px gray rule.
 - **State:** Gray by default. Ink with a gray underline on hover. Ink with a 2px ink underline when selected.
+- **Versions:** A second row of the same tabs above the views, 24px apart and without the gray rule. It appears once a task has two versions. A running, failed or stopped version adds its status icon. **Compare with previous version** sits at the right end, and the request that led to the version is on the line below.
 
 ### GitHub Panel
 The linked issue or PR, beside the task. It starts open from 1400px and stays closed once dismissed. **Description and comments** in the metadata line opens and closes it, next to a link to GitHub.
@@ -361,9 +362,10 @@ What every implementer, check and reviewer concluded.
 ### Action Bar
 Where the reader decides.
 - **Style:** White, at least 62px high, between two 1px gray rules. It sticks to the top while the diff scrolls.
-- **Left:** The target branch in Changes. After a decision, a green check with "Merged into local main" or "Approved on GitHub". Without changes to merge, a short message that says why.
-- **Right:** In Changes, Ask agent and the blue merge button. In Review of a finished GitHub PR, Approve and Comment. Comment is blue when changes were requested, otherwise Approve is.
+- **Left:** The target branch in Changes. After a decision, a green check with "Merged into local main", the linked pull request and its state, or "Approved on GitHub". While another version runs or after it ends, one sentence about it. Without changes to merge, a short message that says why.
+- **Right:** In Changes, Ask agent, Merge locally and the blue Create pull request. Without a GitHub repository the merge button is blue. Once a pull request is open, Ask agent, and the blue Update pull request when a newer version is not pushed. In Review of a finished GitHub PR, Approve and Comment. Comment is blue when changes were requested, otherwise Approve is.
 - **Nothing to decide:** Review leaves the bar out.
+- **Composer:** Ask agent opens a message field below the bar, 184px high and fixed with it so the diff stays readable. Cancel and the blue Send to agent replace the actions in the bar. A gray line counts the line comments that go along, and turns into a red message when there is nothing to send.
 
 ### Status
 - **Style:** A 14px icon, a 6px gap and a word. Green, red and ochre go on the icon only. Running, waiting, stopped and completed icons take the text color.

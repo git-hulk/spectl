@@ -3,13 +3,14 @@ import test from 'node:test'
 import { folderRows, initialSelection, linkedTask, projectLabel, recentTasks, taskLink } from '../src/projects.js'
 import { githubLink, suggestWorkflow } from '../src/github.js'
 import { interval } from '../src/graph.js'
-import { canDeleteTask, current, firstView, isBugFix, makeLanes, state, workflowType } from '../src/lanes.js'
+import { canDeleteTask, current, firstView, isBugFix, makeLanes, pending, state, workflowType } from '../src/lanes.js'
 import Prism from '../src/prism.js'
 import { syncReviewFindings } from '../src/ui.js'
 import { commentList, feedbackRequest } from '../src/feedback.js'
 import { align } from '../src/patch.js'
 import { searchTasks, taskFilters } from '../src/tasks.js'
 import { taskResults } from '../src/results.js'
+import { pullRequestDraft, taskSummary, versionToOpen } from '../src/versions.js'
 
 globalThis.IntersectionObserver = class {}
 const { diagnostic, failureOutput, roundFailures } = await import('../src/evidence.js')
@@ -157,6 +158,46 @@ test('a task opens where its next decision is made', () => {
   assert.equal(firstView({ workflow: review, state: 'FAST_FAIL', reviewState: 'FAST_FAIL' }), 'review')
   assert.equal(firstView({ workflow: review, state: 'PASSED' }), 'review')
   assert.equal(firstView({ workflow: review, state: 'RUNNING' }), 'graph')
+})
+
+test('a task shows its merged or newest version and opens the last one that passed', () => {
+  const passed = (runId) => ({ runId, hostState: 'finished', state: 'PASSED', delivery: 'pending_review' })
+  const failed = { runId: 'failed', hostState: 'finished', state: 'ERROR', delivery: 'unavailable' }
+  const busy = { runId: 'busy', hostState: 'running', state: 'RUNNING', delivery: 'unavailable' }
+  const landed = { ...passed('landed'), delivery: 'landed' }
+  const show = (versions, pushed) => {
+    const row = taskSummary({ versions, openedPullRequest: pushed && { runId: pushed } })
+    return [state(row)[0], pending(row), versionToOpen(versions).runId]
+  }
+  assert.deepEqual(show([passed('one')]), ['Ready to merge', true, 'one'])
+  assert.deepEqual(show([passed('one'), busy]), ['Running version 2', false, 'busy'])
+  assert.deepEqual(show([passed('one'), failed]), ['Version 2 failed', true, 'one'])
+  assert.deepEqual(show([passed('one'), { ...passed('two'), delivery: 'no_changes' }]), ['Version 2 made no changes', true, 'one'])
+  assert.deepEqual(show([landed, failed]), ['Merged', false, 'landed'])
+  assert.deepEqual(show([passed('one'), passed('two')], 'two'), ['Pull request opened', false, 'two'])
+  assert.deepEqual(show([passed('one'), passed('two')], 'one'), ['Version 2 not pushed', true, 'two'])
+  assert.deepEqual(show([passed('one'), failed], 'one'), ['Version 2 failed', false, 'one'])
+})
+
+test('a pull request starts from the task, every version and the linked issue', () => {
+  const task = {
+    taskId: 'a1b2', goal: 'Reject workflow gates that can never run\nKeep the messages short',
+    trace: {
+      githubSource: { url: 'https://github.com/acme/data/issues/38', title: 'Reject workflow gates that can never run, because they only fail after a long wait' },
+      followUp: { history: [{ summary: 'Rejects gates.' }] },
+    },
+    shards: [{ rounds: [{ implementSummary: 'Old' }, { implementSummary: 'Names the stage.' }] }],
+  }
+  assert.deepEqual(pullRequestDraft(task, 'unit', 'Acme/data'), {
+    branch: 'spectl/reject-workflow-gates-that-can-never-run',
+    title: 'Reject workflow gates that can never run, because they only fail after',
+    body: 'Rejects gates.\n\nNames the stage.\n\nChecks passed: unit.\n\nCloses #38.',
+  })
+  assert.match(pullRequestDraft(task, '', 'fork/data').body, /Closes acme\/data#38\.$/)
+  task.trace = {}
+  assert.equal(pullRequestDraft(task, '', 'acme/data').title, 'Reject workflow gates that can never run')
+  task.goal = '拒绝无法运行的关卡'
+  assert.equal(pullRequestDraft(task, '', 'acme/data').branch, 'spectl/a1b2')
 })
 
 test('task results use the latest round of every shard', () => {

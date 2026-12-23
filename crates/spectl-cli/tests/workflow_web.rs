@@ -1946,22 +1946,23 @@ async fn shared_history_rework_and_confirmed_delivery() {
 }
 
 #[tokio::test]
-async fn follow_up_starts_from_reviewed_code_and_keeps_the_original_candidate() {
+async fn asking_the_agent_adds_versions_to_the_task_and_keeps_earlier_candidates() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
     let workflow = WORKFLOW.replace(
         "case \"$request\" in *'\"round\":1'*) echo first ;; *) echo revised ;; esac > src/data",
         r#"case "$request" in
+          *"Add an index"*)
+            grep -qx adjusted src/data || exit 1
+            echo "$request" | grep -q '"originalGoal":"Update data"' || exit 1
+            echo "$request" | grep -q '"request":"Address the inline comments"' || exit 1
+            echo ready > src/index ;;
           *"Change the new value"*)
             grep -qx revised src/data || exit 1
             echo "$request" | grep -q 'Keep the old format' || exit 1
             echo "$request" | grep -q '"path":"src/data"' || exit 1
             echo "$request" | grep -q '"side":"LEFT"' || exit 1
             echo adjusted > src/data ;;
-          *"Add an index"*)
-            grep -qx adjusted src/data || exit 1
-            echo "$request" | grep -q '"originalGoal":"Update data"' || exit 1
-            echo ready > src/index ;;
           *) echo revised > src/data ;;
         esac"#,
     );
@@ -2029,7 +2030,10 @@ async fn follow_up_starts_from_reviewed_code_and_keeps_the_original_candidate() 
     );
     assert_eq!(adjusted["trace"]["reviews"][0]["verdict"]["approved"], true);
     assert_eq!(adjusted["status"]["integratedVerify"]["passed"], true);
-    assert_eq!(server.get(&format!("runs/{id}")).await, original);
+    let first = server.get(&format!("runs/{id}")).await;
+    for key in ["status", "trace", "candidateSha", "delivery"] {
+        assert_eq!(first[key], original[key]);
+    }
     assert_eq!(
         git(
             root,
@@ -2077,16 +2081,197 @@ async fn follow_up_starts_from_reviewed_code_and_keeps_the_original_candidate() 
     server
         .keyed_request("runs", Some(&launch), StatusCode::CONFLICT, "landed")
         .await;
-    assert_eq!(adjusted["previousTaskAvailable"], true);
+
+    let tasks = server.get("runs").await;
+    assert_eq!(tasks.as_array().unwrap().len(), 1);
+    let row = &tasks[0];
+    assert_eq!(row["runId"], id);
+    assert_eq!(row["goal"], "Update data");
+    assert_eq!(row["version"], 3);
+    assert_eq!(row["delivery"], "landed");
+    assert_eq!(row["pending"], false);
+    let detail = server.get(&format!("runs/{last}")).await;
+    assert_eq!(detail["taskId"], id);
+    assert_eq!(detail["taskRevision"], row["revision"]);
+    let versions: Vec<_> = detail["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| (&v["runId"], &v["previousRunId"]))
+        .collect();
+    assert_eq!(
+        versions,
+        [
+            (&json!(id), &Value::Null),
+            (&json!(child), &json!(id)),
+            (&json!(last), &json!(child)),
+        ]
+    );
+
+    let revision = json!({"revision":row["revision"]});
     server
-        .post(
-            &format!("runs/{id}/delete"),
-            &json!({"revision":original["revision"]}),
+        .request(
+            &format!("runs/{child}/delete"),
+            Some(&json!({"revision":adjusted["revision"]})),
+            StatusCode::CONFLICT,
         )
         .await;
-    let retained = server.get(&format!("runs/{child}")).await;
-    assert_eq!(retained["previousTaskAvailable"], false);
-    assert_eq!(retained["trace"], adjusted["trace"]);
+    server.post(&format!("runs/{id}/delete"), &revision).await;
+    assert_eq!(server.get("runs").await, json!([]));
+    server
+        .request(&format!("runs/{last}"), None, StatusCode::CONFLICT)
+        .await;
+}
+
+#[tokio::test]
+async fn confirmed_versions_open_and_update_one_pull_request_without_forcing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let workflow = WORKFLOW.replace(
+        "case \"$request\" in *'\"round\":1'*) echo first ;; *) echo revised ;; esac > src/data",
+        r#"case "$request" in
+          *"Add an index"*) echo ready > src/index ;;
+          *) echo revised > src/data ;;
+        esac"#,
+    );
+    fs::write(root.join("workflows.yaml"), workflow).unwrap();
+    git(root, &["commit", "-am", "Configure agents"]);
+    let remote = &temp.path().join("remote.git");
+    git(root, &["clone", "--bare", ".", "../remote.git"]);
+    fs::write(root.join("notes"), "local\n").unwrap();
+    git(root, &["add", "notes"]);
+    git(root, &["commit", "-m", "Add local notes"]);
+    git(
+        root,
+        &[
+            "config",
+            "remote.origin.url",
+            "git@github.com:acme/data.git",
+        ],
+    );
+    git(
+        root,
+        &[
+            "config",
+            &format!("url.file://{}.insteadOf", remote.display()),
+            "https://x-access-token@github.com/acme/data.git",
+        ],
+    );
+    // The first request to open a PR fails after the branch was pushed.
+    let url = "https://github.com/acme/data/pull/51";
+    let script = format!(
+        r#"
+        head=$(git --git-dir='{remote}' rev-parse refs/heads/spectl/data 2>/dev/null)
+        case "$*" in
+          "api --hostname github.com user --jq .login") echo mona ;;
+          "pr list "*) echo '[]' ;;
+          "pr view {url} "*) echo "{{\"baseRefOid\":\"$head\",\"headRefOid\":\"$head\",\"state\":\"OPEN\"}}" ;;
+          "api --hostname github.com --method POST repos/acme/data/pulls --input -")
+            test -f '{payload}' || {{ cat > '{payload}'; exit 1; }}
+            cat > '{payload}'
+            echo "{{\"html_url\":\"{url}\",\"head\":{{\"sha\":\"$head\"}}}}" ;;
+          *) exit 1 ;;
+        esac"#,
+        remote = remote.display(),
+        payload = temp.path().join("payload.json").display(),
+    );
+    let server = Server::start(with_gh(root, &script));
+    let ws = server.get("workspace").await;
+    assert_eq!(ws["githubRepo"], "acme/data");
+    let mut launch = json!({"branch":"main","baseSha":ws["baseSha"],"workflow":"feature",
+        "goal":"Update data","workflowDigest":ws["workflowDigest"]});
+    let started = server.post("runs", &launch).await;
+    let id = started["runId"].as_str().unwrap();
+    let first = server.wait(id).await;
+    assert_eq!(first["delivery"], "pending_review", "{first}");
+
+    let refs = git(remote, &["show-ref"]);
+    let path = format!("runs/{id}/pull-request");
+    let preview = server.get(&path).await;
+    assert_eq!(preview["repo"], "acme/data");
+    assert_eq!(preview["account"], "mona");
+    assert_eq!(preview["base"], "main");
+    assert_eq!(preview["unpushed"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["unpushed"][0]["subject"], "Add local notes");
+    let mut request = json!({"candidateSha":first["candidateSha"],"title":"Update data","body":"Refresh it.",
+        "open":{"branch":"main","base":"main","draft":true}});
+    server
+        .request(&path, Some(&request), StatusCode::CONFLICT)
+        .await;
+    assert_eq!(git(remote, &["show-ref"]), refs);
+
+    request["open"]["branch"] = json!("spectl/data");
+    server
+        .request(&path, Some(&request), StatusCode::CONFLICT)
+        .await;
+    let head = git(remote, &["rev-parse", "spectl/data"]);
+    assert_eq!(server.post(&path, &request).await["url"], url);
+    assert_eq!(git(remote, &["rev-parse", "spectl/data"]), head);
+    let payload: Value =
+        serde_json::from_str(&fs::read_to_string(temp.path().join("payload.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        payload,
+        json!({"title":"Update data","body":"Refresh it.","head":"spectl/data","base":"main","draft":true})
+    );
+    let tree =
+        |repo: &Path, revision: &str| git(repo, &["rev-parse", &format!("{revision}^{{tree}}")]);
+    let candidate = first["candidateSha"].as_str().unwrap();
+    assert_eq!(tree(remote, &head), tree(root, candidate));
+    assert_eq!(
+        git(remote, &["log", "-1", "--format=%P %an %ae %s", &head]),
+        format!(
+            "{} test test@local Update data",
+            ws["baseSha"].as_str().unwrap()
+        )
+    );
+    let row = &server.get("runs").await[0];
+    assert_eq!(row["pending"], false);
+    assert_eq!(row["openedPullRequest"]["url"], url);
+
+    launch["goal"] = json!("Add an index");
+    launch["followUp"] = json!({"runId":id,"candidateSha":candidate,"comments":[]});
+    let next = server
+        .keyed_request("runs", Some(&launch), StatusCode::OK, "index")
+        .await;
+    let next = next["runId"].as_str().unwrap();
+    let second = server.wait(next).await;
+    assert_eq!(second["delivery"], "pending_review", "{second}");
+    assert_eq!(second["trace"]["openedPullRequest"]["runId"], id);
+    assert_eq!(server.get("runs").await[0]["pending"], true);
+    let path = format!("runs/{next}/pull-request");
+    let update =
+        json!({"candidateSha":second["candidateSha"],"title":"Add an index","body":"","open":null});
+
+    let edit = git(
+        root,
+        &["commit-tree", &tree(root, &head), "-p", &head, "-m", "Edit"],
+    );
+    git(
+        root,
+        &[
+            "push",
+            remote.to_str().unwrap(),
+            &format!("{edit}:refs/heads/spectl/data"),
+        ],
+    );
+    server
+        .request(&path, Some(&update), StatusCode::CONFLICT)
+        .await;
+    assert_eq!(git(remote, &["rev-parse", "spectl/data"]), edit);
+    git(remote, &["update-ref", "refs/heads/spectl/data", &head]);
+
+    server.post(&path, &update).await;
+    let updated = git(remote, &["rev-parse", "spectl/data"]);
+    assert_eq!(git(remote, &["rev-parse", "spectl/data^"]), head);
+    assert_eq!(
+        tree(remote, &updated),
+        tree(root, second["candidateSha"].as_str().unwrap())
+    );
+    let row = &server.get("runs").await[0];
+    assert_eq!(row["pending"], false);
+    assert_eq!(row["openedPullRequest"]["runId"], next);
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), ws["baseSha"]);
 }
 
 #[tokio::test]

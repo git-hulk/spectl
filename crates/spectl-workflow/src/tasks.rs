@@ -1,12 +1,16 @@
 //! Shared, checkout-scoped task history. Git objects stay in Git.
 use crate::data::data_dir;
+use crate::push::OpenedPullRequest;
 use crate::sandbox::workflow_cache_root;
 use crate::status::{RebaseVerification, Trace, WorkflowRunState, WorkflowStatus, legacy_status};
 use crate::{WorkflowDiagnostic, WorkflowDiagnosticCode};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
 use serde::Serialize;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use spectl_core::evidence::mask_secrets_and_controls;
 use std::fs::{self, File};
@@ -17,9 +21,12 @@ use std::time::Duration;
 #[derive(Clone)]
 pub struct TaskDb(PathBuf);
 
+/// One version of a task. Asking the agent for changes adds a version to the same task.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
+    /// The run ID of the first version.
+    pub task_id: String,
     pub source: String,
     pub branch: String,
     pub revision: i64,
@@ -103,6 +110,47 @@ fn existing_request(conn: &Connection, key: &str, digest: &str) -> Result<Option
     Ok(Some(id))
 }
 
+fn add_versions(tx: &Transaction) -> Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE runs ADD COLUMN task_id TEXT;
+        CREATE INDEX versions ON runs(task_id);",
+    )?;
+    // Follow-ups used to be separate tasks. Join each one to the task it continued.
+    let follow_ups = tx
+        .prepare(
+            "SELECT id,json_extract(trace,'$.followUp.runId') FROM runs
+             WHERE json_extract(trace,'$.followUp.runId') IS NOT NULL ORDER BY started_ms,id",
+        )?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, previous) in follow_ups {
+        tx.execute(
+            "UPDATE runs SET task_id=(SELECT COALESCE(task_id,id) FROM runs WHERE id=?2)
+             WHERE id=?1",
+            [id, previous],
+        )?;
+    }
+    Ok(())
+}
+
+const SUMMARY: &str = "r.id,r.source,r.host,r.delivery,
+    json_extract(r.status,'$.goal'),json_extract(r.status,'$.workflowType'),
+    json_extract(r.status,'$.state'),json_extract(r.status,'$.startedAt'),
+    json_extract(r.trace,'$.workflowKind'),
+    (SELECT json_extract(value,'$.state') FROM json_each(r.status,'$.stages')
+     WHERE json_extract(value,'$.kind')='review'
+     ORDER BY json_extract(value,'$.state')='FAST_FAIL' DESC LIMIT 1)";
+
+fn summary(row: &Row) -> rusqlite::Result<Value> {
+    let s = |i| row.get::<_, String>(i);
+    let optional = |i| row.get::<_, Option<String>>(i);
+    Ok(json!({
+        "runId": s(0)?, "source": s(1)?, "hostState": s(2)?, "delivery": s(3)?,
+        "goal": s(4)?, "workflowType": s(5)?, "state": s(6)?, "startedAt": s(7)?,
+        "workflowKind": optional(8)?, "reviewState": optional(9)?
+    }))
+}
+
 impl TaskDb {
     pub(crate) fn previous_run(&self, key: &str, digest: &str) -> Result<Option<String>> {
         existing_request(&connect(&self.0, false)?, key, digest)
@@ -168,6 +216,12 @@ impl TaskDb {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS deleted_requests(request_key TEXT PRIMARY KEY);",
         )?;
+        if !tx
+            .prepare("SELECT 1 FROM pragma_table_info('runs') WHERE name='task_id'")?
+            .exists([])?
+        {
+            add_versions(&tx)?;
+        }
         tx.commit()?;
         let db = Self(path);
         db.recover(root)?;
@@ -188,35 +242,63 @@ impl TaskDb {
         Ok(data.map(|s| serde_json::from_str(&s)).transpose()?)
     }
 
-    pub fn list(&self) -> Result<Vec<serde_json::Value>> {
+    /// The latest tasks. Each one has the state of its merged version, or of its latest one.
+    pub fn list(&self) -> Result<Vec<Value>> {
         let conn = connect(&self.0, false)?;
-        let mut stmt = conn.prepare(
-            "SELECT id,source,host,delivery,revision,
-            json_extract(status,'$.goal'),json_extract(status,'$.workflowType'),
-            json_extract(status,'$.state'),json_extract(status,'$.startedAt'),
-            json_extract(trace,'$.workflowKind'),json_extract(trace,'$.githubSource'),
-            (SELECT json_extract(value,'$.state') FROM json_each(status,'$.stages')
-             WHERE json_extract(value,'$.kind')='review'
-             ORDER BY json_extract(value,'$.state')='FAST_FAIL' DESC LIMIT 1)
-            FROM runs ORDER BY started_ms DESC,id DESC LIMIT 100",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SUMMARY},t.id,json_extract(t.status,'$.goal'),
+            json_extract(t.trace,'$.githubSource'),json_extract(t.trace,'$.openedPullRequest'),
+            (SELECT SUM(revision) FROM runs WHERE id=t.id OR task_id=t.id),
+            (SELECT COUNT(*) FROM runs v WHERE (v.id=t.id OR v.task_id=t.id)
+             AND (v.started_ms,v.id)<=(r.started_ms,r.id)),
+            r.delivery<>'landed' AND EXISTS(
+                SELECT 1 FROM runs v WHERE (v.id=t.id OR v.task_id=t.id)
+                AND v.delivery='pending_review' AND v.started_ms>COALESCE(
+                    (SELECT started_ms FROM runs
+                     WHERE id=json_extract(t.trace,'$.openedPullRequest.runId')),-1))
+            FROM runs t JOIN runs r ON r.id=(
+                SELECT id FROM runs v WHERE v.id=t.id OR v.task_id=t.id
+                ORDER BY v.delivery='landed' DESC,v.started_ms DESC,v.id DESC LIMIT 1)
+            WHERE t.task_id IS NULL ORDER BY r.started_ms DESC,r.id DESC LIMIT 100"
+        ))?;
         let mut rows = stmt.query([])?;
         let mut tasks = Vec::new();
         while let Some(row) = rows.next()? {
-            let s = |i| row.get::<_, String>(i);
-            let mut task = serde_json::json!({
-                "runId":s(0)?, "source":s(1)?, "hostState":s(2)?,
-                "delivery":s(3)?, "revision":row.get::<_,i64>(4)?, "goal":s(5)?,
-                "workflowType":s(6)?, "state":s(7)?, "startedAt":s(8)?,
-                "workflowKind":row.get::<_, Option<String>>(9)?,
-                "reviewState":row.get::<_, Option<String>>(11)?
-            });
-            if let Some(source) = row.get::<_, Option<String>>(10)? {
-                task["githubSource"] = serde_json::from_str(&source)?;
+            let mut task = summary(row)?;
+            task["runId"] = json!(row.get::<_, String>(10)?);
+            task["goal"] = json!(row.get::<_, String>(11)?);
+            for (key, column) in [("githubSource", 12), ("openedPullRequest", 13)] {
+                if let Some(value) = row.get::<_, Option<String>>(column)? {
+                    task[key] = serde_json::from_str(&value)?;
+                }
             }
+            task["revision"] = json!(row.get::<_, i64>(14)?);
+            task["version"] = json!(row.get::<_, i64>(15)?);
+            task["pending"] = json!(row.get::<_, bool>(16)?);
             tasks.push(task);
         }
         Ok(tasks)
+    }
+
+    /// Every version of a task, oldest first, and the task's revision.
+    pub fn versions(&self, task_id: &str) -> Result<(Vec<Value>, i64)> {
+        let conn = connect(&self.0, false)?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SUMMARY},json_extract(r.trace,'$.followUp.runId'),r.revision,
+             json_extract(r.status,'$.diagnostics[0].message') FROM runs r
+             WHERE r.id=?1 OR r.task_id=?1 ORDER BY r.started_ms,r.id"
+        ))?;
+        let mut rows = stmt.query([task_id])?;
+        let mut versions = Vec::new();
+        let mut revision = 0;
+        while let Some(row) = rows.next()? {
+            let mut version = summary(row)?;
+            version["previousRunId"] = json!(row.get::<_, Option<String>>(10)?);
+            version["failure"] = json!(row.get::<_, Option<String>>(12)?);
+            revision += row.get::<_, i64>(11)?;
+            versions.push(version);
+        }
+        Ok((versions, revision))
     }
 
     // Only the current preview is shared across processes. Never put it in the history.
@@ -248,8 +330,8 @@ impl TaskDb {
     pub fn get(&self, id: &str) -> Result<Option<Task>> {
         let conn = connect(&self.0, false)?;
         let mut stmt = conn.prepare(
-            "SELECT source,branch,revision,host,delivery,candidate,status,trace
-             FROM runs WHERE id=?1",
+            "SELECT source,branch,revision,host,delivery,candidate,status,trace,
+             COALESCE(task_id,id) FROM runs WHERE id=?1",
         )?;
         let mut rows = stmt.query([id])?;
         let Some(row) = rows.next()? else {
@@ -267,6 +349,7 @@ impl TaskDb {
             }
         }
         Ok(Some(Task {
+            task_id: row.get(8)?,
             source: row.get(0)?,
             branch: row.get(1)?,
             revision: row.get(2)?,
@@ -291,35 +374,46 @@ impl TaskDb {
         Ok(())
     }
 
-    pub fn delete(&self, id: &str, revision: i64) -> Result<()> {
-        ensure!(self.contains(id)?, "Task not found.");
-        let _review = self.review_lock(id)?;
+    /// Deletes a task with all its versions.
+    pub fn delete(&self, task_id: &str, revision: i64) -> Result<()> {
+        ensure!(self.contains(task_id)?, "Task not found.");
+        let _review = self.review_lock(task_id)?;
         let files = fs::read_dir(self.0.parent().unwrap())?;
         let mut conn = connect(&self.0, true)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let key: Option<String> = tx
-            .query_row(
-                "DELETE FROM runs WHERE id=?1 AND revision=?2
-                 AND host IN ('finished','interrupted') AND delivery NOT IN ('landing','rebasing')
-                 RETURNING request_key",
-                params![id, revision],
-                |row| row.get(0),
-            )
-            .optional()?
-            .context(
-                "Task changed, is still active or was already deleted. Refresh and try again.",
-            )?;
-        if let Some(key) = key {
-            tx.execute("INSERT INTO deleted_requests VALUES(?1)", [key])?;
+        let deletable: bool = tx.query_row(
+            "SELECT COALESCE(SUM(revision)=?2 AND MIN(host IN ('finished','interrupted')
+             AND delivery NOT IN ('landing','rebasing')),0)
+             FROM runs WHERE (id=?1 AND task_id IS NULL) OR task_id=?1",
+            params![task_id, revision],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            deletable,
+            "Task changed, is still active or was already deleted. Refresh and try again."
+        );
+        let versions = tx
+            .prepare("DELETE FROM runs WHERE id=?1 OR task_id=?1 RETURNING id,request_key")?
+            .query_map([task_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (_, key) in &versions {
+            if let Some(key) = key {
+                tx.execute("INSERT INTO deleted_requests VALUES(?1)", [key])?;
+            }
         }
         tx.commit()?;
 
-        // Review snapshots are private to this run. Leave Git refs and worktrees intact.
-        let prefix = format!("{id}.");
+        // Review snapshots are private to these runs. Leave Git refs and worktrees intact.
         for entry in files.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with(&prefix) && (name.ends_with(".patch") || name.ends_with(".live")) {
+            let owned = versions.iter().any(|(id, _)| {
+                name.strip_prefix(id.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+            });
+            if owned && (name.ends_with(".patch") || name.ends_with(".live")) {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -372,11 +466,37 @@ impl TaskDb {
     }
 
     // The runner can still own its lease during worktree cleanup after publishing "finished".
-    // Serialize deletion with review submission separately. Both check the stored run state.
+    // Serialize deletion with submissions to GitHub separately. Both check the stored run state.
     pub(crate) fn review_lock(&self, id: &str) -> Result<File> {
         ensure!(valid_id(id), "Invalid run ID");
         lock(&self.0.with_file_name(format!("{id}.review.lock")))
-            .context("A review or deletion is already in progress.")
+            .context("A GitHub submission or deletion is already in progress.")
+    }
+
+    // The PR belongs to the whole task, so keep it with the first version.
+    pub(crate) fn opened_pull_request(&self, task_id: &str) -> Result<Option<OpenedPullRequest>> {
+        Ok(self
+            .get(task_id)?
+            .context("Task not found.")?
+            .trace
+            .opened_pull_request)
+    }
+
+    pub(crate) fn save_opened_pull_request(
+        &self,
+        task_id: &str,
+        pull_request: &OpenedPullRequest,
+    ) -> Result<()> {
+        let conn = connect(&self.0, true)?;
+        ensure!(
+            conn.execute(
+                "UPDATE runs SET trace=json_set(trace,'$.openedPullRequest',json(?1)),
+                 revision=revision+1 WHERE id=?2",
+                params![serde_json::to_string(pull_request)?, task_id]
+            )? == 1,
+            "Task not found."
+        );
+        Ok(())
     }
 
     pub(crate) fn save_pr_review(
@@ -535,9 +655,29 @@ impl RunOwner {
         {
             return Ok(Reservation::Existing(id));
         }
+        let task_id = follow_up
+            .as_ref()
+            .map(|f| {
+                tx.query_row(
+                    "SELECT COALESCE(task_id,id) FROM runs WHERE id=?1",
+                    [&f.feedback.run_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .context("Task not found.")
+            })
+            .transpose()?;
+        ensure!(
+            !tx.prepare(
+                "SELECT 1 FROM runs WHERE (id=?1 OR task_id=?1)
+                 AND host NOT IN ('finished','interrupted')"
+            )?
+            .exists([&task_id])?,
+            "An agent is already working on this task."
+        );
         tx.execute(
-            "INSERT INTO runs(id,started_ms,source,branch,host,status,request_key,request_digest,trace)
-            VALUES(?1,?2,?3,?4,'running',?5,?6,?7,?8)",
+            "INSERT INTO runs(id,started_ms,source,branch,host,status,request_key,request_digest,trace,task_id)
+            VALUES(?1,?2,?3,?4,'running',?5,?6,?7,?8,?9)",
             params![
                 id,
                 chrono::Utc::now().timestamp_millis(),
@@ -547,6 +687,7 @@ impl RunOwner {
                 request.map(|r| r.0),
                 request.map(|r| r.1),
                 masked(&Trace::for_launch(github.as_deref(), follow_up.clone()), &secrets)?,
+                task_id,
             ],
         )?;
         tx.commit()?;
@@ -607,5 +748,43 @@ impl RunOwner {
             WHERE id=?4 AND host IN ('running','stopping','finalizing')",params![
             masked(status,&self.secrets)?,delivery,candidate,self.id])?==1,"Could not finish workflow.");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn earlier_follow_up_tasks_become_versions_of_the_task_they_continued() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(
+            r#"CREATE TABLE runs(id TEXT PRIMARY KEY, started_ms INTEGER, trace TEXT);
+            INSERT INTO runs VALUES
+                ('third',3,'{"followUp":{"runId":"second"}}'),
+                ('second',2,'{"followUp":{"runId":"first"}}'),
+                ('first',1,'{}'),
+                ('orphan',4,'{"followUp":{"runId":"deleted"}}');"#,
+        )
+        .unwrap();
+        add_versions(&tx).unwrap();
+        let tasks = tx
+            .prepare("SELECT id,task_id FROM runs ORDER BY started_ms")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(String, Option<String>)>>>()
+            .unwrap();
+        let expected = [
+            ("first", None),
+            ("second", Some("first")),
+            ("third", Some("first")),
+            ("orphan", None),
+        ];
+        assert_eq!(
+            tasks,
+            expected.map(|(id, task)| (id.to_owned(), task.map(str::to_owned)))
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! Check out a GitHub PR and submit a confirmed review against that exact revision.
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
-use crate::github::{Kind, Source, authenticated_git, parse_url};
+use crate::github::{Kind, Source, authenticated_git, parse_url, remote_url};
 use crate::tasks::{TaskDb, diagnostic};
 use crate::verify::{kill_pg, wait_until_cancelled};
 use crate::{ReviewFinding, ReviewSeverity, WorkflowRunState};
@@ -22,7 +22,7 @@ pub(crate) struct PullRequest {
     pub base_ref_oid: String,
     pub head_ref_oid: String,
     #[serde(default, skip_serializing)]
-    state: String,
+    pub state: String,
     #[serde(default)]
     reviews: Vec<PublishedReview>,
 }
@@ -86,7 +86,7 @@ pub(crate) fn valid_oid(oid: &str) -> bool {
     oid.len() == 40 && oid.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-async fn lookup(
+pub(crate) async fn lookup(
     worktree: &Path,
     url: String,
     cancel: &AtomicBool,
@@ -116,27 +116,26 @@ async fn lookup(
 pub(crate) async fn fetch(
     worktree: &Path,
     repo: &str,
-    base: &str,
-    head: &str,
+    commits: &[&str],
     cancel: &AtomicBool,
 ) -> Result<(), WorkflowDiagnostic> {
     // Use gh over HTTPS even when plain github.com URLs are rewritten to SSH.
     // Fetch objects only, even for fork heads. Never move a shared ref or overwrite FETCH_HEAD.
     run(
-        authenticated_git().args([
-            "fetch",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--no-recurse-submodules",
-            "--refmap=",
-            &format!("https://x-access-token@github.com/{repo}.git"),
-            base,
-            head,
-        ]),
+        authenticated_git()
+            .args([
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
+                "--refmap=",
+                &remote_url(repo),
+            ])
+            .args(commits),
         worktree,
         cancel,
         None,
-        "Cannot fetch the GitHub PR base and head. Check repository access and retry.",
+        "Cannot fetch commits from GitHub. Check repository access and retry.",
     )
     .await
     .map(|_| ())
@@ -163,7 +162,8 @@ pub(crate) async fn checkout(
         }
     } else {
         let pr = lookup(worktree, url, cancel).await?;
-        fetch(worktree, repo, &pr.base_ref_oid, &pr.head_ref_oid, cancel).await?;
+        let commits = [pr.base_ref_oid.as_str(), &pr.head_ref_oid];
+        fetch(worktree, repo, &commits, cancel).await?;
         pr
     };
 

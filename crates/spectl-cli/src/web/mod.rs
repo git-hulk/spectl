@@ -17,7 +17,7 @@ use spectl_core::evidence::mask_secrets_and_controls;
 use spectl_workflow::{
     WorkflowStatus, delivery, github, load_workflows,
     orchestrator::{Launch, project_secrets, start_web_run},
-    pull_request,
+    pull_request, push,
     tasks::TaskDb,
 };
 use std::{
@@ -66,6 +66,10 @@ pub async fn serve(root: PathBuf, workflows: PathBuf, config: PathBuf, port: u16
         .route("/runs/{id}/follow-up-diff", get(follow_up_diff))
         .route("/runs/{id}/github-comments", get(github_comments))
         .route("/runs/{id}/github-reviews", post(github_review))
+        .route(
+            "/runs/{id}/pull-request",
+            get(pull_request_preview).post(push_version),
+        )
         .route("/runs/{id}/rebases", post(rebase))
         .route("/runs/{id}/cancellations", post(stop))
         .route("/runs/{id}/delete", post(delete_task))
@@ -225,6 +229,7 @@ async fn workspace(Extension(app): Extension<App>) -> Api {
         Ok(json!({
             "name": app.root.file_name().unwrap_or_default().to_string_lossy(),
             "branch": branch, "baseSha": base, "workflows": workflows,
+            "githubRepo": github::origin_repo(&app.root),
             "reviewLabels": review_labels, "fixSummary": pull_request::FIX_SUMMARY,
             "workflowDigest": digest, "errors": errors
         }))
@@ -271,11 +276,25 @@ struct ReviewPath {
 
 async fn detail(Extension(app): Extension<App>, Path(RunPath { id }): Path<RunPath>) -> Api {
     blocking(move || {
+        let task_id = app.db.get(&id)?.context("Task not found.")?.task_id;
+        // Read the revision first, so a change in between is picked up by the next poll.
+        let (versions, revision) = app.db.versions(&task_id)?;
         let task = app.db.get(&id)?.context("Task not found.")?;
         let mut detail = serde_json::to_value(&task)?;
-        if let Some(previous) = detail["trace"]["followUp"]["runId"].as_str() {
-            detail["previousTaskAvailable"] = json!(app.db.contains(previous)?);
+        if task_id != id {
+            // The GitHub link and the opened PR belong to the whole task.
+            let first = json!(app.db.get(&task_id)?.context("Task not found.")?.trace);
+            for key in [
+                "githubSource",
+                "githubInstructions",
+                "githubDetails",
+                "openedPullRequest",
+            ] {
+                detail["trace"][key] = first[key].clone();
+            }
         }
+        detail["versions"] = json!(versions);
+        detail["taskRevision"] = json!(revision);
         detail["findingGroups"] = json!(task.trace.finding_groups());
         Ok(detail)
     })
@@ -372,6 +391,29 @@ async fn github_review(
             &app.root, &app.db, &id, request,
         ))?;
         Ok(json!({"reviewId":review_id}))
+    })
+    .await
+}
+
+async fn pull_request_preview(
+    Extension(app): Extension<App>,
+    Path(RunPath { id }): Path<RunPath>,
+) -> Api {
+    blocking(move || {
+        tokio::runtime::Handle::current().block_on(push::preview(&app.root, &app.db, &id))
+    })
+    .await
+}
+
+async fn push_version(
+    Extension(app): Extension<App>,
+    Path(RunPath { id }): Path<RunPath>,
+    Json(request): Json<push::PushRequest>,
+) -> Api {
+    blocking(move || {
+        let url = tokio::runtime::Handle::current()
+            .block_on(push::submit(&app.root, &app.db, &id, request))?;
+        Ok(json!({"url": url}))
     })
     .await
 }

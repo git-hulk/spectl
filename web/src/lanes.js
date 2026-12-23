@@ -23,7 +23,10 @@ export function workflowType(name, kind, stages = []) {
 export const running = (t) => ['running', 'stopping', 'finalizing'].includes(t.hostState)
 export const canDeleteTask = (t) =>
   ['finished', 'interrupted'].includes(t.hostState) && !['landing', 'rebasing'].includes(t.delivery)
-export const pending = (t) => t.delivery === 'pending_review'
+// These changes passed every check and are not merged.
+export const ready = (t) => t.delivery === 'pending_review'
+// The user has to decide. A version that is already in the pull request is done.
+export const pending = (t) => !running(t) && (t.pending ?? ready(t))
 export const source = (t) => ({ web: 'Web', cli: 'CLI', legacy: 'Imported' })[t.source]
 // A verification gate can also end a Code Review run before any reviewer starts.
 export const changesRequested = (t) =>
@@ -32,24 +35,28 @@ export const changesRequested = (t) =>
 // Opens a task where its next decision is made.
 export function firstView(t) {
   const reviewed = changesRequested(t) || (t.state === 'PASSED' && !t.workflow.tabs.includes('changes'))
-  const view = pending(t) ? 'changes' : reviewed ? 'review' : 'graph'
+  const view = ready(t) ? 'changes' : reviewed ? 'review' : 'graph'
   return t.workflow.tabs.includes(view) ? view : 'graph'
 }
 export const needsFixes = ['Needs fixes', 'changes', 'comment']
 export function state(t) {
-  if (t.hostState === 'interrupted') return ['Interrupted', 'bad', 'stop']
+  const version = t.version > 1 ? 'Version ' + t.version : ''
+  if (t.hostState === 'interrupted') return [version ? version + ' interrupted' : 'Interrupted', 'bad', 'stop']
   if (t.hostState === 'stopping') return ['Stopping', 'muted', 'stop']
   if (t.hostState === 'finalizing') return ['Finishing', 'active', 'clock']
-  if (running(t)) return ['Running', 'active', 'spinner']
+  if (running(t)) return [version ? 'Running version ' + t.version : 'Running', 'active', 'spinner']
   if (t.delivery === 'rebasing') return ['Rebasing and verifying', 'active', 'clock']
-  if (pending(t)) return ['Ready to merge', 'good', 'pen']
+  if (ready(t) && t.openedPullRequest)
+    return pending(t) ? [version + ' not pushed', 'good', 'pen'] : ['Pull request opened', 'good', 'ok']
+  if (ready(t)) return ['Ready to merge', 'good', 'pen']
   if (t.delivery === 'landed') return ['Merged', 'good', 'ok']
   if (t.delivery === 'landing') return ['Merging', 'active', 'clock']
   if (t.delivery === 'applied') return ['Applied', 'good', 'ok']
-  if (t.state === 'CANCELLED') return ['Canceled', 'muted', 'stop']
+  if (version && t.delivery === 'no_changes') return [version + ' made no changes', 'muted', 'check']
+  if (t.state === 'CANCELLED') return [version ? version + ' canceled' : 'Canceled', 'muted', 'stop']
   if (t.state === 'PASSED') return ['Passed', 'good', 'ok']
-  if (changesRequested(t)) return ['Awaiting fixes and re-review', 'changes', 'comment']
-  return ['Failed', 'bad', 'reject']
+  if (changesRequested(t)) return [version ? version + ' needs fixes' : 'Awaiting fixes and re-review', 'changes', 'comment']
+  return [version ? version + ' failed' : 'Failed', 'bad', 'reject']
 }
 export const roundRecord = (l, p) => l.shard?.rounds.find((r) => r.round === p.round)
 // Older runs reported the same missing workflow as both removed and deleted.

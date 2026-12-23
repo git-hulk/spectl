@@ -51,7 +51,7 @@ function failedStep(message, parts) {
   return { kind, name, code, text, part, cmd, reason }
 }
 
-const brief = (s) => s.length > 300 ? s.slice(0, 300) + '…' : s
+export const brief = (s) => s.length > 300 ? s.slice(0, 300) + '…' : s
 function failureLine({ text, reason }) {
   const lines = text.split('\n')
   const line = lines.find((s) => /\b(?:error(?:\[\w+\])?|fatal|panic):\s/i.test(s)) ||

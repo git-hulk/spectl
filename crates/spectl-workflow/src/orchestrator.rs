@@ -675,6 +675,7 @@ async fn execute(
             serde_json::json!({
                 "originalGoal": f.original_goal, "baseSha": f.base_sha,
                 "candidateSha": f.feedback.candidate_sha, "comments": f.feedback.comments,
+                "history": f.history,
             })
         }),
         repo_root: opts.repo_root.clone(),
@@ -1708,7 +1709,7 @@ async fn run_single_shard_loop(
         .any(|note| note.output.regression_script.is_some());
     let mut impl_prompt = "Implement the assigned shard inside the current isolated worktree. Use goal, the user's original request, to interpret the shard. Other shards may cover the rest of it. Edit only paths matching both shard.ownedPaths and role.writablePaths. The ** glob matches all repository paths. Never edit files matching protectedPaths. Address any reworkFeedback. Emit JSON { \"summary\": string, \"assumptions\": string[], \"selfVerified\": boolean }. Start summary with \"I changed:\" and a Markdown list of 1-3 short bullets describing the changes and checks run. Put supporting evidence in a separate paragraph. Set selfVerified to true only after verifying the required behavior.".to_owned();
     if env.follow_up.is_some() {
-        impl_prompt.push_str(" Continue the existing implementation in this worktree. Address the user's goal and followUp.comments within this shard. LEFT refers to baseSha and RIGHT to candidateSha. Preserve previous work and regression tests.");
+        impl_prompt.push_str(" Continue the existing implementation in this worktree. Read it with git diff from baseSha to candidateSha. followUp.history lists what was asked for and done in each earlier version, oldest first. Address the user's goal and followUp.comments within this shard. LEFT refers to baseSha and RIGHT to candidateSha. Preserve previous work and regression tests.");
     }
     if needs_regression {
         impl_prompt.push_str(

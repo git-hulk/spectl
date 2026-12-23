@@ -60,24 +60,30 @@ pub fn is_reference(goal: &str) -> bool {
     parse_url(goal).is_some()
 }
 
+fn valid_name(part: &str) -> bool {
+    !matches!(part, "" | "." | "..")
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// The HTTPS remote that gh signs in to. The username keeps a local insteadOf rewrite away.
+pub(crate) fn remote_url(repo: &str) -> String {
+    format!("https://x-access-token@github.com/{repo}.git")
+}
+
 pub(crate) fn parse_url(url: &str) -> Option<(&str, Kind, &str)> {
     let path = url
         .trim()
         .strip_prefix("https://github.com/")?
         .split(['?', '#'])
         .next()?;
-    let mut parts = path.split('/');
-    let owner = parts.next()?;
-    let name = parts.next()?;
-    for part in [owner, name] {
-        if matches!(part, "" | "." | "..")
-            || !part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        {
-            return None;
-        }
+    let (owner, rest) = path.split_once('/')?;
+    let (name, rest) = rest.split_once('/')?;
+    if !valid_name(owner) || !valid_name(name) {
+        return None;
     }
+    let mut parts = rest.split('/');
     let kind = match parts.next()? {
         "issues" => Kind::Issue,
         "pull" => Kind::Pr,
@@ -220,36 +226,43 @@ pub async fn comments(root: &Path, task: &Task, secrets: &[String]) -> anyhow::R
     Ok(json!({"comments": comments, "truncated": truncated}))
 }
 
-fn matches_origin(root: &Path, repo: &str) -> bool {
-    // Read the stored URL before Git applies local insteadOf rewrites.
-    let Ok(origin) = git(root, &["config", "--local", "--get", "remote.origin.url"]) else {
-        return false;
-    };
-    let origin = origin.trim_end_matches('/');
-    // A local mirror can also be the configured destination of PR fetches.
-    let local = Path::new(origin.strip_prefix("file://").unwrap_or(origin));
-    if local.is_absolute() {
-        let remote = format!("https://x-access-token@github.com/{repo}.git");
-        return git(root, &["ls-remote", "--get-url", &remote]).is_ok_and(|url| {
-            let path = Path::new(url.strip_prefix("file://").unwrap_or(&url));
-            path.is_absolute()
-                && matches!((path.canonicalize(), local.canonicalize()), (Ok(a), Ok(b)) if a == b)
-        });
-    }
-    [
+// Read the stored URL before Git applies local insteadOf rewrites.
+fn origin(root: &Path) -> Option<String> {
+    git(root, &["config", "--local", "--get", "remote.origin.url"]).ok()
+}
+
+/// The `owner/name` of the GitHub repository this checkout was cloned from.
+pub fn origin_repo(root: &Path) -> Option<String> {
+    let origin = origin(root)?;
+    let path = [
         "https://github.com/",
         "https://x-access-token@github.com/",
         "git@github.com:",
         "ssh://git@github.com/",
     ]
     .iter()
-    .filter_map(|prefix| origin.strip_prefix(prefix))
-    .any(|path| {
-        path.eq_ignore_ascii_case(repo)
-            || path
-                .strip_suffix(".git")
-                .is_some_and(|s| s.eq_ignore_ascii_case(repo))
-    })
+    .find_map(|prefix| origin.strip_prefix(prefix))?
+    .trim_end_matches('/');
+    let repo = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, name) = repo.split_once('/')?;
+    (valid_name(owner) && valid_name(name)).then(|| repo.to_owned())
+}
+
+fn matches_origin(root: &Path, repo: &str) -> bool {
+    let Some(origin) = origin(root) else {
+        return false;
+    };
+    let origin = origin.trim_end_matches('/');
+    // A local mirror can also be the configured destination of PR fetches.
+    let local = Path::new(origin.strip_prefix("file://").unwrap_or(origin));
+    if local.is_absolute() {
+        return git(root, &["ls-remote", "--get-url", &remote_url(repo)]).is_ok_and(|url| {
+            let path = Path::new(url.strip_prefix("file://").unwrap_or(&url));
+            path.is_absolute()
+                && matches!((path.canonicalize(), local.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        });
+    }
+    origin_repo(root).is_some_and(|name| name.eq_ignore_ascii_case(repo))
 }
 
 pub fn matches_checkout(root: &Path, url: &str) -> bool {
@@ -360,7 +373,7 @@ pub(crate) async fn resolve(
     }
     if review && let (Some(base), Some(head)) = (&source.base_ref_oid, &source.head_ref_oid) {
         let (repo, _, _) = parse_url(&source.url).unwrap();
-        crate::pull_request::fetch(root, repo, base, head, cancel).await?;
+        crate::pull_request::fetch(root, repo, &[base.as_str(), head], cancel).await?;
     }
     Ok(Reference {
         instructions: if expected.is_some() && goal != source.url {

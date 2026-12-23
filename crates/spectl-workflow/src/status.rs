@@ -2,6 +2,7 @@ use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
 use crate::model::{CompiledWorkflow, StageKind, WorkflowDefaults, WorkflowKind};
 use crate::plan::CompiledFlowPlan;
 use crate::pull_request::PullRequest;
+use crate::push::OpenedPullRequest;
 use crate::runtime::{
     AgentCallError, AgentOutput, AgentTurnRequest, LivePreview, REPRODUCE_STAGE, ResearchOutput,
     ReviewFinding, ReviewSeverity, ReviewVerdict,
@@ -180,6 +181,8 @@ pub struct Trace {
     reviews: Vec<Review>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pull_request: Option<PullRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) opened_pull_request: Option<OpenedPullRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) github_source: Option<crate::github::Source>,
     #[serde(skip_serializing_if = "Option::is_none")]

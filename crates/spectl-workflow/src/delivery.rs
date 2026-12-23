@@ -156,7 +156,7 @@ pub fn delivery_base(task: &Task) -> &str {
         .unwrap_or(&task.status.base_git_sha)
 }
 
-fn candidate(task: &Task) -> Result<&str> {
+pub(crate) fn candidate(task: &Task) -> Result<&str> {
     ensure!(
         task.source == "web"
             && task.status.state == WorkflowRunState::Passed
@@ -263,8 +263,19 @@ pub(crate) struct FollowUp {
     pub feedback: Feedback,
     pub base_sha: String,
     pub original_goal: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<EarlierVersion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub regression: Option<RegressionChecks>,
+}
+
+/// What was asked for and done in a version that this one builds on.
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct EarlierVersion {
+    request: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    comments: Vec<LineComment>,
+    summary: String,
 }
 
 impl LineComment {
@@ -339,25 +350,49 @@ pub(crate) fn follow_up(
         .trace
         .regression_checks(None)
         .map_err(|d| anyhow::anyhow!(d.message))?;
+    let base_sha = base.to_owned();
+    let summary = task
+        .status
+        .shards
+        .iter()
+        .filter_map(|s| s.rounds.last()?.implement_summary.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let (original_goal, mut history, request, comments) =
+        if let Some(previous) = task.trace.follow_up {
+            (
+                previous.original_goal,
+                previous.history,
+                task.status.goal,
+                previous.feedback.comments,
+            )
+        } else {
+            let goal = match task.trace.github_source {
+                // A linked task's display title can come from an external author.
+                Some(source) => task
+                    .trace
+                    .github_instructions
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(source.url),
+                None => task.status.goal,
+            };
+            (goal.clone(), Vec::new(), goal, Vec::new())
+        };
+    history.push(EarlierVersion {
+        request,
+        comments,
+        summary,
+    });
     Ok(FollowUp {
         feedback: feedback.clone(),
-        base_sha: base.to_owned(),
-        original_goal: if let Some(previous) = task.trace.follow_up {
-            previous.original_goal
-        } else if let Some(source) = task.trace.github_source {
-            // A linked task's display title can come from an external author.
-            task.trace
-                .github_instructions
-                .filter(|s| !s.is_empty())
-                .unwrap_or(source.url)
-        } else {
-            task.status.goal
-        },
+        base_sha,
+        original_goal,
+        history,
         regression: (!checks.scripts.is_empty()).then_some(checks),
     })
 }
 
-fn check_ref(root: &Path, id: &str, base: &str, sha: &str) -> Result<String> {
+pub(crate) fn check_ref(root: &Path, id: &str, base: &str, sha: &str) -> Result<String> {
     let reference = candidate_ref(id);
     ensure!(
         git(root, &["rev-parse", "--verify", &reference])? == sha,

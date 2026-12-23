@@ -7,14 +7,15 @@ import { descriptionBrief, referencePanel, remarks } from './reference.js'
 import { $, agent, badge, button, clock, dateTime, empty, esc, glyphFor, icon, runtimeLabel, syncReviewFindings, title } from './ui.js'
 import { highlight, output } from './output.js'
 import { patch } from './patch.js'
-import { canDeleteTask, changesRequested, current, firstView, isBugFix, makeLanes, pending, reviewOnly, roundRecord, runDiagnostics, running, source, state, workflowType } from './lanes.js'
+import { canDeleteTask, changesRequested, current, firstView, isBugFix, makeLanes, pending, ready, reviewOnly, roundRecord, runDiagnostics, running, source, state, workflowType } from './lanes.js'
 import { graph, interval, timeline } from './graph.js'
-import { diagnostic, failureOutput, finalAnswer, findingDetails, liveOutput, replayTable, responseDetails, reviewFindings, roundFailures, verificationSummary } from './evidence.js'
+import { brief, diagnostic, failureOutput, finalAnswer, findingDetails, liveOutput, replayTable, responseDetails, reviewFindings, roundFailures, verificationSummary } from './evidence.js'
 import { changedFiles, patchHtml, reviewFile } from './diff.js'
-import { commentList, editLine, feedbackRequest } from './feedback.js'
+import { commentList, composer, editLine, feedbackRequest, written } from './feedback.js'
 import { addProjectForm, initialSelection, linkedTask, projectLabel, recentTasks, taskLink } from './projects.js'
 import { diffStat, plural, resultList, shortPath, taskResults } from './results.js'
 import { inboxRow, searchTasks, taskFilters, taskTable, taskTitle } from './tasks.js'
+import { pullRequestDraft, taskSummary, versionRow, versionToOpen } from './versions.js'
 
 // The GitHub panel covers part of the task in a narrower window.
 const besideTask = matchMedia('(min-width:1400px)')
@@ -30,6 +31,10 @@ let projects = [],
   diff,
   draft,
   diffError = '',
+  // How many versions there were when the user chose to go on with an older one.
+  kept,
+  // The state on GitHub of the pull request that this task opened, once it is known.
+  prState,
   updated,
   github = { open: besideTask.matches && !localStorage.getItem('spectl-github-closed') },
   epoch = 0
@@ -90,7 +95,7 @@ function readGithub() {
     .then((latest) => { request.latest = latest })
     .catch((e) => { request.error = e.message })
     .then(show)
-  api('runs/' + task.runId + '/github-comments')
+  api('runs/' + task.taskId + '/github-comments')
     .then((result) => { request.comments = remarks(result, ref.url) })
     .catch((e) => { request.commentsError = e.message })
     .then(show)
@@ -107,19 +112,20 @@ function render() {
   const offset = previous && previous.scrollTop + previous.clientHeight < previous.scrollHeight - 1
     ? previous.scrollTop : null
   lanes = makeLanes(task)
-  const [label, color, glyph] = state(task)
+  const [label, color, glyph] = state(taskSummary(task))
   const diagnostics = task.diagnostics.filter((d) => d.code !== 'REVIEW_REJECTED')
   const ref = task.trace.githubSource
   const link = ref && githubLink(ref.url)
   const heading = ref?.title || task.goal
-  const followUp = task.trace.followUp
   document.title = title(tab) + ' · ' + heading + ' · spectl'
   const controls =
     task.hostState === 'running'
       ? button('stop', 'Stop', 'stop')
-      : pending(task) || task.delivery === 'rebasing'
+      : ready(task) || task.delivery === 'rebasing'
         ? tab === 'changes' ? '' : viewChanges('View changes', 'btn primary')
-        : running(task) ? '' : button('retry', changesRequested(task) ? 'Review again' : 'Run again', 'redo')
+        : running(task) ? ''
+          : task.version === 1 ? button('retry', changesRequested(task) ? 'Review again' : 'Run again', 'redo')
+            : task.versions.some((v) => running(v) || v.delivery === 'landed') ? '' : button('ask-again-' + task.runId, 'Ask again')
   patch($('#main'), `
     <header class="subject">
       <h1 tabindex="-1">${esc(heading)}</h1>
@@ -130,13 +136,12 @@ function render() {
         ${button('overview', `${esc(projectLabel(projects, project))} / ${esc(task.branch)}`, '', 'link', 'title="Open project"')}
         ${link ? referenceToggle(link, github.open) : ''}
         <span>${esc(task.workflow.label)}</span>
-        ${task.previousTaskAvailable ? button('task-' + esc(followUp.runId), 'Previous task', '', 'link') : ''}
-        ${followUp?.comments.length ? button('sent-comments', 'Inline comments (' + followUp.comments.length + ')', '', 'link') : ''}
         <span>${source(task)} <code>${esc(task.runId)}</code></span>
         <span>Base <code title="Original workflow base">${esc(task.baseGitSha.slice(0, 9))}</code></span>
         <span>Started <time>${dateTime(task.start)}</time></span>
       </div>
     </header>
+    ${versionRow(task, task.candidateSha && !task.trace.rebase)}
     <div class="tabs" role="group" aria-label="Task views">
       ${Object.keys(views).filter((name) => task.workflow.tabs.includes(name)).map((name) =>
         button('tab-' + name, title(name), '', 'tab', name === tab ? 'aria-current="page"' : ''),
@@ -312,7 +317,7 @@ function inspect() {
   else if (blocker) content += prior + output(failureSummary(blocker)) + failureOutput(blocker, p)
   const open = p.round
     ? button('tab-review', 'Open review')
-    : pending(task)
+    : ready(task)
       ? viewChanges()
       : stage.kind === 'verify' && task.delivery === 'landed' && task.candidateSha
         ? viewChanges('View merged changes')
@@ -510,7 +515,7 @@ function review() {
 }
 
 function nextUnsigned() {
-  const next = recentTasks(projects).find((t) => pending(t) && t.runId !== task.runId)
+  const next = recentTasks(projects).find((t) => pending(t) && t.runId !== task.taskId)
   return next ? button('task-' + esc(next.runId), 'Next: ' + esc(taskTitle(next)), '', 'link next', `data-project="${next.projectId}"`) : ''
 }
 
@@ -531,64 +536,115 @@ function changes() {
       : 'This task has no retained commits.')
     return letter + bar(message)
   }
-  const editable = pending(task) && !diff?.rebasing && task.stages.some((s) => s.kind === 'implement')
-  const count = draft && [...draft.comments.values()].filter((c) => c.body.trim()).length
+  const { versions, openedPullRequest: opened } = task
+  const number = (v) => versions.indexOf(v) + 1
+  const view = (v, label = 'View version ' + number(v), style = 'btn primary') => button('version-' + esc(v.runId), label, '', style)
+  const busy = versions.find((v) => running(v) && v.runId !== task.runId)
+  const merged = versions.find((v) => v.delivery === 'landed' && v.runId !== task.runId)
+  const newer = versions.slice(Math.max(task.version, kept || 0))
+  const better = newer.findLast(ready)
+  const editable = ready(task) && !diff?.rebasing && !busy && !merged && !better && prState !== 'MERGED' &&
+    task.stages.some((s) => s.kind === 'implement')
+  const writing = editable && draft?.open
+  const count = draft && written(draft).length
   const ask = editable ? button('ask-agent', `Ask agent<span id="comment-count">${count ? ' (' + count + ')' : ''}</span>`) : ''
-  if (diffError) return letter + bar('', ask) + `<div class="note bad"><p>${esc(diffError)}</p>${button('tab-changes', 'Retry', 'redo')}</div>`
+  const compose = writing ? composer(draft, task.version) : ''
+  if (diffError) return letter + bar('', writing ? '' : ask) + compose + `<div class="note bad"><p>${esc(diffError)}</p>${button('tab-changes', 'Retry', 'redo')}</div>`
   if (!diff) return letter + bar('Comparing the base and candidate commits…')
-  const branch = diff.destination
-  let status = '', action = '', note = ''
+  let status = '', actions = '', note = '', hint = 'Hover over a line and choose the comment icon to leave a note for the agent.'
   if (task.delivery === 'rebasing' || diff.rebasing) {
     status = 'Rebasing and verifying…'
     note = '<div class="note" role="status">Replaying the reviewed commits and running integration checks in an isolated worktree…</div>'
-  } else if (pending(task)) {
-    status = `<label class="merge-target" for="merge-branch"><span>Target branch</span>
+  } else if (merged) {
+    status = badge(`Version ${number(merged)} was merged.`, 'good', 'ok')
+    actions = view(merged, undefined, 'btn')
+  } else if (busy) {
+    status = badge(`Agent is working on version ${number(busy)}. Version ${task.version} stays below.`, 'active', 'spinner')
+    actions = view(busy, 'View progress', 'btn') + button('stop', 'Stop', 'stop')
+  } else if (!ready(task)) {
+    const [label, color, glyph] = state(task)
+    status = badge(task.delivery === 'landed' ? 'Merged into local ' + esc(diff.branch) : label, color, glyph)
+    if (task.delivery === 'landed') actions = nextUnsigned()
+  } else if (newer.length && !better && prState !== 'MERGED') {
+    const attempt = newer.at(-1)
+    const [label, color, glyph] = state({ ...attempt, version: number(attempt) })
+    status = badge(`${label}. Version ${task.version} is still ready.`, color, glyph)
+    actions = button('ask-again-' + esc(attempt.runId), 'Ask again') + button('keep-version', 'Use version ' + task.version)
+    if (attempt.state !== 'CANCELLED') note = `<div class="note ${color === 'muted' ? '' : 'bad'}">${attempt.failure ? `<p>${esc(brief(failureSummary(attempt.failure)))}</p>` : ''}
+      ${view(attempt, changesRequested(attempt) ? 'Open review' : 'Open version ' + number(attempt), 'link')}</div>`
+  } else if (better && better.runId !== opened?.runId && prState !== 'MERGED') {
+    status = badge(`Version ${number(better)} is ready.`, 'good', 'ok')
+    actions = button('keep-version', 'Use version ' + task.version) + view(better)
+  } else if (opened && prState !== 'CLOSED') {
+    const pushed = versions.find((v) => v.runId === opened.runId)
+    const link = pullRequestLink(opened)
+    if (pushed.runId === task.runId || prState === 'MERGED') {
+      status = badge(link + (prState ? ' · ' + title(prState.toLowerCase()) : ''), 'good', 'ok')
+      actions = ask
+    } else {
+      status = `<span>${link} has version ${number(pushed)}</span>`
+      actions = number(pushed) > task.version ? view(pushed) : ask + button('update-pr', 'Update pull request', '', 'btn primary')
+    }
+  } else {
+    [status, actions, note] = delivery()
+    if (opened) hint = pullRequestLink(opened) + ' was closed on GitHub. ' + hint
+    actions = ask + actions
+  }
+  return `${letter}${bar(status, writing ? '' : actions)}${compose}${note}
+    ${editable ? `<div class="patch-hint">${hint}</div>` : ''}
+    <div class="patch ${editable ? 'editable-patch' : ''}" data-key="${editable}">${diff.html}</div>`
+}
+
+const pullRequestLink = ({ url }) =>
+  `<a href="${esc(url)}" target="_blank" rel="noreferrer">Pull request #${githubLink(url).number}</a>`
+
+// Merging locally, and opening a pull request when the project is on GitHub.
+function delivery() {
+  const branch = diff.destination
+  const github = workspace.githubRepo
+  const local = github ? 'btn' : 'btn primary'
+  const status = `<label class="merge-target" for="merge-branch"><span>Target branch</span>
       <select id="merge-branch" aria-label="Target branch">
         ${branch ? '' : '<option selected disabled>Choose a local branch</option>'}
         ${diff.branches.map((b) =>
           `<option value="${esc(b.name)}"${b === branch ? ' selected' : ''}${b.busy ? ' disabled' : ''}>${esc(b.name)}${b.busy ? ' (in another worktree)' : b.current ? ' (current)' : ''}</option>`,
         ).join('')}
       </select></label>`
-    if (!branch || branch.busy) {
-      action = button('tab-changes', 'Recheck', 'redo')
-      note = '<div class="note">Choose an available local branch to merge into.</div>'
-    } else if (branch.headSha !== diff.baseSha) {
-      action = button('rebase', 'Rebase &amp; Verify', '', 'btn primary')
-      note = `<div class="note">${esc(branch.name)} is at <code>${branch.headSha.slice(0, 10)}</code>. Replay these changes there and run only verification before merging.</div>`
-    } else if (branch.current && !diff.clean) {
-      action = button('tab-changes', 'Recheck', 'redo')
-      note = '<div class="note bad">Commit or stash local changes before merging into the current branch.</div>'
-    } else {
-      action = button('merge', 'Merge into ' + esc(branch.name), '', 'btn primary')
-    }
-    if (diff.rebaseError)
-      note = `<div class="note bad" role="alert"><p>${esc(failureSummary(diff.rebaseError))}</p>${failureOutput(diff.rebaseError)}${button('tab-changes', 'Recheck', 'redo', 'link')}</div>`
+  let action = button('tab-changes', 'Recheck', 'redo'), note = ''
+  if (!branch || branch.busy) {
+    note = '<div class="note">Choose an available local branch to merge into.</div>'
+  } else if (branch.headSha !== diff.baseSha) {
+    action = button('rebase', 'Rebase &amp; Verify', '', local)
+    note = `<div class="note">${esc(branch.name)} is at <code>${branch.headSha.slice(0, 10)}</code>. Replay these changes there and run only verification before merging${github ? ' locally' : ''}.</div>`
+  } else if (branch.current && !diff.clean) {
+    note = '<div class="note bad">Commit or stash local changes before merging into the current branch.</div>'
   } else {
-    const [label, color, glyph] = state(task)
-    const text = task.delivery === 'landed' ? 'Merged into local ' + esc(diff.branch) : label
-    status = badge(text, color, glyph)
-    if (task.delivery === 'landed') action = nextUnsigned()
+    action = button('merge', github ? 'Merge locally' : 'Merge into ' + esc(branch.name), '', local)
   }
-  const compare = task.trace.followUp && !task.trace.rebase
-    ? button('compare-task', 'Compare with previous task', '', 'link') : ''
-  return `${letter}${bar(status, ask + action)}${note}
-    ${ask || compare ? `<div class="between patch-hint">${ask ? '<span>Hover over a line and choose the comment icon to leave a note for the agent.</span>' : ''}${compare}</div>` : ''}
-    <div class="patch ${editable ? 'editable-patch' : ''}" data-key="${editable}">${diff.html}</div>`
+  if (diff.rebaseError)
+    note = `<div class="note bad" role="alert"><p>${esc(failureSummary(diff.rebaseError))}</p>${failureOutput(diff.rebaseError)}${button('tab-changes', 'Recheck', 'redo', 'link')}</div>`
+  return [status, action + (github ? button('create-pr', 'Create pull request', '', 'btn primary') : ''), note]
 }
+
+function ownDraft() {
+  const owner = project.id + ' ' + task.runId
+  const saved = drafts.get(owner)
+  if (saved?.candidateSha === task.candidateSha) return saved
+  const fresh = { candidateSha: task.candidateSha, comments: new Map(), message: '', key: crypto.randomUUID() }
+  drafts.set(owner, fresh)
+  return fresh
+}
+
 async function loadDiff() {
   const version = epoch
   const runId = task.runId
-  const owner = project.id + ' ' + runId
-  draft = drafts.get(owner)
-  if (draft?.candidateSha !== task.candidateSha) {
-    draft = { candidateSha: task.candidateSha, comments: new Map(), message: '', key: crypto.randomUUID() }
-    drafts.set(owner, draft)
-  }
+  draft = ownDraft()
   const previous = diff?.candidateSha === task.candidateSha ? diff?.destination?.name : null
   diff = null
   diffError = ''
   render()
   if (!task.candidateSha) return
+  if (task.openedPullRequest) readPullRequest()
   try {
     const data = await api('runs/' + runId + '/changes')
     if (version !== epoch || task.runId !== runId || tab !== 'changes' || task.candidateSha !== data.candidateSha) return
@@ -598,12 +654,21 @@ async function loadDiff() {
       lines,
       files: changedFiles(data.patch),
       destination: data.branches.find((b) => b.name === (previous || data.branch)),
-      html: patchHtml(data.patch, { lines: pending(task) ? lines : null }),
+      html: patchHtml(data.patch, { lines: ready(task) ? lines : null }),
     }
   } catch (e) {
     if (version === epoch && task.runId === runId) diffError = e.message
   }
   render()
+}
+
+// The bar works without this state, so a failed read stays quiet. Pushing reads it again.
+async function readPullRequest() {
+  const { taskId, runId } = task
+  const preview = await api('runs/' + runId + '/pull-request').catch(() => null)
+  if (!preview || task?.taskId !== taskId || !task.openedPullRequest) return
+  prState = preview.state
+  if (tab === 'changes') render()
 }
 
 const dialog = $('#modal')
@@ -613,41 +678,113 @@ function popup(title, html, confirm = '', action = '', danger = false) {
     ${html}<p role="alert" hidden></p>${action ? `<footer>${button('close', 'Cancel')}${button(action, confirm, '', 'btn ' + (danger ? 'danger' : 'primary'))}</footer>` : ''}`
   dialog.showModal()
 }
-function askAgent() {
-  const current = draft
+function openComposer() {
+  draft.open = true
+  render()
+  $('#agent-message')?.focus()
+}
+async function sendFeedback() {
+  const sent = draft
   const owner = project.id + ' ' + task.runId
-  const request = feedbackRequest(task, current, workspace.workflowDigest)
-  const { comments, candidateSha } = request.followUp
-  popup('Ask agent to make changes', `<div class="content feedback">
-    <p>Start a linked task from <code>${candidateSha.slice(0, 10)}</code> using ${esc(task.workflow.label)}. The original task stays available for comparison.</p>
-    ${commentList(comments)}
-    <label for="agent-message">Message${comments.length ? ' (optional)' : ''}</label>
-    <textarea id="agent-message" autofocus placeholder="Describe what you want to change">${esc(current.message)}</textarea>
-    </div>`, 'Send to agent', 'send-feedback')
-  const message = $('#agent-message')
-  const send = dialog.querySelector('[data-action="send-feedback"]')
-  send.disabled = !comments.length && !request.goal
-  message.oninput = () => {
-    current.message = message.value
-    current.key = crypto.randomUUID()
-    request.goal = current.message.trim()
-    send.disabled = !comments.length && !request.goal
+  const request = feedbackRequest(task, sent, workspace.workflowDigest)
+  sent.error = request.goal || request.followUp.comments.length ? '' : 'Enter a message first.'
+  if (sent.error) return openComposer()
+  sent.sending = true
+  render()
+  try {
+    await api('runs', request, sent.key)
+    drafts.delete(owner)
+    await refresh()
+    if (draft === sent) draft = ownDraft()
+  } catch (e) {
+    sent.error = e.message
+  } finally {
+    sent.sending = false
+    if (task && tab === 'changes') render()
   }
-  send.onclick = async (event) => {
-    event.stopPropagation()
-    send.disabled = message.disabled = true
-    send.textContent = 'Starting…'
-    try {
-      const { runId } = await api('runs', request, current.key)
-      drafts.delete(owner)
-      if (dialog.open && message.isConnected) await selectTask(runId)
-    } catch (error) {
-      if (!dialog.open || !message.isConnected) return
-      send.disabled = message.disabled = false
-      send.textContent = 'Send to agent'
-      showError(error)
+}
+async function askAgain(runId) {
+  const { trace, status } = await api('runs/' + runId)
+  const { followUp } = trace
+  if (tab !== 'changes' || task.runId !== followUp.runId) await selectVersion(followUp.runId, 'changes')
+  if (task.runId !== followUp.runId || !diff) return
+  kept = task.versions.length
+  if (!draft.message && !draft.comments.size) {
+    draft.message = status.goal
+    for (const c of followUp.comments) {
+      const index = diff.lines.findIndex((l) => l.path === c.path && l.line === c.line && l.side === c.side)
+      if (index < 0) draft.message += `\n${c.path}:${c.line}: ${c.body}`
+      else draft.comments.set(index, { ...c })
     }
   }
+  openComposer()
+}
+async function pullRequestForm(update) {
+  const { runId, candidateSha } = task
+  const path = 'runs/' + runId + '/pull-request'
+  const checks = taskResults(task, lanes).filter((s) => s.kind === 'verify' && s.result[0] === 'Passed').map((s) => s.name).join(', ')
+  const text = update ? { title: brief(task.request.split('\n')[0]) } : pullRequestDraft(task, checks, workspace.githubRepo)
+  const sum = (key) => diff.files.reduce((n, f) => n + f[key], 0)
+  popup(update ? 'Update pull request' : 'Create pull request', `<div class="content pull-request">
+    <p id="pr-target" aria-live="polite">${icon('spinner')} Reading GitHub…</p>
+    <div id="pr-unpushed"></div>
+    ${update ? '' : `<label for="pr-branch">Branch</label>
+      <input id="pr-branch" autocomplete="off" spellcheck="false" value="${esc(text.branch)}">`}
+    <label for="pr-title">${update ? 'Commit message' : 'Title'}</label>
+    <input id="pr-title" autocomplete="off" maxlength="256" value="${esc(text.title)}" autofocus>
+    ${update ? `<p class="muted">Adds version ${task.version} as one commit. The commits already on GitHub stay as they are.</p>` : `
+      <label for="pr-body">Description</label><textarea id="pr-body">${esc(text.body)}</textarea>
+      <label class="check"><input type="checkbox" id="pr-draft">Open as draft</label>
+      <p class="muted">1 commit · ${plural(diff.files.length, 'file')} changed <span class="good">+${sum('added')}</span> <span class="bad">−${sum('deleted')}</span></p>`}
+    </div>`, update ? 'Push update' : 'Push and create', 'push-version')
+  const heading = $('#pr-title'), content = dialog.querySelector('.pull-request')
+  const submit = dialog.querySelector('[data-action="push-version"]')
+  const active = () => dialog.open && heading.isConnected
+  let preview
+  submit.disabled = true
+  submit.onclick = async (event) => {
+    event.stopPropagation()
+    const branch = $('#pr-branch')?.value.trim()
+    if (!heading.value.trim() || branch === '') return showError(new Error(update ? 'Enter a commit message.' : 'Enter a branch and a title.'))
+    dialog.querySelector('[role=alert]').hidden = true
+    content.inert = submit.disabled = true
+    const label = submit.textContent
+    submit.textContent = 'Pushing…'
+    try {
+      await api(path, {
+        candidateSha, title: heading.value.trim(), body: $('#pr-body')?.value.trim() || '',
+        open: update ? undefined : { branch, base: preview.base, draft: $('#pr-draft').checked },
+      })
+      if (active()) dialog.close()
+      if (task?.runId === runId) prState = 'OPEN'
+      $('#notice').textContent = update ? 'Pull request updated.' : 'Pull request opened.'
+      await refresh()
+    } catch (e) {
+      content.inert = submit.disabled = false
+      submit.textContent = label
+      showError(e)
+    }
+  }
+  try {
+    preview = await api(path)
+    if (!active()) return
+    if (update ? preview.state !== 'OPEN' : !preview.base) {
+      prState = preview.state
+      render()
+      throw new Error(`The pull request is ${preview.state.toLowerCase()} on GitHub.`)
+    }
+  } catch (e) {
+    if (!active()) return
+    $('#pr-target').hidden = true
+    return showError(e)
+  }
+  const to = update ? 'branch <code>' + esc(task.openedPullRequest.branch) : 'into <code>' + esc(preview.base)
+  $('#pr-target').innerHTML = `<code>${esc(preview.repo)}</code> · ${to}</code> · as <code>${esc(preview.account)}</code>`
+  const { unpushed = [] } = preview
+  if (unpushed.length) $('#pr-unpushed').innerHTML = `<div class="note">
+    <p>${plural(unpushed.length, 'local commit')} not in <code>${esc(preview.base)}</code> on GitHub will also be part of this pull request.</p>
+    <ul>${unpushed.map((c) => `<li><code>${esc(c.sha)}</code> ${esc(c.subject)}</li>`).join('')}</ul></div>`
+  submit.disabled = false
 }
 function githubReview(approve) {
   const pr = reviewedPR()
@@ -959,7 +1096,7 @@ const projectName = (t) => {
 const panelOpen = () => !addPanel.hidden || !listPanel.hidden
 
 function renderSidebar() {
-  const row = (t, pid, label) => inboxRow(t, pid, !panelOpen() && project?.id === pid && task?.runId === t.runId, label)
+  const row = (t, pid, label) => inboxRow(t, pid, !panelOpen() && project?.id === pid && task?.taskId === t.runId, label)
   const unsigned = recentTasks(projects).filter(pending)
   const suggest = suggestedPath && !projects.some((p) => p.path === suggestedPath)
     ? button('add-current', 'Add ' + esc(suggestedPath.split('/').at(-1)), 'plus', 'rail-link', `title="${esc(suggestedPath)}"`) : ''
@@ -1068,9 +1205,16 @@ function setTask(data) {
   const { workflowType: name, stages } = data.status
   // The initial reservation precedes the first snapshot of the workflow.
   const launch = running(data) && !stages.length ? workspace.workflows.find((w) => w.name === name) : null
+  const { versions } = data
+  const { openedPullRequest } = data.trace
+  const index = versions.findIndex((v) => v.runId === data.status.runId)
   task = {
     ...data,
     ...data.status,
+    goal: versions[0].goal,
+    request: data.status.goal,
+    version: index + 1,
+    openedPullRequest,
     workflow: workflowType(name, data.trace.workflowKind ?? launch?.type ?? (data.trace.followUp?.regression ? 'fixes' : undefined), launch?.stages ?? stages),
     diagnostics: runDiagnostics(data.status),
     start,
@@ -1079,35 +1223,53 @@ function setTask(data) {
   if (!task.workflow.tabs.includes(tab)) tab = 'graph'
   renderSidebar()
 }
-async function selectTask(runId, id = project.id, message = '', missing = false) {
+async function selectTask(taskId, id = project.id, message = '', missing = false) {
   const version = ++epoch
   const next = projects.find((p) => p.id === id)
   if (!next) return
-  const [ws, data] = next.error ? [] : await Promise.all([
+  const [ws, first] = next.error ? [] : await Promise.all([
     projectApi(id, 'workspace'),
-    runId && projectApi(id, 'runs/' + runId),
+    taskId && projectApi(id, 'runs/' + taskId),
   ])
+  let data = first
+  if (first && first.taskId === taskId) {
+    const { runId } = versionToOpen(first.versions)
+    if (runId !== taskId) data = await projectApi(id, 'runs/' + runId)
+  }
   if (version !== epoch) return
   ++epoch // Ignore any poll that started while the new project was loading.
   dialog.close()
-  tab = 'graph'
-  selected = ''
-  reviewDiff = diff = draft = task = null
+  reviewDiff = diff = draft = task = kept = prState = null
   github = { open: github.open }
   project = next
   workspace = ws
   const focused = closePanels()
-  history.replaceState(null, '', taskLink(id, runId))
+  history.replaceState(null, '', taskLink(id, data?.taskId))
   scrollTo(0, 0)
   if (!data) overview(message, missing)
   else {
     setTask(data)
     readGithub()
-    tab = firstView(task)
-    if (tab === 'changes') await loadDiff()
-    else render()
+    await showTask(firstView(task))
   }
   if (focused) focusHeading()
+}
+async function selectVersion(runId, view) {
+  const version = ++epoch
+  const data = await api('runs/' + runId)
+  if (version !== epoch) return
+  ++epoch
+  reviewDiff = diff = draft = kept = null
+  setTask(data)
+  scrollTo(0, 0)
+  // Stay on the same view, except on Changes when this version has none.
+  await showTask(view || (tab === 'changes' && !task.candidateSha ? firstView(task) : tab))
+}
+async function showTask(view) {
+  selected = ''
+  tab = view
+  if (tab === 'changes') await loadDiff()
+  else render()
 }
 async function refresh(preferred, message, runId) {
   const currentEpoch = preferred ? ++epoch : epoch
@@ -1141,8 +1303,6 @@ async function refresh(preferred, message, runId) {
     }
   }
   if (next.error !== project.error) return selectTask(null, next.id)
-  const previous = task?.trace.followUp?.runId
-  const checkPrevious = previous && project.runs.some((r) => r.runId === previous) && !next.runs.some((r) => r.runId === previous)
   project = next
   renderSidebar()
   renderTasks()
@@ -1151,11 +1311,11 @@ async function refresh(preferred, message, runId) {
     if (recent) patch(recent, taskTable(projectTasks(), () => ''))
     return
   }
-  const row = project.runs.find((r) => r.runId === task.runId)
+  const row = project.runs.find((r) => r.runId === task.taskId)
   // Live output is transient and does not advance the stored task revision.
   const live = running(task) && tab !== 'changes' &&
     task.trace.activities.some((a) => a.endMs == null)
-  if (live || !row || checkPrevious || row.revision > task.revision) {
+  if (live || !row || row.revision > task.taskRevision) {
     let data
     try {
       data = await api('runs/' + task.runId)
@@ -1165,7 +1325,7 @@ async function refresh(preferred, message, runId) {
       if (!row && e.status === 409) return selectTask(null, project.id, 'Task removed from history.')
       throw e
     }
-    if (currentEpoch !== epoch || data.revision < task.revision) return
+    if (currentEpoch !== epoch || data.taskRevision < task.taskRevision) return
     const oldCandidate = task.candidateSha
     setTask(data)
     if (tab === 'changes' && (task.candidateSha !== oldCandidate || (diff && task.branch !== diff.branch))) return loadDiff()
@@ -1224,9 +1384,9 @@ async function act(action, control) {
     target = { pid: owner.id, runId: run.runId, revision: run.revision }
     popup('Delete task?',
       `<div class="content delete-confirm">
-        <strong>${esc(run.goal)}</strong>
+        <strong>${esc(taskTitle(run))}</strong>
         <small>${esc(projectLabel(projects, owner))} · ${dateTime(new Date(run.startedAt))}</small>
-        <p>This permanently deletes the task and its reviews from Web and CLI history. Project files and Git commits stay intact.</p>
+        <p>This permanently deletes the task${run.version > 1 ? ', all its versions' : ''} and its reviews from Web and CLI history. Project files and Git commits stay intact.</p>
         ${pending(run) ? '<p>You will no longer be able to merge these changes from this task.</p>' : ''}
       </div>`, 'Delete task', 'confirm-delete', true)
   } else if (action === 'confirm-delete') {
@@ -1234,7 +1394,7 @@ async function act(action, control) {
     await projectApi(pid, 'runs/' + runId + '/delete', { revision })
     dialog.close()
     ++epoch
-    if (project?.id === pid && task?.runId === runId) await refresh(pid, 'Task deleted.')
+    if (project?.id === pid && task?.taskId === runId) await refresh(pid, 'Task deleted.')
     else await refresh()
   } else if (action === 'new' || action === 'retry') await newTask(action === 'retry')
   else if (action === 'close') dialog.close()
@@ -1257,14 +1417,27 @@ async function act(action, control) {
   } else if (action.startsWith('line-')) {
     const index = Number(action.slice(5))
     editLine(draft, index, diff.lines[index])
-  } else if (action === 'ask-agent') {
-    askAgent()
+  } else if (action === 'ask-agent') openComposer()
+  else if (action === 'close-composer') {
+    draft.open = false
+    draft.error = ''
+    render()
+    $('[data-action="ask-agent"]')?.focus()
+  } else if (action === 'send-feedback') await sendFeedback()
+  else if (action.startsWith('ask-again-')) await askAgain(action.slice(10))
+  else if (action.startsWith('version-')) await selectVersion(action.slice(8))
+  else if (action === 'keep-version') {
+    kept = task.versions.length
+    render()
+  } else if (action === 'create-pr' || action === 'update-pr') {
+    await pullRequestForm(action === 'update-pr')
   } else if (action === 'sent-comments') {
     popup('Inline comments', `<div class="content">${commentList(task.trace.followUp.comments)}</div>`)
-  } else if (action === 'compare-task') {
-    const previous = diff
-    const { patch } = await api('runs/' + task.runId + '/follow-up-diff')
-    if (diff === previous && tab === 'changes') popup('Changes since previous task', `<div class="patch">${patchHtml(patch)}</div>`)
+  } else if (action === 'compare-version') {
+    const { runId, version, versions, trace } = task
+    const { patch } = await api('runs/' + runId + '/follow-up-diff')
+    const previous = versions.findIndex((v) => v.runId === trace.followUp.runId) + 1
+    if (task?.runId === runId) popup(`Changes from version ${previous} to version ${version}`, `<div class="patch">${patchHtml(patch)}</div>`)
   } else if (action === 'github') {
     github = { open: !github.open }
     if (besideTask.matches) {
@@ -1298,15 +1471,17 @@ async function act(action, control) {
     if (body.isConnected) dialog.close()
     await refresh()
   } else if (action === 'stop') {
+    const index = task.versions.findIndex(running)
+    target = { runId: task.versions[index].runId }
     popup(
-      'Stop this task?',
-      '<div class="content"><p>Running agents will stop. Temporary worktrees will be removed. Completed reviews will remain available.</p></div>',
-      'Stop task',
+      index ? `Stop version ${index + 1}?` : 'Stop this task?',
+      `<div class="content"><p>Running agents will stop. Temporary worktrees will be removed. ${index ? 'Earlier versions' : 'Completed reviews'} will remain available.</p></div>`,
+      index ? 'Stop version ' + (index + 1) : 'Stop task',
       'cancel',
       true,
     )
   } else if (action === 'cancel') {
-    await api('runs/' + task.runId + '/cancellations', {})
+    await api('runs/' + target.runId + '/cancellations', {})
     dialog.close()
     await refresh()
   } else if (action === 'rebase') {
@@ -1353,6 +1528,16 @@ document.addEventListener('change', (event) => {
   diff.rebaseError = ''
   render()
   $('#merge-branch')?.focus({ preventScroll: true })
+})
+document.addEventListener('input', (event) => {
+  if (event.target.id === 'agent-message') {
+    draft.message = event.target.value
+    draft.key = crypto.randomUUID()
+  }
+  if (draft?.error && event.target.closest('.composer,.draft-comment')) {
+    draft.error = ''
+    render()
+  }
 })
 document.addEventListener('click', async (event) => {
   const control = event.target.closest('button[data-action]')

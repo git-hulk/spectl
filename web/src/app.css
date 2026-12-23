@@ -142,9 +142,15 @@ nav{padding:20px 0 10px}
 .github-link svg{width:14px;height:14px}
 .meta [aria-expanded=true]{text-decoration:underline;text-underline-offset:3px}
 .tabs{display:flex;gap:28px;margin-top:14px;border-bottom:1px solid var(--line)}
-.tab{padding:9px 0 10px;color:var(--muted)}
-.tab:hover{color:var(--ink);box-shadow:inset 0 -2px var(--line)}
-.tab[aria-current]{color:var(--ink);box-shadow:inset 0 -2px var(--ink)}
+.versions{display:flex;flex-wrap:wrap;align-items:center;gap:0 24px;margin-top:14px;white-space:nowrap}
+.versions .link{margin-left:auto}
+.version{display:inline-flex;align-items:center;gap:6px}
+.asked{max-width:80ch;margin-top:8px;overflow-wrap:anywhere}
+.request{white-space:pre-wrap}
+.asked .link{margin-left:10px}
+.tab,.version{padding:9px 0 10px;color:var(--muted)}
+:is(.tab,.version):hover{color:var(--ink);box-shadow:inset 0 -2px var(--line)}
+:is(.tab,.version)[aria-current]{color:var(--ink);box-shadow:inset 0 -2px var(--ink)}
 .note{padding:12px 16px;margin-top:14px;background:var(--soft);color:var(--ink);line-height:1.6;overflow-wrap:anywhere}
 .note p{max-width:80ch;white-space:pre-wrap}
 .note.bad{background:var(--bad-bg)}
@@ -213,19 +219,28 @@ nav{padding:20px 0 10px}
 .finding-title{overflow:hidden;text-overflow:ellipsis}
 .action-bar{position:sticky;top:var(--top);z-index:3;display:flex;align-items:center;gap:16px;min-height:62px;padding:9px 0;background:var(--paper);border-block:1px solid var(--line)}
 .bar-status{display:flex;flex:1 0 auto;align-items:center;gap:16px;max-width:70%}
+.bar-status:has(>.status){flex-shrink:1}
+.bar-status>.status{white-space:normal}
 .bar-actions{display:flex;align-items:center;gap:10px;min-width:0;margin-left:auto}
 .bar-actions .btn{display:block;min-width:0;max-width:260px;overflow:hidden;text-overflow:ellipsis}
+.bar-status:has(>.status)+.bar-actions:not(:has(.next)){flex-shrink:0}
 .bar-actions:has(.next){flex-shrink:100}
 .bar-actions .next{display:block;min-width:0;max-width:44ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .merge-target{display:flex;align-items:center;gap:8px;margin:0;font-size:12px;color:var(--muted);white-space:nowrap}
 .merge-target select{width:clamp(140px,16vw,220px);height:36px;margin:0;padding:0 8px;font:12px var(--mono);color:var(--ink);text-overflow:ellipsis}
 .patch-hint{padding:9px 0;font-size:12px;color:var(--muted)}
 #comment-count:empty{display:none}
+.composer{position:sticky;top:calc(var(--top) + 62px);z-index:3;height:184px;padding:12px 0 14px;background:var(--paper);border-bottom:1px solid var(--line)}
+.composer[inert]{opacity:.5}
+.composer textarea{height:78px;min-height:0;margin-bottom:12px;resize:none}
+.composer .between>.row{margin-left:auto}
+.composer+.note{margin-top:14px}
 
 /* Diff */
 .patch{container-type:inline-size;margin-top:14px}
 .patch-hint+.patch{margin-top:0}
 :is(.action-bar~.patch,.action-bar~.notes){--stick:62px}
+.composer~.patch{--stick:246px}
 .patch .d2h-wrapper{
   /* GitHub Primer, light theme, @primer/primitives 11.10.1 */
   --d2h-bg-color:#fff;
@@ -522,8 +537,8 @@ input::placeholder,textarea::placeholder{color:var(--muted);opacity:1}
 
 /* Forms */
 label{display:block;margin-bottom:7px}
-textarea,select,.path-field{border:1px solid var(--wire);background:var(--paper)}
-textarea,select{display:block;width:100%;padding:9px 12px;margin-bottom:18px}
+textarea,select,.path-field,.pull-request>input{border:1px solid var(--wire);background:var(--paper)}
+textarea,select,.pull-request>input{display:block;width:100%;padding:9px 12px;margin-bottom:18px}
 textarea{min-height:100px;resize:vertical}
 :is(textarea,select):focus-visible,.path-field:focus-within{outline:2px solid var(--action);outline-offset:0}
 #add-project{max-width:760px}
@@ -578,8 +593,14 @@ dt{color:var(--muted)}
 #reference .mini{display:flex;align-items:center;gap:6px}
 #plan .role{display:flex}
 #plan .role+.role{margin-top:5px}
-.feedback label,.github-review label,.github-review .note{margin-top:16px}
-.feedback textarea,.github-review textarea{margin:0}
+.github-review label,.github-review .note{margin-top:16px}
+.github-review textarea{margin:0}
+.pull-request #pr-target{margin-bottom:16px}
+.pull-request .note{margin:0 0 16px}
+.pull-request li{margin-top:4px}
+.pull-request textarea{min-height:130px}
+.pull-request .check{display:flex;align-items:center;gap:8px}
+.pull-request .check input{margin:0}
 .feedback-item{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
 .feedback-item p{white-space:pre-wrap}
 .github-preview{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
