@@ -1626,6 +1626,10 @@ fn added_regression_test(
     if !changed.contains(&test.file) || !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return Ok(false);
     }
+
+    let go_subtest = test.name.split_once('/').filter(|(parent, child)| {
+        test.file.ends_with("_test.go") && parent.starts_with("Test") && !child.is_empty()
+    });
     let diff = Command::new("git")
         .args([
             "--literal-pathspecs",
@@ -1634,7 +1638,11 @@ fn added_regression_test(
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
-            "--unified=0",
+            if go_subtest.is_some() {
+                "--function-context"
+            } else {
+                "--unified=0"
+            },
             &ctx.wave_base_sha,
             "--",
             &test.file,
@@ -1645,9 +1653,35 @@ fn added_regression_test(
     if !diff.status.success() {
         return Err(diagnostic(String::from_utf8_lossy(&diff.stderr)));
     }
-    Ok(String::from_utf8_lossy(&diff.stdout).lines().any(|line| {
+
+    let patch = String::from_utf8_lossy(&diff.stdout);
+    if patch.lines().any(|line| {
         line.starts_with('+') && !line.starts_with("+++") && line[1..].contains(&test.name)
-    }))
+    }) {
+        return Ok(true);
+    }
+
+    if let Some((parent, child)) = go_subtest {
+        // Go builds the full name at runtime. A new label can be in t.Run or a table row.
+        let signature = format!("func {parent}(");
+        let label = child.rsplit('/').next().unwrap();
+        let mut in_parent = false;
+        for line in patch.lines() {
+            if line.starts_with("@@ ") {
+                in_parent = false;
+            } else if line.starts_with("+func ") || line.starts_with(" func ") {
+                in_parent = line[1..].starts_with(&signature);
+            }
+            if !in_parent || !line.starts_with('+') {
+                continue;
+            }
+            let mut labels = line.split(['"', '`']).skip(1).step_by(2);
+            if labels.any(|s| s.replace(' ', "_") == label) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 async fn run_single_shard_loop(
@@ -1680,7 +1714,7 @@ async fn run_single_shard_loop(
     }
     if needs_regression {
         impl_prompt.push_str(
-            r#" Turn research[].output.regressionScript into a permanent regression test in the project's normal suite. In this isolated worktree, git add ONLY the test changes before editing production code, even for inline tests. Keep that test-only snapshot staged on retries and leave the fix unstaged. On each retry, address the previous verification failures in context.reworkFeedback in the same worktree. Do not commit. Run each new test before and after the fix. Include "regressionTests": [{"file":"repository-relative test path","name":"exact new case name","command":"focused Bash command to run this case","failure":"literal output identifying the expected test failure","success":"literal output identifying the test pass"}]. The same command must print the case name and the corresponding distinct marker, exit nonzero for the reported failure and zero for success. Use normal test runner output, no credentials or worktree edits."#,
+            r#" Turn research[].output.regressionScript into a permanent regression test in the project's normal suite. In this isolated worktree, git add ONLY the test changes before editing production code, even for inline tests. For Go, report subtests by their full name from go test -v (TestName/subtest). Keep that test-only snapshot staged on retries and leave the fix unstaged. On each retry, address the previous verification failures in context.reworkFeedback in the same worktree. Do not commit. Run each new test before and after the fix. Include "regressionTests": [{"file":"repository-relative test path","name":"exact new case name","command":"focused Bash command to run this case","failure":"literal output identifying the expected test failure","success":"literal output identifying the test pass"}]. The same command must print the case name and the corresponding distinct marker, exit nonzero for the reported failure and zero for success. Use normal test runner output, no credentials or worktree edits."#,
         );
     }
 

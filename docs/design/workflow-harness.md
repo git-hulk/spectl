@@ -233,6 +233,8 @@ The Bug Fixer workflow (`fixes`) runs `reproduce → research → implement → 
 
 The researcher receives the reproduction evidence in `context.research` and the implementer receives both reports. During `implement`, turn the script's inputs and expected behavior into a permanent test in the project's normal suite. In the isolated shard worktree, stage only the tests with `git add` before editing production code. Keep that snapshot staged through retries and leave the fix unstaged. This also works for inline tests in the same file as the fix. Run the test before and after the fix and report it in `regressionTests` on every round.
 
+For Go subtests, report the full name printed by `go test -v`, such as `TestHandler/single`. The staged patch can add the subtest label in a `t.Run` call or a table row inside the parent test.
+
 Each `verify` round reruns the reproduction script on the candidate. The runner applies the staged test changes from the reported files to a fresh worktree at the shard's base commit and checks that the candidate still contains those changes. It runs the same focused command in both trees. The original must fail with the expected assertion and the candidate must pass. Both runs must print the test name and the corresponding literal output marker. An inconclusive baseline stops verification with an error.
 
 The Bug Fixer returns missing tests and failed verification checks to `implement` in `context.reworkFeedback`. This includes failures from the integrated candidate. The implementer keeps the previous changes and the staged tests in its isolated worktree. The runner repeats `implement → verify` without repeating `reproduce` or `research`. Each round records its failure reasons in `blockingFindings`.

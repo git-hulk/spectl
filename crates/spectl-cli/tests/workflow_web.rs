@@ -1180,6 +1180,62 @@ async fn fixes_requires_reproduction_before_research_and_implementation() {
     }
 }
 
+fn run_go_fix(name: &str) -> Value {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &init_repo(&temp);
+    // Simulate go test -v so the CLI suite needs no Go installation.
+    let command = format!(
+        "test -s src/manager_test.go; if grep -qx fixed src/data; then echo PASS {name}; else echo FAIL {name}; exit 1; fi"
+    );
+    let report = json!({"summary":"Fixed data","assumptions":[],"selfVerified":true,
+        "regressionTests":[{"file":"src/manager_test.go","name":name,"command":command,
+            "failure":"FAIL","success":"PASS"}]});
+    let developer = format!(
+        r#"
+        cat > src/manager_test.go <<'GO'
+package manager
+import "testing"
+func TestHandler(t *testing.T) {{
+    for _, mode := range []string{{"single", "batch"}} {{
+        t.Run(mode, func(t *testing.T) {{}})
+    }}
+}}
+GO
+        git add src/manager_test.go
+        echo fixed > src/data
+        echo '{report}'
+    "#
+    );
+    let workflow = json!({
+        "apiVersion":"spectl/v1alpha1","kind":"Workflows",
+        "defaults":{"runtime":"custom","maxRounds":1},
+        "roles":{
+            "reproducer":{"command":{"run":r#"echo '{"summary":"Stale","reproduced":true,"regressionScript":"grep -qx fixed src/data"}'"#}},
+            "developer":{"command":{"run":developer}}
+        },
+        "workflows":{"fixes":{
+            "reproduce":{"kind":"research","roles":["reproducer"]},
+            "implement":{"requires":["reproduce"],"roles":["developer"]},
+            "verify":{"requires":["implement"],"checks":[{"id":"data","script":{"run":"grep -qx fixed src/data"}}]}
+        }}
+    });
+    fs::write(root.join("workflows.yaml"), workflow.to_string()).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "Go regression"]);
+    run_workflow(root, "fixes").1
+}
+
+#[test]
+fn fixes_recognizes_table_driven_go_subtests() {
+    let status = run_go_fix("TestHandler/single");
+    assert_eq!(status["state"], "PASSED", "{status}");
+
+    for name in ["TestOther/single", "TestHandler/sing"] {
+        let status = run_go_fix(name);
+        assert_eq!(status["state"], "FAST_FAIL", "{status}");
+    }
+}
+
 #[tokio::test]
 async fn fixes_retries_verification_with_feedback_within_one_round_limit() {
     let temp = tempfile::tempdir().unwrap();
