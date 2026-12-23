@@ -32,7 +32,7 @@ export function editLine(draft, index, anchor) {
     <div class="thread draft-comment">
       <label for="${id}">Comment on ${location(comment)}</label>
       <textarea id="${id}" placeholder="What should the agent change here?">${esc(comment.body)}</textarea>
-      <div class="row">${button('ask-agent', 'Review &amp; send', 'comment')}<button type="button" class="quiet">Remove</button></div>
+      <div class="row">${button('ask-agent', 'Review &amp; send')}<button type="button" class="link" data-remove>Remove</button></div>
     </div></td></tr>`)
   const input = document.getElementById(id)
   const count = $('#comment-count')
@@ -45,7 +45,7 @@ export function editLine(draft, index, anchor) {
     comment.body = input.value
     update()
   }
-  input.closest('tr').querySelector('.quiet').onclick = () => {
+  input.closest('tr').querySelector('[data-remove]').onclick = () => {
     draft.comments.delete(index)
     input.closest('tr').remove()
     update()

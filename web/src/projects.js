@@ -11,7 +11,7 @@ export function initialSelection(projects, currentId, savedId, savedRun) {
   const preferred = available.find((p) => p.id === savedId) || available.find((p) => p.id === currentId)
   const tasks = recentTasks(preferred ? [preferred] : available)
   const run = tasks.find((r) => r.projectId === savedId && r.runId === savedRun)
-    || tasks.find(running) || tasks.find(pending) || tasks[0]
+    || tasks.find(pending) || tasks.find(running) || tasks[0]
   return { id: run?.projectId || preferred?.id || available[0]?.id || projects[0]?.id, runId: run?.runId }
 }
 
@@ -43,7 +43,7 @@ export function folderRows({ folders, root }) {
 }
 
 export function addProjectForm(host, initial, api, onAdded, cancel) {
-  host.innerHTML = `<h1>Add project</h1>
+  host.innerHTML = `<header class="subject"><h1>Add project</h1></header>
     <label for="directory">Local directory</label>
     <div class="row directory-bar">
       <div class="row path-field">${icon('folder')}<input id="directory" autocomplete="off" spellcheck="false" placeholder="~/code/" value="${esc(initial)}"></div>
@@ -52,13 +52,13 @@ export function addProjectForm(host, initial, api, onAdded, cancel) {
     <div id="picker-error" class="bad" role="status"></div>
     <section class="folder-browser" aria-label="Folders">
       <div class="row directory-toolbar">
-        ${button('parent', '', 'up', 'quiet', 'aria-label="Parent directory" title="Parent directory"')}
+        ${button('parent', '', 'up', 'icon-btn', 'aria-label="Parent directory" title="Parent directory"')}
         <div id="breadcrumbs" class="group" aria-label="Current directory"></div>
       </div>
       <div id="folders"></div>
     </section>
     <div id="detected" aria-live="polite"></div>
-    <p class="muted trust">Only add trusted repositories. Agents and checks run with your account’s permissions.</p>
+    <p class="trust">Only add trusted repositories. Agents and checks run with your account’s permissions.</p>
     <div class="row project-buttons">
       ${cancel ? button('cancel-add', 'Cancel') : ''}
       ${button('confirm-add', 'Add project', '', 'btn primary', 'disabled')}

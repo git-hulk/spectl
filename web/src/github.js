@@ -41,5 +41,5 @@ export function referenceCard(link, preview, error) {
     body = `<b>${esc(preview.source.title)}</b><div class="muted">${esc(title(preview.state))} · ${details}</div>`
   }
   return `<div class="between">${sourceLink(link)}
-    <button type="button" id="removeLink" aria-label="Remove GitHub link" class="close">${icon('x')}</button></div>${body}`
+    <button type="button" id="removeLink" aria-label="Remove GitHub link" class="icon-btn">${icon('x')}</button></div>${body}`
 }

@@ -9,23 +9,21 @@
   <link rel="stylesheet" crossorigin href="/app.css">
 </head>
 <body>
-<nav aria-label="Workspace">
-  <!-- Source: git-hulk/spectl assets/logo.png -->
-  <div class="brand row">
-    <img src="/logo.png" alt="">spectl
-    <span id="activeCount"></span>
-    <button type="button" data-action="new" aria-label="New task" title="New task"></button>
-  </div>
-  <button type="button" class="repo row" id="repo" data-action="overview"></button>
-  <div class="row topActions" id="tools"></div>
-</nav>
 <div id="alerts">
   <p id="offline" role="alert" hidden></p>
-  <div class="between"><p id="error" role="alert" hidden></p><button type="button" data-action="dismiss" aria-label="Dismiss" title="Dismiss"></button></div>
+  <div class="between"><p id="error" role="alert" hidden></p><button type="button" class="icon-btn" data-action="dismiss" aria-label="Dismiss" title="Dismiss"></button></div>
 </div>
 <div class="layout">
-  <aside id="tasks" aria-label="Tasks"></aside>
-  <section id="add-project" hidden></section>
+  <div class="rail">
+    <nav aria-label="Workspace">
+      <!-- Source: git-hulk/spectl assets/logo.png -->
+      <div class="brand"><img src="/logo.png" alt=""><span>spectl</span><span id="activeCount"></span></div>
+      <div id="tools"></div>
+    </nav>
+    <aside id="tasks" aria-label="Tasks"></aside>
+  </div>
+  <section id="all-tasks" class="page" aria-labelledby="all-tasks-title" hidden></section>
+  <section id="add-project" class="page" hidden></section>
   <main id="main"></main>
 </div>
 <dialog id="modal" aria-labelledby="dialogTitle"></dialog>

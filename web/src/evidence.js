@@ -156,14 +156,14 @@ export function responseDetails(p, verdict) {
   if (verdict) html += `<h3>Review decision</h3><p>${p.passed ? 'Approved' : 'Changes requested'}</p>`
   return html
 }
-export function findingDetails(f, fixSummary) {
+export function findingDetails(f, fixSummary = 'Suggested fix') {
   const fix = f.suggestedFix
     ? `<details class="suggested-fix"><summary>${esc(fixSummary)}</summary>${output(f.suggestedFix)}</details>`
     : ''
   return output(f.detail) + fix
 }
 
-export function reviewFindings(runId, key, findings, fixSummary) {
+export function reviewFindings(runId, key, findings) {
   if (!findings.length) return ''
   const rows = findings.map((f, i) => `
     <details id="finding-${esc(runId)}-${esc(key)}-${i}">
@@ -172,7 +172,7 @@ export function reviewFindings(runId, key, findings, fixSummary) {
         <strong>${output(f.title, true)}</strong>
         <code class="file">${esc(f.file)}${f.line ? ':' + esc(f.line) : ''}</code>
       </summary>
-      ${findingDetails(f, fixSummary)}
+      ${findingDetails(f)}
     </details>`)
   return `<div class="review-findings"><strong>Findings</strong>${rows.join('')}</div>`
 }

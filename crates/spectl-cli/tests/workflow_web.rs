@@ -1420,7 +1420,6 @@ async fn web_bundles_runtime_icons_markdown_and_syntax_highlighting() {
         ("/licenses.txt", "LobeHub"),
         ("/licenses.txt", "MarkedJS"),
         ("/licenses.txt", "Lea Verou"),
-        ("/licenses.txt", "2015 PrismJS"),
     ] {
         let response = server
             .client

@@ -69,6 +69,13 @@ function inlineComments(root, changes, files, anchors) {
   }
 }
 
+export function changedFiles(patch) {
+  return Diff2Html.parse(patch).map(({ oldName, newName, isDeleted, isRename, isBinary, addedLines, deletedLines }) => ({
+    name: isRename ? oldName + ' => ' + newName : isDeleted ? oldName : newName,
+    binary: isBinary, added: addedLines, deleted: deletedLines,
+  }))
+}
+
 export function patchHtml(patch, { files, anchors, lines } = {}) {
   const changes = Diff2Html.parse(patch)
   const html = Diff2Html.html(changes, {
@@ -86,6 +93,7 @@ export function patchHtml(patch, { files, anchors, lines } = {}) {
     RETURN_DOM: true,
   })
   new Diff2HtmlUI(root, undefined, {}, hljs).highlightCode()
+  root.querySelectorAll('.d2h-file-wrapper').forEach((wrapper, i) => { wrapper.dataset.file = i })
   if (files?.size) inlineComments(root, changes, files, anchors)
   if (lines) root.querySelectorAll('.d2h-file-wrapper').forEach((wrapper, i) => {
     const { oldName, newName } = changes[i]
@@ -95,7 +103,7 @@ export function patchHtml(patch, { files, anchors, lines } = {}) {
       if (!line) continue
       const path = right ? newName : oldName
       const label = 'Comment on ' + esc(path) + (right ? ' line ' : ' old line ') + line
-      cell.insertAdjacentHTML('beforeend', button('line-' + lines.length, '+', '', 'add-comment', `aria-label="${label}" title="Add an inline comment"`))
+      cell.insertAdjacentHTML('beforeend', button('line-' + lines.length, '', 'comment', 'add-comment', `aria-label="${label}" title="Add an inline comment"`))
       lines.push({ path, line, side: right ? 'RIGHT' : 'LEFT' })
     }
   })

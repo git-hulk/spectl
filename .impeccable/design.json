@@ -1,0 +1,798 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-23T02:12:31.457Z",
+  "title": "Design System: spectl workbench",
+  "extensions": {
+    "colorMeta": {
+      "paper": {
+        "role": "neutral",
+        "displayName": "Paper",
+        "canonical": "#ffffff",
+        "description": "Every page, row, dialog and field.",
+        "tonalRamp": [
+          "oklch(15% 0 0)",
+          "oklch(27% 0 0)",
+          "oklch(39% 0 0)",
+          "oklch(51% 0 0)",
+          "oklch(63% 0 0)",
+          "oklch(75% 0 0)",
+          "oklch(86% 0 0)",
+          "oklch(95% 0 0)"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Ink",
+        "canonical": "#15181c",
+        "description": "Text, the sign-off rules, the dialog border, the active tab underline and the fill of a selected row.",
+        "tonalRamp": [
+          "oklch(15% 0.004 256)",
+          "oklch(27% 0.007 256)",
+          "oklch(39% 0.009 256)",
+          "oklch(51% 0.009 256)",
+          "oklch(63% 0.008 256)",
+          "oklch(75% 0.006 256)",
+          "oklch(86% 0.003 256)",
+          "oklch(95% 0.001 256)"
+        ]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "Muted Gray",
+        "canonical": "#59636e",
+        "description": "Metadata, timestamps, trailer names, inactive tabs and placeholders.",
+        "tonalRamp": [
+          "oklch(15% 0.01 251)",
+          "oklch(27% 0.016 251)",
+          "oklch(39% 0.022 251)",
+          "oklch(51% 0.022 251)",
+          "oklch(63% 0.019 251)",
+          "oklch(75% 0.014 251)",
+          "oklch(86% 0.008 251)",
+          "oklch(95% 0.003 251)"
+        ]
+      },
+      "line": {
+        "role": "neutral",
+        "displayName": "Rule Gray",
+        "canonical": "#d9dde2",
+        "description": "1px dividers between rows, sections and columns.",
+        "tonalRamp": [
+          "oklch(15% 0.004 254)",
+          "oklch(27% 0.006 254)",
+          "oklch(39% 0.008 254)",
+          "oklch(51% 0.008 254)",
+          "oklch(63% 0.007 254)",
+          "oklch(75% 0.005 254)",
+          "oklch(86% 0.003 254)",
+          "oklch(95% 0.001 254)"
+        ]
+      },
+      "wire": {
+        "role": "neutral",
+        "displayName": "Wire Gray",
+        "canonical": "#8b949e",
+        "description": "Borders of buttons, fields and graph nodes, and graph wires.",
+        "tonalRamp": [
+          "oklch(15% 0.008 251)",
+          "oklch(27% 0.014 251)",
+          "oklch(39% 0.018 251)",
+          "oklch(51% 0.018 251)",
+          "oklch(63% 0.016 251)",
+          "oklch(75% 0.012 251)",
+          "oklch(86% 0.007 251)",
+          "oklch(95% 0.003 251)"
+        ]
+      },
+      "soft": {
+        "role": "neutral",
+        "displayName": "Soft Gray",
+        "canonical": "#f3f5f7",
+        "description": "Hover, neutral notes, command output, inline code in agent text and P3 badges.",
+        "tonalRamp": [
+          "oklch(15% 0.002 248)",
+          "oklch(27% 0.003 248)",
+          "oklch(39% 0.003 248)",
+          "oklch(51% 0.003 248)",
+          "oklch(63% 0.003 248)",
+          "oklch(75% 0.002 248)",
+          "oklch(86% 0.001 248)",
+          "oklch(95% 0.001 248)"
+        ]
+      },
+      "action": {
+        "role": "primary",
+        "displayName": "Action Blue",
+        "canonical": "#1f5fbf",
+        "description": "Links, the primary button, disclosure labels such as \"Response details\", focus rings, the text caret, checkboxes and the comment button in a diff. Selected text sits on a pale blue (`#cfe0f7`).",
+        "tonalRamp": [
+          "oklch(15% 0.074 259)",
+          "oklch(27% 0.123 259)",
+          "oklch(39% 0.164 259)",
+          "oklch(51% 0.164 259)",
+          "oklch(63% 0.148 259)",
+          "oklch(75% 0.107 259)",
+          "oklch(86% 0.062 259)",
+          "oklch(95% 0.025 259)"
+        ]
+      },
+      "action-hover": {
+        "role": "primary",
+        "displayName": "Action Blue Hover",
+        "canonical": "#174a96",
+        "description": "The primary button under the pointer. Nothing else.",
+        "tonalRamp": [
+          "oklch(15% 0.061 259)",
+          "oklch(27% 0.102 259)",
+          "oklch(39% 0.136 259)",
+          "oklch(51% 0.136 259)",
+          "oklch(63% 0.122 259)",
+          "oklch(75% 0.088 259)",
+          "oklch(86% 0.052 259)",
+          "oklch(95% 0.02 259)"
+        ]
+      },
+      "good": {
+        "role": "secondary",
+        "displayName": "Passed Green",
+        "canonical": "#1a7f37",
+        "description": "Icons for passed, approved, merged and ready to merge. Added-line counts.",
+        "tonalRamp": [
+          "oklch(15% 0.063 148)",
+          "oklch(27% 0.105 148)",
+          "oklch(39% 0.14 148)",
+          "oklch(51% 0.14 148)",
+          "oklch(63% 0.126 148)",
+          "oklch(75% 0.091 148)",
+          "oklch(86% 0.053 148)",
+          "oklch(95% 0.021 148)"
+        ]
+      },
+      "good-bg": {
+        "role": "secondary",
+        "displayName": "Passed Tint",
+        "canonical": "#daf1e0",
+        "description": "Passed timeline bars and the success note.",
+        "tonalRamp": [
+          "oklch(15% 0.015 154)",
+          "oklch(27% 0.025 154)",
+          "oklch(39% 0.033 154)",
+          "oklch(51% 0.033 154)",
+          "oklch(63% 0.03 154)",
+          "oklch(75% 0.022 154)",
+          "oklch(86% 0.013 154)",
+          "oklch(95% 0.005 154)"
+        ]
+      },
+      "bad": {
+        "role": "secondary",
+        "displayName": "Failed Red",
+        "canonical": "#cf222e",
+        "description": "Icons for failed and rejected, failed graph borders and wires, removed-line counts, form error text. Also a solid fill for danger buttons, the alert bar and P0 to P2 badges.",
+        "tonalRamp": [
+          "oklch(15% 0.092 25)",
+          "oklch(27% 0.154 25)",
+          "oklch(39% 0.205 25)",
+          "oklch(51% 0.205 25)",
+          "oklch(63% 0.185 25)",
+          "oklch(75% 0.133 25)",
+          "oklch(86% 0.078 25)",
+          "oklch(95% 0.031 25)"
+        ]
+      },
+      "bad-bg": {
+        "role": "secondary",
+        "displayName": "Failed Tint",
+        "canonical": "#ffebe9",
+        "description": "Failed graph nodes and timeline bars, error notes and the feedback sent to the next round.",
+        "tonalRamp": [
+          "oklch(15% 0.01 24)",
+          "oklch(27% 0.017 24)",
+          "oklch(39% 0.022 24)",
+          "oklch(51% 0.022 24)",
+          "oklch(63% 0.02 24)",
+          "oklch(75% 0.014 24)",
+          "oklch(86% 0.008 24)",
+          "oklch(95% 0.003 24)"
+        ]
+      },
+      "changes": {
+        "role": "secondary",
+        "displayName": "Changes Ochre",
+        "canonical": "#855200",
+        "description": "The comment icon, graph border and wire for requested changes.",
+        "tonalRamp": [
+          "oklch(15% 0.048 69)",
+          "oklch(27% 0.079 69)",
+          "oklch(39% 0.106 69)",
+          "oklch(51% 0.106 69)",
+          "oklch(63% 0.095 69)",
+          "oklch(75% 0.069 69)",
+          "oklch(86% 0.04 69)",
+          "oklch(95% 0.016 69)"
+        ]
+      },
+      "changes-bg": {
+        "role": "secondary",
+        "displayName": "Changes Tint",
+        "canonical": "#fdf1d3",
+        "description": "Graph nodes and timeline bars with requested changes, and the commented line in a source excerpt.",
+        "tonalRamp": [
+          "oklch(15% 0.019 89)",
+          "oklch(27% 0.031 89)",
+          "oklch(39% 0.041 89)",
+          "oklch(51% 0.041 89)",
+          "oklch(63% 0.037 89)",
+          "oklch(75% 0.027 89)",
+          "oklch(86% 0.016 89)",
+          "oklch(95% 0.006 89)"
+        ]
+      },
+      "selected-muted": {
+        "role": "selected row",
+        "displayName": "Selected Muted",
+        "canonical": "#c6cdd5",
+        "description": "Metadata.",
+        "tonalRamp": [
+          "oklch(15% 0.006 252)",
+          "oklch(27% 0.01 252)",
+          "oklch(39% 0.014 252)",
+          "oklch(51% 0.014 252)",
+          "oklch(63% 0.012 252)",
+          "oklch(75% 0.009 252)",
+          "oklch(86% 0.005 252)",
+          "oklch(95% 0.002 252)"
+        ]
+      },
+      "selected-soft": {
+        "role": "selected row",
+        "displayName": "Selected Soft",
+        "canonical": "#2b3138",
+        "description": "The hover tools on a selected task.",
+        "tonalRamp": [
+          "oklch(15% 0.007 252)",
+          "oklch(27% 0.011 252)",
+          "oklch(39% 0.015 252)",
+          "oklch(51% 0.015 252)",
+          "oklch(63% 0.014 252)",
+          "oklch(75% 0.01 252)",
+          "oklch(86% 0.006 252)",
+          "oklch(95% 0.002 252)"
+        ]
+      },
+      "selected-good": {
+        "role": "selected row",
+        "displayName": "Selected Good",
+        "canonical": "#7ee29a",
+        "description": "Passed icons.",
+        "tonalRamp": [
+          "oklch(15% 0.062 151)",
+          "oklch(27% 0.104 151)",
+          "oklch(39% 0.139 151)",
+          "oklch(51% 0.139 151)",
+          "oklch(63% 0.125 151)",
+          "oklch(75% 0.09 151)",
+          "oklch(86% 0.053 151)",
+          "oklch(95% 0.021 151)"
+        ]
+      },
+      "selected-bad": {
+        "role": "selected row",
+        "displayName": "Selected Bad",
+        "canonical": "#ffa39d",
+        "description": "Failed icons.",
+        "tonalRamp": [
+          "oklch(15% 0.05 24)",
+          "oklch(27% 0.083 24)",
+          "oklch(39% 0.11 24)",
+          "oklch(51% 0.11 24)",
+          "oklch(63% 0.099 24)",
+          "oklch(75% 0.072 24)",
+          "oklch(86% 0.042 24)",
+          "oklch(95% 0.017 24)"
+        ]
+      },
+      "selected-changes": {
+        "role": "selected row",
+        "displayName": "Selected Changes",
+        "canonical": "#f4c75c",
+        "description": "Requested-changes icons.",
+        "tonalRamp": [
+          "oklch(15% 0.06 86)",
+          "oklch(27% 0.101 86)",
+          "oklch(39% 0.134 86)",
+          "oklch(51% 0.134 86)",
+          "oklch(63% 0.121 86)",
+          "oklch(75% 0.087 86)",
+          "oklch(86% 0.051 86)",
+          "oklch(95% 0.02 86)"
+        ]
+      },
+      "selected-focus": {
+        "role": "selected row",
+        "displayName": "Selected Focus",
+        "canonical": "#9cc2ff",
+        "description": "The focus ring.",
+        "tonalRamp": [
+          "oklch(15% 0.043 260)",
+          "oklch(27% 0.072 260)",
+          "oklch(39% 0.096 260)",
+          "oklch(51% 0.096 260)",
+          "oklch(63% 0.086 260)",
+          "oklch(75% 0.062 260)",
+          "oklch(86% 0.037 260)",
+          "oklch(95% 0.014 260)"
+        ]
+      },
+      "diff-text": {
+        "role": "diff",
+        "displayName": "Diff Text",
+        "canonical": "#1f2328",
+        "description": "Plain code and file names.",
+        "tonalRamp": [
+          "oklch(15% 0.005 254)",
+          "oklch(27% 0.008 254)",
+          "oklch(39% 0.011 254)",
+          "oklch(51% 0.011 254)",
+          "oklch(63% 0.01 254)",
+          "oklch(75% 0.007 254)",
+          "oklch(86% 0.004 254)",
+          "oklch(95% 0.002 254)"
+        ]
+      },
+      "diff-border": {
+        "role": "diff",
+        "displayName": "Diff Border",
+        "canonical": "#d1d9e0",
+        "description": "Rules above and below a file header.",
+        "tonalRamp": [
+          "oklch(15% 0.006 244)",
+          "oklch(27% 0.01 244)",
+          "oklch(39% 0.013 244)",
+          "oklch(51% 0.013 244)",
+          "oklch(63% 0.012 244)",
+          "oklch(75% 0.008 244)",
+          "oklch(86% 0.005 244)",
+          "oklch(95% 0.002 244)"
+        ]
+      },
+      "diff-header": {
+        "role": "diff",
+        "displayName": "Diff Header",
+        "canonical": "#f6f8fa",
+        "description": "File header fill.",
+        "tonalRamp": [
+          "oklch(15% 0.002 248)",
+          "oklch(27% 0.003 248)",
+          "oklch(39% 0.003 248)",
+          "oklch(51% 0.003 248)",
+          "oklch(63% 0.003 248)",
+          "oklch(75% 0.002 248)",
+          "oklch(86% 0.001 248)",
+          "oklch(95% 0.001 248)"
+        ]
+      },
+      "diff-add": {
+        "role": "diff",
+        "displayName": "Diff Add",
+        "canonical": "#dafbe1",
+        "description": "Added line.",
+        "tonalRamp": [
+          "oklch(15% 0.022 152)",
+          "oklch(27% 0.037 152)",
+          "oklch(39% 0.049 152)",
+          "oklch(51% 0.049 152)",
+          "oklch(63% 0.044 152)",
+          "oklch(75% 0.032 152)",
+          "oklch(86% 0.018 152)",
+          "oklch(95% 0.007 152)"
+        ]
+      },
+      "diff-add-strong": {
+        "role": "diff",
+        "displayName": "Diff Add Strong",
+        "canonical": "#aceebb",
+        "description": "Added line number and changed word.",
+        "tonalRamp": [
+          "oklch(15% 0.043 151)",
+          "oklch(27% 0.072 151)",
+          "oklch(39% 0.096 151)",
+          "oklch(51% 0.096 151)",
+          "oklch(63% 0.087 151)",
+          "oklch(75% 0.063 151)",
+          "oklch(86% 0.037 151)",
+          "oklch(95% 0.014 151)"
+        ]
+      },
+      "diff-delete": {
+        "role": "diff",
+        "displayName": "Diff Delete",
+        "canonical": "#ffebe9",
+        "description": "Deleted line.",
+        "tonalRamp": [
+          "oklch(15% 0.01 24)",
+          "oklch(27% 0.017 24)",
+          "oklch(39% 0.022 24)",
+          "oklch(51% 0.022 24)",
+          "oklch(63% 0.02 24)",
+          "oklch(75% 0.014 24)",
+          "oklch(86% 0.008 24)",
+          "oklch(95% 0.003 24)"
+        ]
+      },
+      "diff-delete-strong": {
+        "role": "diff",
+        "displayName": "Diff Delete Strong",
+        "canonical": "#ffcecb",
+        "description": "Deleted line number and changed word.",
+        "tonalRamp": [
+          "oklch(15% 0.025 22)",
+          "oklch(27% 0.042 22)",
+          "oklch(39% 0.056 22)",
+          "oklch(51% 0.056 22)",
+          "oklch(63% 0.05 22)",
+          "oklch(75% 0.036 22)",
+          "oklch(86% 0.021 22)",
+          "oklch(95% 0.008 22)"
+        ]
+      },
+      "diff-hunk": {
+        "role": "diff",
+        "displayName": "Diff Hunk",
+        "canonical": "#ddf4ff",
+        "description": "Hunk header.",
+        "tonalRamp": [
+          "oklch(15% 0.013 228)",
+          "oklch(27% 0.021 228)",
+          "oklch(39% 0.028 228)",
+          "oklch(51% 0.028 228)",
+          "oklch(63% 0.026 228)",
+          "oklch(75% 0.018 228)",
+          "oklch(86% 0.011 228)",
+          "oklch(95% 0.004 228)"
+        ]
+      },
+      "diff-hunk-number": {
+        "role": "diff",
+        "displayName": "Diff Hunk Number",
+        "canonical": "#b6e3ff",
+        "description": "Line number cell of a hunk header.",
+        "tonalRamp": [
+          "oklch(15% 0.027 236)",
+          "oklch(27% 0.045 236)",
+          "oklch(39% 0.061 236)",
+          "oklch(51% 0.061 236)",
+          "oklch(63% 0.055 236)",
+          "oklch(75% 0.039 236)",
+          "oklch(86% 0.023 236)",
+          "oklch(95% 0.009 236)"
+        ]
+      },
+      "syntax-keyword": {
+        "role": "syntax",
+        "displayName": "Syntax Keyword",
+        "canonical": "#cf222e",
+        "description": "Keywords and types. `#a40e26` on a changed word, for contrast.",
+        "tonalRamp": [
+          "oklch(15% 0.092 25)",
+          "oklch(27% 0.154 25)",
+          "oklch(39% 0.205 25)",
+          "oklch(51% 0.205 25)",
+          "oklch(63% 0.185 25)",
+          "oklch(75% 0.133 25)",
+          "oklch(86% 0.078 25)",
+          "oklch(95% 0.031 25)"
+        ]
+      },
+      "syntax-title": {
+        "role": "syntax",
+        "displayName": "Syntax Title",
+        "canonical": "#6639ba",
+        "description": "Function and class names.",
+        "tonalRamp": [
+          "oklch(15% 0.086 294)",
+          "oklch(27% 0.143 294)",
+          "oklch(39% 0.191 294)",
+          "oklch(51% 0.191 294)",
+          "oklch(63% 0.172 294)",
+          "oklch(75% 0.124 294)",
+          "oklch(86% 0.073 294)",
+          "oklch(95% 0.029 294)"
+        ]
+      },
+      "syntax-constant": {
+        "role": "syntax",
+        "displayName": "Syntax Constant",
+        "canonical": "#0550ae",
+        "description": "Numbers, literals, attributes and properties.",
+        "tonalRamp": [
+          "oklch(15% 0.074 258)",
+          "oklch(27% 0.123 258)",
+          "oklch(39% 0.164 258)",
+          "oklch(51% 0.164 258)",
+          "oklch(63% 0.148 258)",
+          "oklch(75% 0.107 258)",
+          "oklch(86% 0.062 258)",
+          "oklch(95% 0.025 258)"
+        ]
+      },
+      "syntax-string": {
+        "role": "syntax",
+        "displayName": "Syntax String",
+        "canonical": "#0a3069",
+        "description": "Strings and regular expressions.",
+        "tonalRamp": [
+          "oklch(15% 0.049 259)",
+          "oklch(27% 0.081 259)",
+          "oklch(39% 0.108 259)",
+          "oklch(51% 0.108 259)",
+          "oklch(63% 0.098 259)",
+          "oklch(75% 0.07 259)",
+          "oklch(86% 0.041 259)",
+          "oklch(95% 0.016 259)"
+        ]
+      },
+      "syntax-builtin": {
+        "role": "syntax",
+        "displayName": "Syntax Builtin",
+        "canonical": "#953800",
+        "description": "Built-ins and symbols.",
+        "tonalRamp": [
+          "oklch(15% 0.062 43)",
+          "oklch(27% 0.103 43)",
+          "oklch(39% 0.137 43)",
+          "oklch(51% 0.137 43)",
+          "oklch(63% 0.123 43)",
+          "oklch(75% 0.089 43)",
+          "oklch(86% 0.052 43)",
+          "oklch(95% 0.021 43)"
+        ]
+      },
+      "syntax-comment": {
+        "role": "syntax",
+        "displayName": "Syntax Comment",
+        "canonical": "#59636e",
+        "description": "Comments. `#4b535d` on a changed word, for contrast.",
+        "tonalRamp": [
+          "oklch(15% 0.01 251)",
+          "oklch(27% 0.016 251)",
+          "oklch(39% 0.022 251)",
+          "oklch(51% 0.022 251)",
+          "oklch(63% 0.019 251)",
+          "oklch(75% 0.014 251)",
+          "oklch(86% 0.008 251)",
+          "oklch(95% 0.003 251)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "The page title. One per page."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Section, inspector and dialog headings."
+      },
+      "title-small": {
+        "displayName": "Small title",
+        "purpose": "Inbox groups, project names in the inbox, finding titles and round labels."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Text, controls, table rows and statuses."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Metadata, model names, table facts, graph details and hints."
+      },
+      "sign-off": {
+        "displayName": "Sign-off",
+        "purpose": "The label on the sign-off line."
+      },
+      "trailer": {
+        "displayName": "Trailer",
+        "purpose": "Trailer names, people and results."
+      },
+      "code": {
+        "displayName": "Code",
+        "purpose": "Paths, hashes, code, command output, the diffstat and severity badges."
+      }
+    },
+    "shadows": [],
+    "motion": [
+      {
+        "name": "sign",
+        "value": "0.5s cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "The signature wipes in from the left after a merge. Off with reduced motion."
+      },
+      {
+        "name": "spin",
+        "value": "1s linear infinite",
+        "purpose": "The running icon. Off with reduced motion and paused while the server is unreachable."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "min-page",
+        "value": "700px"
+      },
+      {
+        "name": "narrow",
+        "value": "800px"
+      },
+      {
+        "name": "compact",
+        "value": "940px"
+      },
+      {
+        "name": "stacked",
+        "value": "1180px"
+      },
+      {
+        "name": "wide",
+        "value": "1400px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Button",
+      "kind": "button",
+      "refersTo": "button",
+      "description": "Every action that is not the waiting decision.",
+      "html": "<button type=\"button\" class=\"ds-btn\">Ask agent</button>",
+      "css": ".ds-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;padding:0 16px;border:1px solid var(--wire);border-radius:0;background:var(--paper);color:var(--ink);font:14px/1.5 var(--sans);white-space:nowrap;cursor:pointer}.ds-btn:focus-visible{outline:2px solid var(--focus);outline-offset:2px}.ds-btn:disabled{opacity:.5;cursor:default}.ds-btn:hover:enabled{background:var(--soft)}"
+    },
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The decision that is waiting. At most one per view.",
+      "html": "<button type=\"button\" class=\"ds-btn-primary\">Merge into main</button>",
+      "css": ".ds-btn-primary{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;padding:0 16px;border:1px solid var(--wire);border-radius:0;background:var(--paper);color:var(--ink);font:14px/1.5 var(--sans);white-space:nowrap;cursor:pointer}.ds-btn-primary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}.ds-btn-primary:disabled{opacity:.5;cursor:default}.ds-btn-primary{background:var(--action);border-color:var(--action);color:#fff}.ds-btn-primary:hover:enabled{background:var(--action-hover);border-color:var(--action-hover)}"
+    },
+    {
+      "name": "Danger Button",
+      "kind": "button",
+      "refersTo": "button-danger",
+      "description": "Confirms Stop, Delete or Remove inside a dialog.",
+      "html": "<button type=\"button\" class=\"ds-btn-danger\">Delete task</button>",
+      "css": ".ds-btn-danger{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;padding:0 16px;border:1px solid var(--wire);border-radius:0;background:var(--paper);color:var(--ink);font:14px/1.5 var(--sans);white-space:nowrap;cursor:pointer}.ds-btn-danger:focus-visible{outline:2px solid var(--focus);outline-offset:2px}.ds-btn-danger:disabled{opacity:.5;cursor:default}.ds-btn-danger{background:var(--bad);border-color:var(--bad);color:#fff}.ds-btn-danger:hover:enabled{filter:brightness(.88)}"
+    },
+    {
+      "name": "Tabs",
+      "kind": "nav",
+      "refersTo": "tab",
+      "description": "Switches between the views of one task.",
+      "html": "<div class=\"ds-tabs\" role=\"group\" aria-label=\"Task views\"><button type=\"button\" aria-current=\"page\">Changes</button><button type=\"button\">Review</button><button type=\"button\">Graph</button><button type=\"button\">Timeline</button></div>",
+      "css": ".ds-tabs{display:flex;gap:28px;border-bottom:1px solid var(--line)}.ds-tabs button{padding:9px 0 10px;border:0;background:none;color:var(--muted);font:14px/1.5 var(--sans);cursor:pointer}.ds-tabs button:hover{color:var(--ink);box-shadow:inset 0 -2px var(--line)}.ds-tabs button[aria-current]{color:var(--ink);box-shadow:inset 0 -2px var(--ink)}.ds-tabs button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}"
+    },
+    {
+      "name": "Inbox Rows",
+      "kind": "nav",
+      "refersTo": "inbox-row",
+      "description": "Tasks in the rail: one awaiting sign-off, one selected and one read.",
+      "html": "<div class=\"ds-inbox\"><button type=\"button\" class=\"ds-mail ds-unsigned\" aria-current=\"false\"><b>Reject workflow gates that can never run</b><small><span class=\"ds-status ds-good\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 20l1-5L16 4l4 4L9 19zM14 6l4 4\"/></svg>Ready to merge</span><span>spectl</span><time>08:29</time></small></button><button type=\"button\" class=\"ds-mail\" aria-current=\"true\"><b>Detect late side effects</b><small><span class=\"ds-status ds-changes\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z\"/></svg>Needs fixes</span><span>Code Review</span><time>06:37</time></small></button><button type=\"button\" class=\"ds-mail\" aria-current=\"false\"><b>Tighten reconnect limits</b><small><span class=\"ds-status ds-bad\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M9 9l6 6m0-6-6 6\"/></svg>Failed</span><span>Feature</span><time>Dec 21</time></small></button></div>",
+      "css": ".ds-inbox{width:330px;max-width:100%}.ds-mail{display:block;width:100%;padding:8px 18px 9px;border:0;border-radius:0;background:var(--paper);color:var(--ink);font:14px/1.5 var(--sans);text-align:left;cursor:pointer}.ds-mail b{display:block;font-weight:400;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ds-unsigned b{font-weight:700}.ds-mail small{display:flex;align-items:center;gap:12px;margin-top:2px;font-size:12px;color:var(--muted);white-space:nowrap}.ds-mail time{margin-left:auto}.ds-mail:hover:not([aria-current=true]){background:var(--soft)}.ds-mail[aria-current=true]{--paper:#15181c;--ink:#fff;--muted:#c6cdd5;--good:#7ee29a;--bad:#ffa39d;--changes:#f4c75c;--focus:#9cc2ff}.ds-mail:focus-visible{outline:2px solid var(--focus);outline-offset:-3px}.ds-mail .ds-status{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.ds-mail .ds-status svg{width:14px;height:14px;flex:none}.ds-mail .ds-good svg{color:var(--good)}.ds-mail .ds-bad svg{color:var(--bad)}.ds-mail .ds-changes svg{color:var(--changes)}"
+    },
+    {
+      "name": "Trailers",
+      "kind": "custom",
+      "refersTo": "trailer",
+      "description": "Who implemented, tested and reviewed the patch. Each result opens its evidence.",
+      "html": "<dl class=\"ds-trailers\"><div><dt>Implemented-by:</dt><dd>backend <span class=\"ds-runtime\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z\" fill=\"#D97757\" fill-rule=\"nonzero\"></path></svg><span>opus-5.6</span></span></dd><dd><button type=\"button\"><span class=\"ds-status \"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 12l5 5L20 6\"/></svg>Completed</span></button></dd></div><div><dt>Tested-by:</dt><dd>unit_test </dd><dd><button type=\"button\"><span class=\"ds-status ds-good\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M7.5 12l3 3 6-6\"/></svg>Passed</span></button></dd></div><div><dt>Reviewed-by:</dt><dd>design <span class=\"ds-runtime\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z\" fill=\"#D97757\" fill-rule=\"nonzero\"></path></svg><span>Default model</span></span></dd><dd><button type=\"button\"><span class=\"ds-status ds-changes\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z\"/></svg>Changes requested</span></button><small>1 blocking</small></dd></div></dl>",
+      "css": ".ds-trailers{display:grid;grid-template-columns:max-content max-content minmax(0,1fr);column-gap:18px;margin:0;font:14px/28px var(--mono);color:var(--ink)}.ds-trailers>div{display:grid;grid-column:1/-1;grid-template-columns:subgrid}.ds-trailers dt{color:var(--muted)}.ds-trailers dd{display:flex;gap:12px;margin:0;white-space:nowrap}.ds-trailers button{padding:0;border:0;background:none;font:inherit;color:inherit;cursor:pointer}.ds-trailers button .ds-status{text-decoration:underline 1px;text-underline-offset:4px}.ds-trailers button:hover .ds-status{text-decoration-thickness:2px}.ds-trailers button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}.ds-trailers small{font:12px/28px var(--sans);color:var(--muted)}.ds-trailers .ds-status{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.ds-trailers .ds-status svg{width:14px;height:14px;flex:none}.ds-trailers .ds-good svg{color:var(--good)}.ds-trailers .ds-bad svg{color:var(--bad)}.ds-trailers .ds-changes svg{color:var(--changes)}.ds-trailers .ds-runtime{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)}.ds-trailers .ds-runtime svg{width:14px;height:14px;flex:none;filter:grayscale(1)}"
+    },
+    {
+      "name": "Sign-off Line",
+      "kind": "custom",
+      "refersTo": "sign-off-line",
+      "description": "The blank waits for the developer and stays in view above the diff.",
+      "html": "<div class=\"ds-signoff\" role=\"group\" aria-label=\"Sign off\"><strong>Signed-off-by:</strong><span class=\"ds-blank\"></span><button type=\"button\" class=\"ds-so-btn\">Ask agent</button><button type=\"button\" class=\"ds-so-btn ds-so-primary\">Merge into main</button></div>",
+      "css": ".ds-signoff{display:flex;align-items:center;gap:10px;min-height:62px;padding:9px 0;background:var(--paper);color:var(--ink);border-block:2px solid var(--ink)}.ds-signoff strong{margin-right:6px;font:700 14px/1.5 var(--mono)}.ds-blank{flex:1;min-width:40px;min-height:21px;margin-right:6px;border-bottom:1px solid var(--ink)}.ds-so-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;padding:0 16px;border:1px solid var(--wire);border-radius:0;background:var(--paper);color:var(--ink);font:14px/1.5 var(--sans);white-space:nowrap;cursor:pointer}.ds-so-btn:focus-visible{outline:2px solid var(--focus);outline-offset:2px}.ds-so-btn:disabled{opacity:.5;cursor:default}.ds-so-btn:hover{background:var(--soft)}.ds-so-primary{background:var(--action);border-color:var(--action);color:#fff}.ds-so-primary:hover{background:var(--action-hover);border-color:var(--action-hover)}"
+    },
+    {
+      "name": "Status and Severity",
+      "kind": "chip",
+      "refersTo": "severity-blocking",
+      "description": "Status is a colored icon with a plain word. Severity is a small monospace badge.",
+      "html": "<div class=\"ds-states\"><span class=\"ds-status ds-good\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M7.5 12l3 3 6-6\"/></svg>Passed</span><span class=\"ds-status ds-bad\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M9 9l6 6m0-6-6 6\"/></svg>Failed</span><span class=\"ds-status ds-changes\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z\"/></svg>Changes requested</span><span class=\"ds-status \"><svg class=\"ds-spin\" aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21.5 12a9.5 9.5 0 1 1-9.5-9.5\"/></svg>Running</span><span class=\"ds-status \"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2\"/></svg>Waiting</span><span class=\"ds-severity\">P1</span><span class=\"ds-severity ds-advisory\">P3</span></div>",
+      "css": ".ds-states{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;color:var(--ink);font:14px/1.5 var(--sans)}.ds-states .ds-status{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.ds-states .ds-status svg{width:14px;height:14px;flex:none}.ds-states .ds-good svg{color:var(--good)}.ds-states .ds-bad svg{color:var(--bad)}.ds-states .ds-changes svg{color:var(--changes)}.ds-severity{padding:0 6px;background:var(--bad);color:#fff;font:12px/19px var(--mono)}.ds-advisory{background:var(--soft);color:var(--ink)}@keyframes ds-spin{to{transform:rotate(1turn)}}@media(prefers-reduced-motion:no-preference){.ds-spin{animation:ds-spin 1s linear infinite}}"
+    },
+    {
+      "name": "Graph Node",
+      "kind": "custom",
+      "refersTo": "graph-node",
+      "description": "One stage of the workflow: passed, selected while running, and failed.",
+      "html": "<div class=\"ds-nodes\"><button type=\"button\" class=\"ds-node ds-good\" aria-pressed=\"false\"><span><b>Design</b><span class=\"ds-runtime\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z\" fill=\"#D97757\" fill-rule=\"nonzero\"></path></svg><span>opus-5.6</span></span><small><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 12l5 5L20 6\"/></svg>Passed</small></span></button><button type=\"button\" class=\"ds-node ds-live\" aria-pressed=\"true\"><span><b>Implement</b><span class=\"ds-runtime\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z\" fill=\"#D97757\" fill-rule=\"nonzero\"></path></svg><span>opus-5.6</span></span><small><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 10a9 9 0 0 1 15-5l3 3m0-5v5h-5M21 14A9 9 0 0 1 6 19l-3-3m0 5v-5h5\"/></svg>R2 · Rework</small></span></button><button type=\"button\" class=\"ds-node ds-bad\" aria-pressed=\"false\"><span><b>Review</b><span class=\"ds-runtime\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z\" fill=\"#D97757\" fill-rule=\"nonzero\"></path></svg><span>opus-5.6</span></span><small><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M9 9l6 6m0-6-6 6\"/></svg>R1 · Rejected</small></span></button></div>",
+      "css": ".ds-nodes{display:flex;flex-wrap:wrap;gap:28px}.ds-node{display:flex;align-items:center;width:150px;height:76px;padding:0 8px;border:1px solid var(--wire);border-radius:0;background:var(--paper);color:var(--ink);font:14px/1.5 var(--sans);text-align:left;cursor:pointer}.ds-node>span{display:grid;line-height:1.3}.ds-node b{font-weight:400}.ds-node small{display:flex;align-items:center;gap:4px;font-size:12px;line-height:1.4;color:var(--muted)}.ds-node small svg{width:12px;height:12px}.ds-good small svg{color:var(--good)}.ds-live{border-color:var(--ink)}.ds-node.ds-bad{border-color:var(--bad);background:var(--bad-bg)}.ds-bad small svg{color:var(--bad)}.ds-node:hover{background:var(--soft)}.ds-node[aria-pressed=true]{outline:2px solid var(--ink);outline-offset:-1px}.ds-node:focus-visible{outline:3px solid var(--focus);outline-offset:3px}.ds-node .ds-runtime{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)}.ds-node .ds-runtime svg{width:14px;height:14px;flex:none;filter:grayscale(1)}"
+    },
+    {
+      "name": "Timeline Bar",
+      "kind": "custom",
+      "refersTo": "timeline-bar",
+      "description": "One recorded interval: passed, rejected and running.",
+      "html": "<div class=\"ds-track\"><button type=\"button\" class=\"ds-bar ds-ok\" aria-pressed=\"false\" style=\"width:160px\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 12l5 5L20 6\"/></svg><span>R1 · Code</span></button><button type=\"button\" class=\"ds-bar ds-block\" aria-pressed=\"false\" style=\"width:100px\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M9 9l6 6m0-6-6 6\"/></svg><span>Review</span></button><button type=\"button\" class=\"ds-bar ds-live\" aria-pressed=\"true\" style=\"width:180px\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 10a9 9 0 0 1 15-5l3 3m0-5v5h-5M21 14A9 9 0 0 1 6 19l-3-3m0 5v-5h5\"/></svg><span>R2 · Rework</span></button></div>",
+      "css": ".ds-track{display:flex;gap:2px}.ds-bar{display:flex;align-items:center;justify-content:center;gap:5px;height:26px;padding:0;overflow:hidden;border:0;border-radius:0;background:var(--soft);color:var(--ink);font:12px/1.5 var(--sans);white-space:nowrap;cursor:pointer}.ds-bar svg{width:14px;height:14px;flex:none}.ds-ok{background:var(--good-bg)}.ds-ok svg{color:var(--good)}.ds-block{background:var(--bad-bg)}.ds-block svg{color:var(--bad)}.ds-bar.ds-live{background:var(--paper);border:1px solid var(--ink)}.ds-bar:hover{outline:1px solid var(--wire);outline-offset:-1px}.ds-bar[aria-pressed=true]{outline:2px solid var(--ink);outline-offset:-2px}.ds-bar:focus-visible{outline:3px solid var(--focus);outline-offset:1px}"
+    },
+    {
+      "name": "Task Table",
+      "kind": "custom",
+      "refersTo": "task-row",
+      "description": "Task history with an unsigned row in bold.",
+      "html": "<ul class=\"ds-table\"><li><button type=\"button\" class=\"ds-unsigned\"><span class=\"ds-status ds-good\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 20l1-5L16 4l4 4L9 19zM14 6l4 4\"/></svg>Ready to merge</span><b>Reject workflow gates that can never run</b></button><small>Feature</small><small>2026-12-23 08:29:26</small></li><li><button type=\"button\" class=\"ds-task\"><span class=\"ds-status ds-good\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M7.5 12l3 3 6-6\"/></svg>Merged</span><b>Return 404 for an unknown product</b></button><small>Bug Fixer</small><small>2026-12-20 10:25:26</small></li></ul>",
+      "css": ".ds-table{display:grid;grid-template-columns:max-content minmax(0,1fr) repeat(2,max-content);column-gap:20px;margin:0;padding:0;list-style:none;border-bottom:1px solid var(--line);color:var(--ink);font:14px/1.5 var(--sans);font-variant-numeric:tabular-nums}.ds-table li{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center;min-height:46px;border-top:1px solid var(--line)}.ds-table li:hover{background:var(--soft)}.ds-table button{display:grid;grid-column:1/3;grid-template-columns:subgrid;align-items:center;align-self:stretch;padding:0 0 0 6px;border:0;background:none;font:inherit;color:inherit;text-align:left;cursor:pointer}.ds-table b{font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ds-table .ds-unsigned b{font-weight:700}.ds-table button:hover b{text-decoration:underline;text-underline-offset:3px}.ds-table button:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}.ds-table small{font-size:12px;color:var(--muted)}.ds-table .ds-status{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.ds-table .ds-status svg{width:14px;height:14px;flex:none}.ds-table .ds-good svg{color:var(--good)}.ds-table .ds-bad svg{color:var(--bad)}.ds-table .ds-changes svg{color:var(--changes)}"
+    },
+    {
+      "name": "Dialog with a Field",
+      "kind": "input",
+      "refersTo": "dialog",
+      "description": "The New task dialog. Confirmation dialogs share its frame and footer.",
+      "html": "<section class=\"ds-dialog\" role=\"group\" aria-label=\"New task\"><header><h2>New task</h2></header><div><label for=\"ds-goal\">Task goal</label><textarea id=\"ds-goal\" placeholder=\"Describe a task or paste a GitHub Issue or PR URL\"></textarea></div><footer><button type=\"button\" class=\"ds-dg-btn\">Cancel</button><button type=\"button\" class=\"ds-dg-btn ds-dg-primary\">Start task</button></footer></section>",
+      "css": ".ds-dialog{width:min(580px,100%);border:1px solid var(--ink);background:var(--paper);color:var(--ink);font:14px/1.5 var(--sans)}.ds-dialog header{padding:16px 22px;border-bottom:1px solid var(--line)}.ds-dialog h2{margin:0;font-size:16px;font-weight:700;line-height:1.4}.ds-dialog>div{padding:18px 22px 20px}.ds-dialog label{display:block;margin-bottom:7px}.ds-dialog textarea{display:block;box-sizing:border-box;width:100%;min-height:100px;padding:9px 12px;border:1px solid var(--wire);border-radius:0;background:var(--paper);font:inherit;color:inherit;resize:vertical}.ds-dialog textarea::placeholder{color:var(--muted);opacity:1}.ds-dialog textarea:focus-visible{outline:2px solid var(--action);outline-offset:0}.ds-dialog footer{display:flex;justify-content:flex-end;gap:10px;padding:14px 22px;border-top:1px solid var(--line)}.ds-dg-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;padding:0 16px;border:1px solid var(--wire);border-radius:0;background:var(--paper);color:var(--ink);font:14px/1.5 var(--sans);white-space:nowrap;cursor:pointer}.ds-dg-btn:focus-visible{outline:2px solid var(--focus);outline-offset:2px}.ds-dg-btn:disabled{opacity:.5;cursor:default}.ds-dg-btn:hover{background:var(--soft)}.ds-dg-primary{background:var(--action);border-color:var(--action);color:#fff}.ds-dg-primary:hover{background:var(--action-hover);border-color:var(--action-hover)}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Unsigned Patch",
+    "overview": "Each task is a patch waiting for a signature. The page borrows from patch email: a subject line, trailers that say who built, tested and reviewed the change, a diffstat, a sign-off line, then the diff. The task list is an inbox, with unsigned patches first.\n\nThe surface is plain on purpose. It is white, flat and light only, with near-black text, square corners and thin gray rules. Four type sizes and two weights cover every page. Color appears where a status, an action or a diff needs it, so the reader's eye goes to the decision that is waiting.\n\nIt is a dense desktop tool for one developer, with English copy. Windows from 700px wide are supported. Phones are out of scope.",
+    "keyCharacteristics": [
+      "White ground, ink text, square corners, no elevation",
+      "Four sizes and two weights, with bold kept for headings and unsigned work",
+      "Status color on icons and tints, while the text beside it stays ink or gray",
+      "Monospace trailers, paths, hashes and code against a sans-serif interface",
+      "A sign-off line between two ink rules that stays in view while the diff scrolls",
+      "Selected list rows inverted to white on ink"
+    ],
+    "rules": [
+      {
+        "name": "The Icon Carries It Rule",
+        "body": "A status puts its color on the icon. The word beside it stays ink or gray. Outside code, the only colored words are links, line counts and form errors.",
+        "section": "colors"
+      },
+      {
+        "name": "The One Blue Button Rule",
+        "body": "A page view has at most one primary button, and it performs the waiting decision or leads to it. Other bordered buttons are white.",
+        "section": "colors"
+      },
+      {
+        "name": "The Four Sizes Rule",
+        "body": "Use 24, 16, 14 or 12px. Nothing sits between them.",
+        "section": "typography"
+      },
+      {
+        "name": "The Unsigned Is Bold Rule",
+        "body": "Bold is for headings, tasks awaiting sign-off and the sign-off label. A task title loses its bold once the task no longer waits for a signature. Agent-written Markdown keeps its own bold.",
+        "section": "typography"
+      },
+      {
+        "name": "The Git Is Mono Rule",
+        "body": "Monospace is for trailers, paths, hashes, code and command output. Times are sans-serif, and so are model names outside the trailers.",
+        "section": "typography"
+      },
+      {
+        "name": "The Rules Not Boxes Rule",
+        "body": "Separate content with a 1px line and space. Keep a full border for controls, graph nodes and dialogs.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do pair every status with a word or an icon, and give an icon on its own an accessible name.",
+      "Do keep status words in ink or gray and put the color on the icon or the tint behind it.",
+      "Do invert selected rows in lists, and use an ink outline in Graph and Timeline so the status color stays visible.",
+      "Do keep the sign-off line in view above the diff.",
+      "Do use white, regular-weight text on the blue and red buttons.",
+      "Do keep runtime logos grayscale.",
+      "Do keep diffs in the Primer light colors, with line numbers and plus and minus signs."
+    ],
+    "donts": [
+      "Don't add a fifth size or a third weight.",
+      "Don't use bold for emphasis in labels, buttons or metadata.",
+      "Don't round a corner or add an elevation shadow, a gradient or a card background.",
+      "Don't add a second blue button to a view.",
+      "Don't set prose, times or buttons in monospace.",
+      "Don't use diff or syntax colors outside diffs and code.",
+      "Don't add a dark theme or a phone layout. Both are out of scope."
+    ]
+  }
+}

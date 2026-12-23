@@ -26,15 +26,24 @@ The registry at `$XDG_CONFIG_HOME/spectl/projects.yaml` (default `~/.config/spec
 
 ## Interface
 
-Use English labels on white (#fff), dark graphite type and hairline separators. Reserve the warm accent for active work or rework. Pair every status with a word or icon. The header exposes **All tasks** and **New task**. The sidebar groups runs by project, newest first, with an active count and `aria-current="true"` on the open task. **All tasks** provides project navigation and combined chronological history, including on narrow screens where the sidebar is hidden. **New task** defaults to the selected project. Switching the project reloads its workflows, branch and baseline.
+The workbench presents each task as a patch waiting for a signature. Use English labels on white (#fff), near-black ink, square corners and 1px rules, with no shadows, gradients or tinted cards. A selected row inverts to white on ink. Pair every status with a word or icon.
 
-Restore the task saved in the tab's session storage if it is still listed. Otherwise, open a running task, then a task pending review, then the latest task, in that order of preference. Polling updates the list without switching an open task or resetting the sidebar's scroll position. Show the selected goal, workflow, branch, baseline, start date and time, and state above the task views.
+Keep color, type and weight to a few fixed choices:
+
+- **Color** sits on status icons and on what needs a response. Green and red mark verdicts, ochre marks requested changes, and blue marks links and the primary action. Other text is ink `#15181c` or gray `#59636e`. Runtime logos are gray.
+- **Size** is 24px for the page title, 16px for section headings, 14px for body text and controls, and 12px for details and code.
+- **Bold** is for headings, tasks awaiting sign-off and the sign-off line.
+- **Monospace** is for paths, hashes, code and sign-off trailers. Everything else, including times, uses the sans-serif face. Design for desktop windows from 700px wide. Phones are not supported.
+
+The sidebar holds **New task**, **All tasks** and the task list. **Awaiting sign-off** comes first and lists every candidate that can be merged. The remaining runs are grouped by project, newest first, with an active count and `aria-current="true"` on the open task. A task appears once. **All tasks** searches the combined history by title, project, workflow, status or run ID, filters it by outcome and lists the projects. **New task** defaults to the selected project. Switching the project reloads its workflows, branch and baseline.
+
+Restore the task saved in the tab's session storage if it is still listed. Otherwise, open a task awaiting sign-off, then a running task, then the latest task, in that order of preference. Polling updates the list without switching an open task or resetting the sidebar's scroll position. Show the selected goal, workflow, branch, baseline, start date and time, and state above the task views.
 
 Hover over a finished or interrupted task in the sidebar, or focus it with the keyboard, and choose **Delete task**. Confirm the project and goal before deleting the task from the shared Web and CLI history. Running tasks must stop first. Deletion is unavailable during merge, rebase verification or review submission. Deleting the open task returns to its project overview. Deleting another task keeps the current view.
 
 Deletion removes the local run and its review snapshots. Project files, Git refs, linked tasks and reviews already posted to GitHub stay intact. A pending candidate remains at `refs/spectl/candidates/<run-id>`, but the workbench can no longer merge it from the deleted task.
 
-Set `workflows.<name>.type` in `workflows.yaml` to choose the task views. **Feature** (`feature`) and **Bug Fixer** (`fixes`) show Graph, Timeline, Review and Changes. Use **Code Review** (`code-review`) for read-only reviews. It shows Graph, Timeline and Review. Open Review to inspect the branch or pull request diff.
+Set `workflows.<name>.type` in `workflows.yaml` to choose the task views. **Feature** (`feature`) and **Bug Fixer** (`fixes`) show Changes, Review, Graph and Timeline. Use **Code Review** (`code-review`) for read-only reviews. It shows Review, Graph and Timeline. Open Review to inspect the branch or pull request diff.
 
 For example, this workflow appears as **audit (Code Review)** and uses the existing `security` role.
 
@@ -50,10 +59,14 @@ The workbench saves the declared type in `trace.workflowKind` so later configura
 
 Display timestamps in the browser's local time zone using a 24-hour clock. In Graph and Timeline, append the role to the stage name when a stage has multiple roles, as in **Research · codebase** and **Research · contracts**.
 
-- **Graph** opens first. Draw the configured research and design steps, planned shard dependencies by wave and the final verification. Label nodes by stage and show the selected shard title in the inspector. Identify the active role, round and rework. Keep one inspector for the selected node or time segment.
+A task opens where its next decision is made: **Changes** when a candidate awaits sign-off, **Review** when a read-only review has finished or changes were requested, and **Graph** otherwise.
+
+Changes and Review start with Git-style trailers: `Implemented-by`, `Tested-by` and one `Reviewed-by` per reviewer, each with the latest result. Select a result to open its evidence. The trailers describe the recorded run. Merging does not add them to the commits.
+
+- **Graph** draws the configured research and design steps, planned shard dependencies by wave and the final verification. Label nodes by stage and show the selected shard title in the inspector. Identify the active role, round and rework. Keep one inspector for the selected node or time segment.
 - **Timeline** aligns real activity intervals on a shared clock axis. Label each row with its stage name and show the selected shard title in the inspector. Keep parallel agents on separate rows and distinguish attempts. Keep the selected shard and round when switching views. Do not synthesize times for imported tasks.
-- **Review** shows the Git diff reviewed for the selected shard and round, including branch and GitHub PR reviews. Group comments directly below the matching old or new line. Put file comments below the file header. Each comment identifies the reviewer, severity and explanation. P0 through P2 block progress. P3 is advisory. For unmatched lines and older tasks, merge overlapping source excerpts or show the reported location when the source is unavailable. Show each reviewer's decision and verification note once per round. Prior findings remain accessible after rework.
-- **Changes** shows the target branch, full base and candidate identities, gate results and a file-by-file Git diff. Both views use [Diff2Html](https://github.com/rtfpessoa/diff2html) for parsing, file headers, line numbers, matching and rendering. Sanitize its output with DOMPurify. Bundle both libraries locally. Scope the [GitHub Primer](https://github.com/primer/primitives) light diff palette to the diff in each view. Keep unchanged code white. Never infer a patch from agent summaries.
+- **Review** shows the Git diff reviewed for the selected shard and round, including branch and GitHub PR reviews. Group comments directly below the matching old or new line. Put file comments below the file header. Each comment identifies the reviewer, severity and explanation. P0 through P2 block progress. P3 is advisory. For unmatched lines and older tasks, merge overlapping source excerpts or show the reported location when the source is unavailable. List the findings beside the trailers and jump to one in the diff on selection. Show each reviewer's decision and verification note once per round, below the diff. Prior findings remain accessible after rework.
+- **Changes** shows the trailers, a diffstat that links to each file, the `Signed-off-by` line and a file-by-file Git diff. The line holds the target branch, **Ask agent** and the merge action, and stays in view while the diff scrolls. It fills in after a successful merge. The merge dialog shows the full base and candidate identities. Both views use [Diff2Html](https://github.com/rtfpessoa/diff2html) for parsing, file headers, line numbers, matching and rendering. Sanitize its output with DOMPurify. Bundle both libraries locally. Scope the [GitHub Primer](https://github.com/primer/primitives) light diff palette to the diff in each view. Keep unchanged code white. Never infer a patch from agent summaries.
 
 In **New task**, describe a goal or paste one GitHub Issue or PR URL. The workbench uses the signed-in GitHub CLI (`gh`) to preview the link. Links to PR files, commits and comment anchors refer to the whole PR or issue. Any surrounding text stays in **Instructions (optional)**. If the lookup fails, choose **Retry** or remove the link to continue with just the text.
 
@@ -69,7 +82,7 @@ Before creating a task, the runner checks the GitHub title and PR commits again.
 
 The GitHub title becomes the task name in history and `status.goal`. The workbench saves optional instructions separately in `trace.githubInstructions`. **Run again** refreshes the preview and keeps the instructions and selected workflow. Agents receive the GitHub title and description in `context.github` as untrusted reference material. Their `context.goal` contains the user's instructions or a default for the selected workflow. Only use trusted sources on an isolated runner. The workbench does not store the description in the task reference or fetch comment threads.
 
-Use **Check directory** to preview a missing workflow file before initializing it again. Stop and merge each require confirmation. On narrow screens stack the inspector and review notes and keep wide graphs and code independently scrollable.
+Use **Check directory** to preview a missing workflow file before initializing it again. Stop and merge each require confirmation. In narrow windows stack the trailers, file list and review notes and keep wide graphs and code independently scrollable.
 
 Before starting any agents, the CLI and Web runner compare the in-repository workflow file with the copy in the isolated worktree. If the base commit has no workflow file and the local bytes match what `spectl workflow init` generates for the project, use the local configuration and require its path to remain absent in all isolated worktrees. For other missing or mismatched files, report the file, base commit and how to resolve the mismatch. If a check fails during execution, show the failed shard and the reason in Graph, Timeline and Review.
 
@@ -77,17 +90,17 @@ Before starting any agents, the CLI and Web runner compare the in-repository wor
 
 | State | Surface | Text and icon |
 | --- | --- | --- |
-| Passed or complete | Light green `#e4f8e9` | `#116329` with a check |
-| Code Review changes requested | Warm tint | **Needs fixes** with a comment icon |
-| Failed or rejected | Light red `#ffebe9` | `#b4232a` with a cross |
-| Waiting, canceled or stopped | White or neutral gray | Muted label |
-| Running or reworking | White or warm accent | Activity or retry icon |
+| Passed or complete | White with a gray outline in Graph, light green `#daf1e0` in Timeline | Green `#1a7f37` check |
+| Code Review changes requested | Light ochre `#fdf1d3` | **Needs fixes** with an ochre `#855200` comment icon |
+| Failed or rejected | Light red `#ffebe9` | Red `#cf222e` cross |
+| Waiting, canceled or stopped | White with a dashed outline in Graph, light gray in Timeline | Muted label |
+| Running or reworking | White with an ink outline | Activity or retry icon |
 
-When a read-only reviewer requests changes or reports a P0–P2 finding, the workbench shows **Awaiting fixes and re-review**. After fixing the code, choose **Review again** to start a fresh review. An approved review with only P3 suggestions still passes. Failed checks and agent errors keep the red cross. The CLI retains its `FAST_FAIL` result and exit code 1 for blocking reviews.
+When a read-only reviewer requests changes or reports a P0–P2 finding, the workbench shows **Awaiting fixes and re-review** above the views and **Needs fixes** in task lists. After fixing the code, choose **Review again** to start a fresh review. An approved review with only P3 suggestions still passes. Failed checks and agent errors keep the red cross. The CLI retains its `FAST_FAIL` result and exit code 1 for blocking reviews.
 
-Graph nodes and timeline segments keep their status colors when selected. An outline indicates selection. A passed retry turns the current node green while earlier rejected rounds remain red.
+Graph nodes and timeline segments keep their status colors when selected. An outline indicates selection. Timeline segments too short for a tint use the solid status color. A passed retry shows a green check on the current node while earlier rejected rounds remain red.
 
-Graph connections follow the destination node's status. Passed connections are green, requests for changes use the warm accent and failures are red. On shared segments, failures take priority over requests for changes, which take priority over passes. Connections to End use the preceding node's status. The Timeline axis shows timestamps without vertical ticks or gridlines.
+Graph connections follow the destination node's status. Passed connections are gray, requests for changes are ochre and failures are red. On shared segments, failures take priority over requests for changes, which take priority over passes. Connections to End use the preceding node's status. The Timeline axis shows timestamps without vertical ticks or gridlines.
 
 Each agent has a runtime logo and a model label. The graph shows the active role during execution and the assigned role when work finishes. The timeline inspector identifies the exact activity. Review presents the implementer and reviewer separately. The task dialog previews each configured role. Use the bundled [Lobe Icons](https://github.com/lobehub/lobe-icons) marks for Claude and Codex, a terminal icon for custom adapters and the spectl logo for deterministic verification.
 
@@ -95,7 +108,7 @@ Set `roles.<name>.model` to a runtime model identifier or alias. The model is op
 
 Select a round and role in Graph or Timeline to follow its progress. Graph, Timeline, Review and Round history show only the latest reported command that is still running in the selected activity or round. Pair each command with its output by call ID. When a parallel command finishes, show the latest one still running. Remove the preview when none remain, including after failure or cancellation.
 
-Graph, Timeline, Review and Round history use the bundled [PrismJS](https://prismjs.com/) library and Coldark Cold theme. Use the language specified on Markdown code fences, Bash for shell commands and scripts, and JSON, Git diff or log highlighting for command results. Highlight visible text in chunks and sanitize the generated markup with DOMPurify. Preserve the literal text, including whitespace and HTML-like output. Unsupported languages and oversized single lines stay readable as plain text.
+Graph, Timeline, Review and Round history use the bundled [PrismJS](https://prismjs.com/) library with the diff's syntax colors. Color code blocks, JSON and Git diffs, and leave commands and logs in ink. Use the language specified on Markdown code fences, Bash for shell commands and scripts, and JSON, Git diff or log highlighting for command results. Highlight visible text in chunks and sanitize the generated markup with DOMPurify. Preserve the literal text, including whitespace and HTML-like output. Unsupported languages and oversized single lines stay readable as plain text.
 
 Show live stdout and stderr in one scrollable block. Follow the latest output until the reader scrolls up. Start following again for a new command. Use the runtime's combined output when available. For cumulative updates, append new text in arrival order. Show **Stream order unavailable** when both streams change in the same event without a combined transcript. A runtime that reports results only on completion cannot provide live output.
 
@@ -129,7 +142,7 @@ Active trace entries can include `liveOutput` and `liveCommands` even when the r
 
 Open **Review** on a completed GitHub PR review and choose **Comment**. Unposted P0, P1 and P2 findings start checked. P3 findings start unchecked. Adjust the selection in the dialog or use **Include in GitHub review** in the diff. Selections survive switching views within the task. Check the previews and the count on **Post review** before submitting. Comments attached to diff lines go inline. File comments and findings outside the diff go in the summary. To send just a message, uncheck all findings, enter a summary and choose **Post summary only**.
 
-The diff, **Comment** preview and GitHub comments share the same priority labels (🔴 P0 · 🚨 Critical issue, 🟠 P1 and 🟡 P2 · ⚠️ Potential issue, 🔵 P3 · 💡 Suggestion). A bold title and explanation follow the label. When the reviewer supplies `suggestedFix`, expand **🛠️ Suggested fix** to read it. The section starts collapsed. Findings without a separate fix keep their full explanation visible.
+Review marks each finding in the diff with its priority, P0 to P3. The **Comment** preview shows what will be posted, so it uses the same labels as the GitHub comments (🔴 P0 · 🚨 Critical issue, 🟠 P1 and 🟡 P2 · ⚠️ Potential issue, 🔵 P3 · 💡 Suggestion). A bold title and explanation follow the label. When the reviewer supplies `suggestedFix`, expand **🛠️ Suggested fix** to read it. The section starts collapsed. Findings without a separate fix keep their full explanation visible.
 
 Choose **Approve** to approve the reviewed commit with an optional message. The confirmation lists blocking findings and reviewer objections. You can still confirm approval. Approval leaves the local verdict intact and sends no selected findings.
 
@@ -145,7 +158,7 @@ Use the light `diffBlob` tokens from `@primer/primitives` 11.10.1. Color is pair
 | Deletion | `#ffebe9` | `#ffcecb` | `#ffcecb` |
 | Hunk header | `#ddf4ff` | `#b6e3ff` | — |
 
-Use `#1f2328` for plain code, `#59636e` for secondary text and `#f6f8fa` for file headers. Diff2Html 3.8.17 provides the unified view with word-level highlighting. DOMPurify 3.5.2 sanitizes the generated HTML. In Review and Changes, `Diff2HtmlUI.highlightCode()` applies the GitHub theme from Highlight.js to supported languages while preserving line and word backgrounds. Unrecognized file types retain the same diff markers in plain text. The binary serves the included notices at `/licenses.txt`.
+Use `#1f2328` for plain code, `#59636e` for secondary text and `#f6f8fa` for file headers. Diff2Html 3.8.17 provides the unified view with word-level highlighting. DOMPurify 3.5.2 sanitizes the generated HTML. In Review and Changes, `Diff2HtmlUI.highlightCode()` highlights supported languages with Highlight.js in the Primer light syntax colors while preserving line and word backgrounds. Unrecognized file types retain the same diff markers in plain text. The binary serves the included notices at `/licenses.txt`.
 
 ## Shared storage and execution
 
@@ -159,7 +172,7 @@ Start requests are deduplicated in SQLite. A running owner observes stop request
 
 ## Following up on a local implementation
 
-Open **Changes** on a task awaiting local merge. Choose **Ask agent** to send a message, or use **+** beside a line to add a comment. You can comment on several lines, including deleted lines. Choose **Review & send** to check the comments, add an optional message and select **Send to agent**. Drafts stay in the current tab while you switch views of the same candidate.
+Open **Changes** on a task awaiting local merge. Choose **Ask agent** to send a message, or hover over a line and choose the comment icon to add a note. You can comment on several lines, including deleted lines. Choose **Review & send** to check the comments, add an optional message and select **Send to agent**. Drafts stay in the current tab while you switch views of the same candidate.
 
 The workbench starts a linked task in an isolated worktree at the exact candidate commit. Agents receive the new request in `context.goal` and the original goal, commit pair and inline comments in `context.followUp`. The workflow runs its configured checks and reviews again. Bug Fixer replays the original reproduction script and regression tests during integration because the starting candidate already contains the fix.
 

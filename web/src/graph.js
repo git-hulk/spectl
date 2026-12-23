@@ -21,7 +21,7 @@ export function timeline(task, lanes, selected, inspect) {
   const style = getComputedStyle(main)
   const px = (name) => parseFloat(style.getPropertyValue(name))
   const width = main.clientWidth - px('--left') - px('--side') - px('--right')
-  const tickWidth = 80
+  const tickWidth = 116
   const target = Math.max(2, Math.min(8, Math.floor(width / tickWidth)))
   const step =
     [1, 2, 5, 10, 15, 20, 30, 60, 90, 120, 180].find((n) => n * target >= task.at * 0.9) ||
@@ -44,16 +44,16 @@ export function timeline(task, lanes, selected, inspect) {
       p.track = track === -1 ? tracks.length : track
       tracks[p.track] = p.end
     }
-    const detail = l.stage.kind === 'review' && !l.group ? esc(task.branch) : agent(task, l.stage, l.role, true) || esc(l.role)
-    const name = `<span class="name"><span><b>${l.stageLabel}</b><small>${detail}</small></span></span>${badge(...l.status)}`
+    const runtime = l.stage.kind === 'review' && !l.group ? '' : agent(task, l.stage, l.role, true)
+    const name = `<span class="name"><b>${l.stageLabel}</b>${runtime}</span>${badge(...l.status)}`
     const label = l.last
       ? button('pick-' + l.last.key, name, '', 'identity')
       : `<div class="identity">${name}</div>`
     const note = task.state === 'CANCELLED' ? 'Task canceled' : running(task) ? l.waiting : 'Not started'
-    return `<div style="min-height:${Math.max(1, tracks.length) * 36 + 12}px" class="lane ${l === focus ? 'selected' : ''}">
+    return `<div style="min-height:${Math.max(1, tracks.length) * 30 + 10}px" class="lane ${l === focus ? 'selected' : ''}">
       ${label}<div class="track">${l.last ? l.pieces.map((p) => bar(p, tracks.length)).join('') : `<span class="waiting">${note}</span>`}</div></div>`
   }
-  return `<section class="panel" aria-label="Execution timeline">
+  return `<section aria-label="Execution timeline">
     <div id="timeline">
       <div class="lane ruler">
         <div class="identity"><span>Stage</span><span>Status</span></div>
@@ -65,38 +65,41 @@ export function timeline(task, lanes, selected, inspect) {
   </section>`
 }
 
+// Leaves room above the first row for the label of a rejected round.
+const CENTER = 53
+
 export function graph(task, lanes, selected, inspect) {
   const [focus, part] = current(lanes, selected)
   if (!lanes.length)
     return empty('No execution graph', running(task) ? 'Preparing the workflow.' : 'No stages were started.', false)
-  const small = $('#main').getBoundingClientRect().width <= 730
   const rows = lanes.filter((l) => l.shard)
   const ready = task.shards.filter((s) => s.state === 'PASSED').length
   const count = Math.max(...lanes.map((l) => l.column)) + 1
   const columns = Array.from({ length: count }, (_, i) => lanes.filter((l) => l.column === i))
-  const wide = Math.max(3, ...columns.map((c) => c.length))
-  // Reserve a quarter of a column beyond each endpoint.
-  const span = count + 1.5
-  const size = small ? Math.max(396, 117 * span) : 130 * wide
-  const point = (column, cross = 51) => {
-    const pos = ((column + 0.25) * 100) / span
-    return small ? { x: cross, y: pos } : { x: pos, y: cross }
-  }
-  const start = point(0)
-  const end = point(count + 1)
+  const wide = Math.max(1.6, ...columns.map((c) => c.length))
+  // The endpoints take less than a column so that seven stages fit beside the task list.
+  const span = count + 0.85
+  const rejections = rows.flatMap((row) => {
+    const prev = row.pieces.findLast((p) => p.round < row.shard.round &&
+      (p.type === 'block' || (isBugFix(task) && roundRecord(row, p)?.state === 'REJECTED')))
+    return prev ? [[row, prev]] : []
+  })
+  // A rejected round is labeled in the gap above its node.
+  const size = (rejections.length ? 112 : 100) * wide
+  const point = (column, cross = CENTER) => ({ x: (column * 100) / span, y: cross })
+  const start = point(0.18)
+  const end = point(count + 0.67)
   for (const [i, column] of columns.entries()) {
     column.forEach((l, j) => {
-      const cross = 51 + (j - (column.length - 1) / 2) * (small ? 100 / wide : 90 / wide)
-      Object.assign(l, point(i + 1, cross))
+      const cross = CENTER + (j - (column.length - 1) / 2) * (96 / wide)
+      Object.assign(l, point(i + 0.93, cross))
     })
   }
   function endpoint(label, p) {
     return `<span class="endpoint" style="left:${p.x}%;top:${p.y}%">${label}</span>`
   }
   function route(a, b) {
-    const mid = (a.x + b.x) / 2,
-      h = (a.y + b.y) / 2
-    const d = small ? `M${a.x} ${a.y} V${h} H${b.x} V${b.y}` : `M${a.x} ${a.y} H${mid} V${b.y} H${b.x}`
+    const d = `M${a.x} ${a.y} H${(a.x + b.x) / 2} V${b.y} H${b.x}`
     const target = b === end ? a : b
     return `<path d="${d}" class="${target.status[1]}${!target.last ? ' future' : target === focus ? ' toward' : ''}"/>`
   }
@@ -110,16 +113,13 @@ export function graph(task, lanes, selected, inspect) {
   }
   let loops = '',
     history = ''
-  for (const row of rows) {
-    const prev = row.pieces.findLast((p) => p.round < row.shard.round &&
-      (p.type === 'block' || (isBugFix(task) && roundRecord(row, p)?.state === 'REJECTED')))
-    if (!prev) continue
-    const top = row.y - (100 * (small ? 53 : 59)) / size
+  for (const [row, prev] of rejections) {
+    const top = row.y - (100 * 53) / size
     const dx = Math.min(8, 36 / count)
-    if (!small) loops += `<path class="loop" d="M${row.x - dx} ${row.y} V${top} H${row.x + dx} V${row.y}"/>`
+    loops += `<path class="loop" d="M${row.x - dx} ${row.y} V${top} H${row.x + dx} V${row.y}"/>`
     history += button(
       'pick-' + prev.key,
-      (small ? 'R' : 'Round ') + prev.round + ' rejected',
+      'Round ' + prev.round + ' rejected',
       'reject',
       'map-back',
       `style="left:${row.x}%;top:${top}%" aria-pressed="${prev === part}"`,
@@ -131,8 +131,8 @@ export function graph(task, lanes, selected, inspect) {
     const active = p?.type === 'live'
     const stage = active ? task.stages.find((s) => s.name === p.stage) : l.stage
     const role = active ? p.role : l.role
-    const sub = p?.round ? `${small ? 'R' : 'Round '}${p.round} · ${status}` : status
-    const style = `style="--x:${l.x}%;--y:${l.y}%;--w:${small ? 93 / wide : Math.min(19.6, 88 / span)}%" title="${l.stageName} · ${esc(role)} · ${sub}"`
+    const sub = p?.round ? `R${p.round} · ${status}` : status
+    const style = `style="--x:${l.x}%;--y:${l.y}%;--w:${Math.min(22, 86 / span)}%" title="${l.stageName} · ${esc(role)} · ${sub}"`
     const classes = `vertex ${cls} ${l.shard ? 'shard' : ''}`
     const content = `<span><b>${l.stageLabel}</b>${agent(task, stage, role, true)}
       <small>${icon(glyph)}<span>${sub}</span></small></span>`
@@ -147,18 +147,13 @@ export function graph(task, lanes, selected, inspect) {
       ? 'Parallel execution'
       : esc(live.join(' · ') || task.currentStage || 'Preparing')
     : state(task)[0]
-  const feedback = lanes.find((l) => l.status[1] === 'changes')
   const progress = changesRequested(task) ? '' : task.shards.length
     ? ready + ' of ' + task.shards.length + (task.shards.length === 1 ? ' shard' : ' shards') + ' passed'
-    : 'Waiting for shards'
-  return `<section class="panel flow-panel" aria-label="Workflow dependency graph">
+    : running(task) ? 'Waiting for shards' : ''
+  return `<section aria-label="Workflow dependency graph">
     <div class="canvas">
-      <div class="maphead"><div class="row"><strong>${title}</strong><span>${progress}</span></div>
-        <div class="group">${badge('Complete', 'good', 'ok')}${feedback ? badge(...feedback.status) : ''}
-          ${lanes.some((l) => l.status[1] === 'bad') ? badge('Failed', 'bad', 'reject') : ''}
-          ${live.map((s) => badge(s, s === 'Rework' ? 'heat' : 'active', s === 'Review' ? 'shield' : s === 'Rework' ? 'redo' : 'spinner')).join('')}</div>
-      </div>
-      <div class="canvas-scroll"><div class="flow" style="height:${size}px;min-width:${small ? (wide > 3 ? wide * 116 : 0) : span * 152}px">
+      <p class="maphead"><strong>${title}</strong>${progress ? `<span>${progress}</span>` : ''}</p>
+      <div class="canvas-scroll"><div class="flow" style="height:${size}px;min-width:${span * 133}px">
         <svg class="wires" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${links}${loops}</svg>
         ${endpoint('Start', start)}${lanes.map(node).join('')}${endpoint('End', end)}${history}
       </div></div>

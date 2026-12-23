@@ -3,11 +3,13 @@ import test from 'node:test'
 import { folderRows, initialSelection, projectLabel, recentTasks } from '../src/projects.js'
 import { githubLink, suggestWorkflow } from '../src/github.js'
 import { interval } from '../src/graph.js'
-import { canDeleteTask, current, isBugFix, makeLanes, state, workflowType } from '../src/lanes.js'
+import { canDeleteTask, current, firstView, isBugFix, makeLanes, state, workflowType } from '../src/lanes.js'
 import Prism from '../src/prism.js'
 import { syncReviewFindings } from '../src/ui.js'
 import { commentList, feedbackRequest } from '../src/feedback.js'
 import { align } from '../src/patch.js'
+import { searchTasks, taskFilters } from '../src/tasks.js'
+import { signatures } from '../src/signoff.js'
 
 globalThis.IntersectionObserver = class {}
 const { diagnostic, failureOutput, roundFailures } = await import('../src/evidence.js')
@@ -146,6 +148,62 @@ test('Bug Fixer uses round history for one shard, with stage fallback for older 
   assert.equal(isBugFix({ ...task, workflow: fix }), false)
 })
 
+test('a task opens where its next decision is made', () => {
+  const feature = workflowType('feature', 'feature')
+  const review = workflowType('code-review', 'code-review')
+  assert.equal(firstView({ workflow: feature, delivery: 'pending_review' }), 'changes')
+  assert.equal(firstView({ workflow: feature, delivery: 'landed' }), 'graph')
+  assert.equal(firstView({ workflow: review, state: 'FAST_FAIL', reviewState: 'FAST_FAIL' }), 'review')
+  assert.equal(firstView({ workflow: review, state: 'PASSED' }), 'review')
+  assert.equal(firstView({ workflow: review, state: 'RUNNING' }), 'graph')
+})
+
+test('sign-off trailers use the latest round of every shard', () => {
+  const role = (name) => ({ name, runtime: 'claude' })
+  const activity = (stage, role, shard, round, passed) =>
+    ({ stage, role, shard, round, startMs: round * 1000, endMs: round * 1000 + 500, passed })
+  const verdict = (shard, round, findings) =>
+    ({ role: 'security', shard, round, verdict: { approved: findings.every((f) => f.severity === 'P3'), findings } })
+  const task = {
+    start: new Date(2026, 0, 1), at: 10, state: 'PASSED', hostState: 'finished',
+    stages: [
+      { name: 'implement', kind: 'implement', roles: [role('backend')] },
+      { name: 'review', kind: 'review', roles: [role('security')] },
+    ],
+    shards: ['a', 'b'].map((id) => ({ id, role: 'backend', state: 'PASSED', round: 2, rounds: [] })),
+    trace: {
+      stages: [], shards: [],
+      activities: [
+        activity('implement', 'backend', 'a', 1, true), activity('review', 'security', 'a', 1, false),
+        activity('implement', 'backend', 'a', 2, true), activity('review', 'security', 'a', 2, true),
+        activity('implement', 'backend', 'b', 1, true), activity('review', 'security', 'b', 1, true),
+      ],
+      reviews: [verdict('a', 1, [{ severity: 'P1' }]), verdict('a', 2, []), verdict('b', 1, [{ severity: 'P3' }])],
+    },
+  }
+  const reviewer = (scope) => signatures(task, makeLanes(task), scope).find((s) => s.by === 'Reviewed-by')
+  assert.equal(reviewer().result[0], 'Approved')
+  assert.equal(reviewer().note, '1 suggestion')
+  assert.equal(reviewer({ shard: 'a', round: 1 }).result[0], 'Changes requested')
+  task.trace.reviews.push(verdict('b', 2, [{ severity: 'P0' }]))
+  assert.equal(reviewer().result[0], 'Changes requested')
+  assert.equal(reviewer().note, '1 blocking')
+})
+
+test('task search matches every word across title, project and status', () => {
+  const tasks = [
+    { runId: 'one', goal: 'Fix the parser', projectId: 'a', delivery: 'pending_review', state: 'PASSED' },
+    { runId: 'two', goal: 'Fix the reporter', projectId: 'b', delivery: 'landed', state: 'PASSED' },
+  ]
+  const find = (query) => searchTasks(tasks, query, (t) => t.projectId === 'a' ? 'spectl' : 'orders').map((t) => t.runId)
+  assert.deepEqual(find('  '), ['one', 'two'])
+  assert.deepEqual(find('FIX orders'), ['two'])
+  assert.deepEqual(find('parser orders'), [])
+  assert.deepEqual(find('ready to merge'), ['one'])
+  const awaiting = taskFilters.find(([id]) => id === 'sign-off')[2]
+  assert.deepEqual(tasks.filter(awaiting).map((t) => t.runId), ['one'])
+})
+
 test('graph and timeline keep a selected activity while another role is running', () => {
   const task = {
     start: new Date(2026, 0, 1, 10),
@@ -238,7 +296,7 @@ test('task selection and recent history distinguish checkouts even with identica
   assert.equal(projectLabel(projects, one), one.path)
   assert.equal(projectLabel([one], one), one.name)
   assert.deepEqual(recentTasks(projects).map((r) => r.projectId), ['two', 'one'])
-  assert.deepEqual(initialSelection(projects), { id: 'one', runId: 'same' })
+  assert.deepEqual(initialSelection(projects), { id: 'two', runId: 'same' })
   assert.deepEqual(initialSelection(projects, 'two'), { id: 'two', runId: 'same' })
   assert.deepEqual(initialSelection(projects, 'one', 'two', 'same'), { id: 'two', runId: 'same' })
   assert.deepEqual(initialSelection([{ ...one, error: 'Unavailable' }, two], 'one'), { id: 'two', runId: 'same' })

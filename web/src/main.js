@@ -1,18 +1,19 @@
 import 'highlight.js/styles/github.css'
 import 'diff2html/bundles/css/diff2html.min.css'
-import 'prism-themes/themes/prism-coldark-cold.css'
 import './app.css'
 import { api as requestApi } from './api.js'
 import { githubLink, referenceCard, sourceLink, suggestWorkflow } from './github.js'
 import { $, agent, badge, button, clock, dateTime, empty, esc, glyphFor, icon, runtimeLabel, syncReviewFindings, title } from './ui.js'
 import { highlight, output } from './output.js'
 import { patch } from './patch.js'
-import { canDeleteTask, changesRequested, current, isBugFix, makeLanes, pending, reviewOnly, roundRecord, runDiagnostics, running, source, state, workflowType } from './lanes.js'
+import { canDeleteTask, changesRequested, current, firstView, isBugFix, makeLanes, pending, reviewOnly, roundRecord, runDiagnostics, running, source, state, workflowType } from './lanes.js'
 import { graph, interval, timeline } from './graph.js'
 import { diagnostic, failureOutput, finalAnswer, findingDetails, liveOutput, replayTable, responseDetails, reviewFindings, roundFailures, verificationSummary } from './evidence.js'
-import { patchHtml, reviewFile } from './diff.js'
+import { changedFiles, patchHtml, reviewFile } from './diff.js'
 import { commentList, editLine, feedbackRequest } from './feedback.js'
 import { addProjectForm, initialSelection, projectLabel, recentTasks } from './projects.js'
+import { diffStat, plural, shortPath, signatures, trailers } from './signoff.js'
+import { inboxRow, searchTasks, taskFilters, taskTable, taskTitle } from './tasks.js'
 
 let projects = [],
   project,
@@ -27,23 +28,26 @@ let projects = [],
   draft,
   diffError = '',
   updated,
+  signing,
   epoch = 0
 const projectApi = (id, path, ...args) => requestApi('projects/' + id + '/' + path, ...args)
 const api = (...args) => projectApi(project.id, ...args)
 const addPanel = $('#add-project')
+const listPanel = $('#all-tasks')
+const search = { query: '', filter: 'all' }
 const drafts = new Map()
 const launches = new Map()
 const reviews = (l, p) => task.trace.reviews.filter((v) => v.shard === l.shard?.id && v.round === p.round)
 
 const views = {
-  graph: { glyph: 'tree', render: () => graph(task, lanes, selected, inspect) },
-  timeline: { glyph: 'timeline', render: () => timeline(task, lanes, selected, inspect) },
-  review: { glyph: 'shield', render: review },
-  changes: { glyph: 'code', render: changes },
+  changes,
+  review,
+  graph: () => graph(task, lanes, selected, inspect),
+  timeline: () => timeline(task, lanes, selected, inspect),
 }
 
-function viewChanges(label = 'View changes') {
-  return task.workflow.tabs.includes('changes') ? button('tab-changes', label, 'code', 'btn step') : ''
+function viewChanges(label = 'View changes', style = 'btn') {
+  return task.workflow.tabs.includes('changes') ? button('tab-changes', label, '', style) : ''
 }
 
 const viewKey = (p) => task.runId + ' ' + p?.key
@@ -68,6 +72,7 @@ function instructions(task) {
 function render() {
   if (!task) return
   const active = document.activeElement
+  const fromSignoff = active.closest('.signoff')
   const details = [...document.querySelectorAll('#inspector details[open][id]')].map((d) => d.id)
   const previous = $('.live-output')
   const offset = previous && previous.scrollTop + previous.clientHeight < previous.scrollHeight - 1
@@ -84,36 +89,35 @@ function render() {
     task.hostState === 'running'
       ? button('stop', 'Stop', 'stop')
       : pending(task) || task.delivery === 'rebasing'
-        ? tab === 'changes' ? '' : viewChanges()
+        ? tab === 'changes' ? '' : viewChanges('View changes', 'btn primary')
         : running(task) ? '' : button('retry', changesRequested(task) ? 'Review again' : 'Run again', 'redo')
   patch($('#main'), `
-    <header class="between intro">
-      <div>
-        <div class="group"><h1>${esc(heading)}</h1>${badge(label, color, glyph, 'titleStatus')}</div>
-        ${ref && instructions(task) ? `<p class="task-instructions">${esc(instructions(task))}</p>` : ''}
-        <div class="meta">
-          ${projects.length > 1 ? `<span class="task-project">${icon('repo')}${esc(projectLabel(projects, project))}</span>` : ''}
-          ${link ? sourceLink(link) : ''}
-          ${task.previousTaskAvailable ? button('task-' + esc(followUp.runId), 'Previous task', 'branch', 'link') : ''}
-          ${followUp?.comments.length ? button('sent-comments', 'Inline comments (' + followUp.comments.length + ')', 'comment', 'link') : ''}
-          <span class="mono">${esc(task.runId)}</span><span>${source(task)}</span>
-          <span>${icon('tree')}${esc(task.workflow.label)}</span>
-          <span class="base mono" title="Original workflow base">${icon('commit')}${esc(task.baseGitSha.slice(0, 9))}</span>
-          <span>${icon('clock')}Started <time>${dateTime(task.start)}</time></span>
-        </div>
+    <header class="subject">
+      <h1 tabindex="-1">${esc(heading)}</h1>
+      ${controls ? `<div class="actions">${controls}</div>` : ''}
+      ${ref && instructions(task) ? `<p class="task-instructions">${esc(instructions(task))}</p>` : ''}
+      <div class="meta">
+        ${badge(label, color, glyph)}
+        ${button('overview', `${esc(projectLabel(projects, project))} / ${esc(task.branch)}`, '', 'link', 'title="Open project"')}
+        ${link ? sourceLink(link) : ''}
+        <span>${esc(task.workflow.label)}</span>
+        ${task.previousTaskAvailable ? button('task-' + esc(followUp.runId), 'Previous task', '', 'link') : ''}
+        ${followUp?.comments.length ? button('sent-comments', 'Inline comments (' + followUp.comments.length + ')', '', 'link') : ''}
+        <span>${source(task)} <code>${esc(task.runId)}</code></span>
+        <span>Base <code title="Original workflow base">${esc(task.baseGitSha.slice(0, 9))}</code></span>
+        <span>Started <time>${dateTime(task.start)}</time></span>
       </div>
-      <div class="row actions">${controls}</div>
     </header>
-    <div class="row tabs" role="group" aria-label="Task views">
-      ${task.workflow.tabs.map((name) =>
-        button('tab-' + name, title(name), views[name].glyph, 'tab', name === tab ? 'aria-current="page"' : ''),
+    <div class="tabs" role="group" aria-label="Task views">
+      ${Object.keys(views).filter((name) => task.workflow.tabs.includes(name)).map((name) =>
+        button('tab-' + name, title(name), '', 'tab', name === tab ? 'aria-current="page"' : ''),
       ).join('')}
     </div>
     ${diagnostics.map((d) => diagnostic(d, task)).join('')}
     ${
       task.state === 'ERROR' && task.stages.every((s) => s.state === 'PENDING') && !task.trace.activities.length
         ? empty('Workflow could not start', 'No agents ran. Resolve the error above before starting a new task.', tab !== 'graph')
-        : views[tab].render()
+        : views[tab]()
     }`)
   if (tab === 'review' && reviewedPR()) updateReviewSelection()
   if (tab === 'changes' && $('.editable-patch')) {
@@ -129,7 +133,8 @@ function render() {
   if (active.dataset.action && !active.isConnected && !dialog.open) {
     const target = `[data-action="${CSS.escape(active.dataset.action)}"]`
     const region = active.closest('#inspector') ? '#inspector ' : ''
-    ;($(region + target) || $(target))?.focus({ preventScroll: true })
+    const landing = $(region + target) || $(target) || (fromSignoff && $('.signoff')) || $('.tab[aria-current]')
+    landing?.focus({ preventScroll: true })
   }
 }
 
@@ -178,8 +183,6 @@ function fixHistory(selectedPart) {
   const scripts = task.trace.activities.filter((a) => a.stage === 'reproduce' && a.passed && a.response?.regressionScript)
   const checks = lanes.find((l) => l.stage.kind === 'verify')?.pieces || []
   const rounds = [...new Set([...lane.shard.rounds, ...lane.pieces].map((a) => a.round))].sort((a, b) => a - b)
-  const route = tab === 'graph' ? button('tab-timeline', 'Show in timeline', 'timeline', 'link') :
-    button('tab-graph', 'Show in graph', 'tree', 'link')
 
   function activity(label, part, summary, fallback) {
     const type = part?.type || fallback
@@ -238,8 +241,7 @@ function fixHistory(selectedPart) {
 
   return `<div class="between"><div class="group"><h2>Round history</h2>
     <span class="sub role">${esc(lane.role)} ${agent(task, lane.stage, lane.role)}</span></div>
-    <div class="route">${route}${task.candidateSha ? viewChanges() : ''}</div>
-    </div>${rounds.map(entry).join('')}`
+    ${task.candidateSha ? viewChanges() : ''}</div>${rounds.map(entry).join('')}`
 }
 function inspect() {
   const [l, p] = current(lanes, selected)
@@ -273,18 +275,14 @@ function inspect() {
   if (p.type === 'live') content = liveOutput(task.runId, p)
   else if (stage.kind === 'verify') content = verificationSummary(p, note)
   else if (summary) content = finalAnswer(task.runId, summary, p.key, responseDetails(p, verdict))
-  if (verdict) content += reviewFindings(task.runId, p.key, verdict.findings, workspace.fixSummary)
+  if (verdict) content += reviewFindings(task.runId, p.key, verdict.findings)
   if (failure) content += roundFailures([failure], p)
   else if (issue)
     content += `<div class="row finding">${prior}<span class="severity">${issue.severity}</span><strong>${output(issue.title, true)}</strong>
     <code class="file">${icon('file')}${esc(issue.file)}${issue.line ? ':' + issue.line : ''}</code></div>`
   else if (blocker) content += prior + output(failureSummary(blocker)) + failureOutput(blocker, p)
-  const jump =
-    tab === 'graph'
-      ? button('tab-timeline', 'Show in timeline', 'timeline', 'link')
-      : button('tab-graph', 'Show in graph', 'tree', 'link')
   const open = p.round
-    ? button('tab-review', 'Open review' + icon('arrow'), '', 'btn step')
+    ? button('tab-review', 'Open review')
     : pending(task)
       ? viewChanges()
       : stage.kind === 'verify' && task.delivery === 'landed' && task.candidateSha
@@ -296,22 +294,26 @@ function inspect() {
     <span class="sub role">${esc(role)} ${agent(task, stage, role)}</span><time class="sub" aria-live="off">${p.historical ? '' : interval(task, p)}</time>
     </div>${roundButtons(l, p)}</div>
     ${turnButtons(l.group || l, p)}
-    <div class="evidence"><div class="context-text">${content || esc(p.label || p.short)}</div><div class="route">${jump}${open}</div></div>`
+    <div class="evidence"><div class="context-text">${content || esc(p.label || p.short)}</div>${open}</div>`
 }
 function reviewedPR() {
   return task.hostState === 'finished' && ['PASSED', 'FAST_FAIL'].includes(task.state) && task.trace.pullRequest
 }
 
-function githubActions() {
+function githubSignoff() {
   const pr = reviewedPR()
   if (!pr) return ''
   const approved = pr.reviews.some((r) => r.event === 'APPROVE')
   const latest = pr.reviews.at(-1)
-  return `<div class="group github-actions">
-    ${latest ? `<a href="${esc(pr.url)}#pullrequestreview-${latest.id}" target="_blank" rel="noreferrer">View posted review</a>` : ''}
-    ${button('github-comment', 'Comment', 'comment')}
-    ${approved ? badge('Approved on GitHub', 'good', 'ok') : button('github-approve', 'Approve', 'check')}
-  </div>`
+  const objections = changesRequested(task)
+  const comment = button('github-comment', 'Comment', '', 'btn' + (objections ? ' primary' : ''))
+  const approve = approved ? '' : button('github-approve', 'Approve', '', 'btn' + (objections ? '' : ' primary'))
+  return `<div class="signoff" role="group" aria-label="Review on GitHub" tabindex="-1">
+    <strong>Reviewed-by:</strong>
+    ${approved ? `<span class="signature">${badge('Approved on GitHub', 'good', 'ok')}</span>` : '<span class="signature blank"></span>'}
+    <div class="sign-actions">
+      ${latest ? `<a href="${esc(pr.url)}#pullrequestreview-${latest.id}" target="_blank" rel="noreferrer">View posted review</a>` : ''}
+      ${objections ? approve + comment : comment + approve}</div></div>`
 }
 
 function updateReviewSelection(changed) {
@@ -319,13 +321,8 @@ function updateReviewSelection(changed) {
   if (!comment) return []
   const findings = syncReviewFindings(reviewDiff, document.querySelectorAll('#inspector [data-finding]'), changed)
   comment.disabled = reviewDiff && reviewDiff.patch === undefined && !reviewDiff.error
-  comment.innerHTML = icon('comment') + 'Comment' + (findings.length ? ' (' + findings.length + ')' : '')
+  comment.textContent = 'Comment' + (findings.length ? ' (' + findings.length + ')' : '')
   return findings
-}
-
-function findingHeading(f) {
-  return `<span class="review-heading">${output(workspace.reviewLabels[f.severity], true)}
-    <strong>${output(f.title, true)}</strong></span>`
 }
 
 function groupedFindings(items) {
@@ -349,11 +346,11 @@ function reviewComment(issue, author) {
   const share = !pr ? '' : posted
     ? `<a class="share" href="${esc(pr.url)}#pullrequestreview-${posted.id}" target="_blank" rel="noreferrer">Posted on GitHub</a>`
     : `<label class="share"><input type="checkbox" data-finding="${index}" data-severity="${esc(severity)}"> Include in GitHub review</label>`
-  return `<article class="comment${blocking ? ' blocking' : ''}" data-key="${index}">
-    ${icon('comment')}<div class="group">${author}<small>${location}</small>
-      <small class="mini">${blocking ? 'Blocking' : 'Advisory'}</small>${share}</div>
-    ${findingHeading(issue)}
-    ${findingDetails(issue, workspace.fixSummary)}</article>`
+  return `<article class="comment${blocking ? ' blocking' : ''}" data-key="${index}" data-thread="${index}">
+    <div class="group">${author}<small>${location}</small>
+      <small class="mini"><span class="severity${blocking ? '' : ' advisory'}">${esc(severity)}</span> ${blocking ? 'Blocking' : 'Advisory'}</small>${share}</div>
+    <h4>${output(issue.title, true)}</h4>
+    ${findingDetails(issue)}</article>`
 }
 
 function reviewCode(shard, round, files, count) {
@@ -393,16 +390,16 @@ function review() {
   if (l?.group) l = l.group
   const shards = [...new Set(lanes.filter((r) => r.shard && r.last).map((r) => r.group || r))]
   if (!shards.length && ['research', 'design'].includes(p?.kind))
-    return `<section class="panel"><div id="inspector" data-key="${viewKey(p)}" class="inspector" aria-live="polite">${inspect()}</div></section>`
+    return `<div id="inspector" data-key="${viewKey(p)}" class="inspector" aria-live="polite">${inspect()}</div>`
   if (!shards.length) return empty('No reviews yet', 'Select a shard once implementation begins.')
   if (isBugFix(task))
-    return `<section class="panel"><div id="inspector" data-key="${viewKey(p)}" class="inspector" aria-live="polite">${fixHistory(p)}</div></section>`
+    return `<div id="inspector" data-key="${viewKey(p)}" class="inspector" aria-live="polite">${fixHistory(p)}</div>`
   if (!l?.shard) {
     l = shards[0]
     p = l.last
     selected = p.key
   }
-  const nav = `<div class="segment-switch" role="group" aria-label="Choose a shard to review">${shards
+  const nav = shards.length < 2 ? '' : `<div class="segment-switch" role="group" aria-label="Choose a shard to review">${shards
     .map((r) =>
       button(
         'pick-' + r.last.key,
@@ -421,8 +418,7 @@ function review() {
   const progress = liveOutput(task.runId, ...turns, integration)
   function reviewChecks(label, part, fallback) {
     const results = verificationSummary(part, fallback, 'review')
-    return results ? `<div class="review-info review-checks"><strong>${label}</strong>
-      ${results}</div>` : ''
+    return results ? `<div class="review-note"><strong>${label}</strong><div>${results}</div></div>` : ''
   }
   const files = new Map()
   const notes = []
@@ -432,13 +428,13 @@ function review() {
     const author = `<span class="role"><b>${esc(role)}</b> ${agent(task, reviewer, role)}</span>`
     authors.set(role, author)
     const approved = verdict.approved && !verdict.findings.some((f) => f.severity !== 'P3')
-    const decision = approved ? badge('Approved', 'good', 'ok') :
-      l.stage.kind === 'review' ? badge('Changes requested', 'changes', 'comment') : badge('Changes requested', 'bad', 'reject')
+    const decision = approved ? badge('Approved', 'good', 'ok') : badge('Changes requested', 'changes', 'comment')
     const key = `review-${l.shard.id}-${p.round}-${role}`
-    notes.push(`<div class="review-note"><div class="group">${author}${decision}</div>
-      ${finalAnswer(task.runId, verdict.verificationNote, key)}</div>`)
+    notes.push(`<div class="review-note" data-note="${esc(role)}"><div>${author}${decision}</div>
+      <div>${finalAnswer(task.runId, verdict.verificationNote, key)}</div></div>`)
   }
-  for (const issue of groupedFindings(items)) {
+  const issues = groupedFindings(items)
+  for (const issue of issues) {
     const file = issue.file.replace(/^\.\//, '')
     if (!files.has(file)) files.set(file, [])
     const author = issue.roles.length === 1 ? authors.get(issue.role) :
@@ -456,55 +452,69 @@ function review() {
           ? 'Waiting for checks and review.'
           : 'This round did not finish.')
     const failures = p.round === l.last.round && l.failure ? [l.failure] : r?.blockingFindings || []
-    notes.push(`<div class="review-note">${output(failureSummary(message))}
-      ${failures.map((s) => failureOutput(s, check, integration)).join('')}</div>`)
+    notes.push(`<div class="review-note"><strong>Result</strong><div>${output(failureSummary(message))}
+      ${failures.map((s) => failureOutput(s, check, integration)).join('')}</div></div>`)
   }
   const other = items.length ? feedback.filter((f) => !items.some((v) => f.includes('][' + v.role + ']'))) : []
-  return `<section class="panel" aria-label="Inline code review">${nav}
+  const signed = signatures(task, lanes, { shard: l.shard.id, round: p.round })
+  const index = issues.length ? `<section class="index" aria-label="Findings"><p>${plural(issues.length, 'finding')}</p><ul>${issues.map((f) =>
+    `<li>${button('thread-' + f.index, `<span class="severity${f.severity === 'P3' ? ' advisory' : ''}">${esc(f.severity)}</span>
+      <span class="finding-title">${output(f.title, true)}</span><code>${esc(shortPath(f.file, 1))}${f.line ? ':' + esc(f.line) : ''}</code>`,
+      '', 'index-row', `title="${esc(f.file)}${f.line ? ':' + esc(f.line) : ''}"`)}</li>`).join('')}</ul></section>` : ''
+  const summary = l.stage.kind !== 'review' && !files.size && r?.implementSummary
+    ? `<div class="review-note"><strong>Implementation</strong><div>${finalAnswer(task.runId, r.implementSummary, `implement-${l.shard.id}-${p.round}`)}</div></div>` : ''
+  return `<section aria-label="Inline code review">${nav}
     <div id="inspector" data-key="${esc(task.runId + ' ' + l.shard.id + ' ' + p.round)}" aria-live="polite">
-      <div class="between proof-header"><div class="group"><h2>${l.name}</h2>${roundStatus(l, p)}
-        ${p.round !== l.last.round ? '<small>Past round</small>' : ''}</div>${roundButtons(l, p)}${githubActions()}</div>
-      ${l.stage.kind === 'review' ? '' : `<div class="review-info">
-        <div class="group"><span class="role">${icon('code')} Implementation · ${esc(l.role)} ${agent(task, l.stage, l.role)}</span></div>
-        ${!files.size && r?.implementSummary ? finalAnswer(task.runId, r.implementSummary, `implement-${l.shard.id}-${p.round}`) : ''}
-      </div>${reviewChecks('Verify', check, r?.verifySummary)}`}
-      ${progress ? `<div class="review-info">${progress}</div>` : ''}
+      ${l.shard.rounds.length > 1 || shards.length > 1 || p.round > 1 ? `<div class="between proof-header"><div class="group"><h2>${l.name}</h2>${roundStatus(l, p)}
+        ${p.round !== l.last.round ? '<small>Past round</small>' : ''}</div>${roundButtons(l, p)}</div>` : ''}
+      <div class="letter">${trailers(signed, (s) => s.by === 'Reviewed-by' ? authors.has(s.name) && 'note-' + esc(s.name) : s.part?.key && 'show-graph-' + s.part.key)}${index}</div>
+      ${githubSignoff()}
+      ${progress}
       ${turns.some((a) => a.kind === 'review') || items.length ? reviewCode(l.shard.id, p.round, files, items.length) : ''}
-      ${notes.join('')}${other.map((s) => `<div class="note">${output(s)}</div>`).join('')}
-      ${reviewChecks('Integration', integration, task.integratedVerify?.summary)}
-      <div class="review-end"><div class="group">${button('tab-graph', 'Back to graph', 'tree', 'link') + button('tab-timeline', 'Show in timeline', 'timeline', 'link')}</div>
-        <div class="group">${output(state(task)[0])}${task.candidateSha ? viewChanges() : ''}</div></div>
+      <section class="notes" aria-label="Notes"><h2>Notes</h2>
+        ${notes.join('')}${other.map((s) => `<div class="note">${output(s)}</div>`).join('')}
+        ${summary}${reviewChecks('Verify', check, r?.verifySummary)}
+        ${reviewChecks('Integration', integration, task.integratedVerify?.summary)}</section>
     </div></section>`
 }
 
+function nextUnsigned() {
+  const next = recentTasks(projects).find((t) => pending(t) && t.runId !== task.runId)
+  return next ? button('task-' + esc(next.runId), 'Next: ' + esc(taskTitle(next)), '', 'link next', `data-project="${next.projectId}"`) : ''
+}
+
 function changes() {
+  const signed = trailers(signatures(task, lanes), (s) =>
+    s.part?.key && (s.by === 'Reviewed-by' ? 'show-review-' : 'show-graph-') + s.part.key)
+  const range = task.candidateSha && diff ? `<code title="${diff.baseSha} → ${diff.candidateSha}">${diff.baseSha.slice(0, 10)}..${diff.candidateSha.slice(0, 10)}</code>` : ''
+  const letter = `<div class="letter">${signed}${diff ? diffStat(diff.files, range) : ''}</div>`
+  const line = (signature, actions = '') => `<div class="signoff" role="group" aria-label="Sign off" tabindex="-1">
+    <strong>Signed-off-by:</strong>${signature}${actions ? `<div class="sign-actions">${actions}</div>` : ''}</div>`
+  const blank = (text = '') => `<span class="signature blank">${text}</span>`
+
   if (!task.candidateSha) {
     const message = {
       applied: 'The CLI applied a patch to your checkout.',
       no_changes: 'The task made no code changes.',
       landed: 'The CLI merged the commits locally.',
-    }
-    return empty(
-      'No candidate to review',
-      message[task.delivery] ||
-        (running(task)
-          ? 'Changes will appear after the configured checks pass.'
-          : 'This task has no retained commits.'),
-    )
+    }[task.delivery] || (running(task)
+      ? 'Changes will appear after the configured checks pass.'
+      : 'This task has no retained commits.')
+    return letter + line(blank(message))
   }
   const editable = pending(task) && !diff?.rebasing && task.stages.some((s) => s.kind === 'implement')
   const count = draft && [...draft.comments.values()].filter((c) => c.body.trim()).length
-  const ask = editable ? button('ask-agent', `Ask agent<span id="comment-count">${count ? ' (' + count + ')' : ''}</span>`, 'comment') : ''
-  if (diffError) return `<div class="empty"><p>${esc(diffError)}</p>${button('tab-changes', 'Retry', 'redo')} ${ask}</div>`
-  if (!diff) return empty('Loading changes', 'Comparing the base and candidate commits.')
-  const merged = task.delivery === 'landed'
+  const ask = editable ? button('ask-agent', `Ask agent<span id="comment-count">${count ? ' (' + count + ')' : ''}</span>`) : ''
+  if (diffError) return letter + line(blank(), ask) + `<div class="note bad"><p>${esc(diffError)}</p>${button('tab-changes', 'Retry', 'redo')}</div>`
+  if (!diff) return letter + line(blank('Comparing the base and candidate commits…'))
   const branch = diff.destination
-  let picker = '', action = '', note = ''
+  let signature = blank(), picker = '', action = '', note = ''
   if (task.delivery === 'rebasing' || diff.rebasing) {
+    signature = blank('Rebasing and verifying…')
     note = '<div class="note" role="status">Replaying the reviewed commits and running integration checks in an isolated worktree…</div>'
   } else if (pending(task)) {
-    picker = `<label class="merge-target" for="merge-branch">Target branch
-      <select id="merge-branch">
+    picker = `<label class="merge-target" for="merge-branch"><span>Target branch</span>
+      <select id="merge-branch" aria-label="Target branch">
         ${branch ? '' : '<option selected disabled>Choose a local branch</option>'}
         ${diff.branches.map((b) =>
           `<option value="${esc(b.name)}"${b === branch ? ' selected' : ''}${b.busy ? ' disabled' : ''}>${esc(b.name)}${b.busy ? ' (in another worktree)' : b.current ? ' (current)' : ''}</option>`,
@@ -514,32 +524,27 @@ function changes() {
       action = button('tab-changes', 'Recheck', 'redo')
       note = '<div class="note">Choose an available local branch to merge into.</div>'
     } else if (branch.headSha !== diff.baseSha) {
-      action = button('rebase', 'Rebase &amp; Verify', 'redo', 'btn primary')
+      action = button('rebase', 'Rebase &amp; Verify', '', 'btn primary')
       note = `<div class="note">${esc(branch.name)} is at <code>${branch.headSha.slice(0, 10)}</code>. Replay these changes there and run only verification before merging.</div>`
     } else if (branch.current && !diff.clean) {
       action = button('tab-changes', 'Recheck', 'redo')
       note = '<div class="note bad">Commit or stash local changes before merging into the current branch.</div>'
     } else {
-      action = button('merge', 'Merge into ' + esc(branch.name), 'branch', 'btn primary')
+      action = button('merge', 'Merge into ' + esc(branch.name), '', 'btn primary')
     }
     if (diff.rebaseError)
       note = `<div class="note bad" role="alert"><p>${esc(failureSummary(diff.rebaseError))}</p>${failureOutput(diff.rebaseError)}${button('tab-changes', 'Recheck', 'redo', 'link')}</div>`
+  } else {
+    const [label, color, glyph] = state(task)
+    const text = task.delivery === 'landed' ? 'Merged into local ' + esc(diff.branch) : label
+    signature = `<span class="signature${signing === task.runId ? ' signing' : ''}">${badge(text, color, glyph)}</span>`
+    if (task.delivery === 'landed') action = nextUnsigned()
   }
-  const checks = task.trace.rebase
-    ? 'Rebased and verified'
-    : task.integratedVerify ? 'Integration checks passed' : 'Workflow passed'
-  return `<section class="panel">
-    <div class="between sectionHd"><div><h2>${merged ? 'Merged into local ' + esc(diff.branch) : 'Candidate ready for review'}</h2>
-      <p class="group"><code title="${diff.baseSha} → ${diff.candidateSha}">${diff.baseSha.slice(0, 10)} → ${diff.candidateSha.slice(0, 10)}</code>
-      ${badge(checks, 'good', 'ok')}</p>
-      ${task.trace.rebase ? `<small>${esc(task.trace.rebase.summary)}</small>` : ''}</div>
-      ${picker ? `<div class="group merge-controls">${picker}${action}</div>` : ''}
-    </div>${note}
-    ${ask || (task.trace.followUp && !task.trace.rebase) ? `<div class="between feedback-bar">
-      <div class="group">${ask}${ask ? '<span class="muted">Send a message or use + beside a line to add a comment.</span>' : ''}</div>
-      ${task.trace.followUp && !task.trace.rebase ? button('compare-task', 'Compare with previous task', 'code', 'link') : ''}
-    </div>` : ''}
-    <div class="patch ${editable ? 'editable-patch' : ''}" data-key="${editable}">${diff.html}</div></section>`
+  const compare = task.trace.followUp && !task.trace.rebase
+    ? button('compare-task', 'Compare with previous task', '', 'link') : ''
+  return `${letter}${line(signature, picker + ask + action)}${note}
+    ${ask || compare ? `<div class="between patch-hint">${ask ? '<span>Hover over a line and choose the comment icon to leave a note for the agent.</span>' : ''}${compare}</div>` : ''}
+    <div class="patch ${editable ? 'editable-patch' : ''}" data-key="${editable}">${diff.html}</div>`
 }
 async function loadDiff() {
   const version = epoch
@@ -562,6 +567,7 @@ async function loadDiff() {
     diff = {
       ...data,
       lines,
+      files: changedFiles(data.patch),
       destination: data.branches.find((b) => b.name === (previous || data.branch)),
       html: patchHtml(data.patch, { lines: pending(task) ? lines : null }),
     }
@@ -574,7 +580,7 @@ async function loadDiff() {
 const dialog = $('#modal')
 let target
 function popup(title, html, confirm = '', action = '', danger = false) {
-  dialog.innerHTML = `<div class="between sectionHd"><h2 id="dialogTitle">${title}</h2>${button('close', icon('x'), '', 'close', 'aria-label="Close"')}</div>
+  dialog.innerHTML = `<div class="between dialog-head"><h2 id="dialogTitle">${title}</h2>${button('close', icon('x'), '', 'icon-btn', 'aria-label="Close"')}</div>
     ${html}<p role="alert" hidden></p>${action ? `<footer>${button('close', 'Cancel')}${button(action, confirm, '', 'btn ' + (danger ? 'danger' : 'primary'))}</footer>` : ''}`
   dialog.showModal()
 }
@@ -635,7 +641,8 @@ function githubReview(approve) {
       const f = items.find((item) => item.index === index)
       const where = reviewDiff.anchors.has(index) ? 'Inline' : 'In summary'
       return `<div class="github-preview"><label><input type="checkbox" data-finding="${index}" ${box.checked ? 'checked' : ''}>
-        <span><small>${where} · ${location(f)} · ${esc(f.roles.join(', '))}</small>${findingHeading(f)}</span></label>
+        <span><small>${where} · ${location(f)} · ${esc(f.roles.join(', '))}</small>
+          <span class="review-heading">${output(workspace.reviewLabels[f.severity], true)}<strong>${output(f.title, true)}</strong></span></span></label>
         <div>${findingDetails(f, workspace.fixSummary)}</div></div>`
     }).join('')
     if (preview) preview = '<p>P0, P1 and P2 findings are selected by default. P3 findings are optional.</p>' + preview
@@ -674,7 +681,7 @@ async function newTask(retry, id = project?.error ? null : project?.id, text = '
   const picker = dialog.open && $('#new-project')
   const local = id && await projectApi(id, 'workspace')
   if (version !== epoch || (picker && (!picker.isConnected || !dialog.open || picker.value !== id))) return
-  if (id && id === project?.id) updateWorkspace(local)
+  if (id && id === project?.id) workspace = local
   const owner = retry ? id + ' ' + task.runId : ''
   const saved = launches.get(owner) || (retry
     ? { goal: instructions(task), url: task.trace.githubSource?.url, workflow: task.workflowType }
@@ -902,105 +909,120 @@ async function newTask(retry, id = project?.error ? null : project?.id, text = '
     detect()
   }
 }
-function updateWorkspace(ws) {
-  workspace = ws
-  const adding = !addPanel.hidden
-  const repo = $('#repo')
-  repo.disabled = adding || !project
-  repo.title = adding ? 'Add project' : project?.path || ''
-  repo.innerHTML = adding ? icon('folder') + '<b>Add project</b>' : project
-    ? icon('repo') + '<b>' + esc(project.name) + '</b><span class="slash">/</span>' +
-      icon('branch') + '<span class="mono">' + esc(project.error ? 'Unavailable' : ws?.branch || 'No branch') + '</span>'
-    : ''
-}
 function showError(e) {
   if (!dialog.open && $('#offline').textContent.startsWith(e.message)) return
   const alert = dialog.open ? $('#modal [role=alert]') : $('#error')
   alert.textContent = e.message
   alert.hidden = false
 }
-function taskRow(t, compact, pid) {
-  const ref = t.githubSource
-  const link = ref && githubLink(ref.url)
-  const goal = esc(link ? `#${link.number} ${ref.title}` : t.goal)
-  const owner = t.projectId && projects.find((p) => p.id === t.projectId)
-  const name = owner ? esc(projectLabel(projects, owner)) + ' · ' : ''
-  const details = `${name}${esc(source(t))} · ${esc(workflowType(t.workflowType, t.workflowKind).label)} · ${dateTime(new Date(t.startedAt))}`
-  const [label, color] = state(t)
-  const result = t.state === 'CANCELLED' ? 'canceled' : { good: 'ok', bad: 'reject', active: 'spinner', changes: 'comment' }[color]
-  const status = result ? badge(compact ? '' : label, color, result) : `<span class="status ${color}">${label}</span>`
-  const current = `data-project="${pid}" aria-current="${addPanel.hidden && project?.id === pid && task?.runId === t.runId}"`
-  const row = button(
-    'task-' + esc(t.runId),
-    compact ? `${status}<b>${goal}</b>` : `<span><b>${goal}</b><small>${details}</small></span>${status}`,
-    '',
-    'taskRow',
-    compact ? `${current} aria-label="${goal} · ${label}" title="${goal}&#10;${label} · ${details}"` : current,
-  )
-  const remove = compact && canDeleteTask(t)
-    ? button('delete-' + esc(t.runId), '', 'trash', 'delete-task',
-      `data-project="${pid}" aria-label="Delete task ${goal}" title="Delete task"`) : ''
-  if (!link && !remove) return row
-  const anchor = !link ? '' : compact
-    ? `<a class="open-source" href="${esc(link.url)}" aria-label="Open ${esc(link.repo)} #${link.number} on GitHub" target="_blank" rel="noreferrer">${icon('external')}</a>`
-    : sourceLink(link)
-  return `<div class="linked-task">${row}${anchor}${remove}</div>`
+const projectName = (t) => {
+  const owner = projects.find((p) => p.id === t.projectId)
+  return owner ? projectLabel(projects, owner) : ''
 }
-function taskRows(list, compact = false, pid = project?.id) {
-  return list.map((t) => taskRow(t, compact, t.projectId || pid)).join('') || '<div class="empty">No tasks yet.</div>'
-}
-function projectButton(p) {
-  const n = p.runs.filter(running).length
-  const count = p.error ? '<small class="bad">Unavailable</small>' : n ? `<small>${n} active</small>` : ''
-  const active = addPanel.hidden && p.id === project?.id
-  return button('project-' + p.id, `<b>${esc(projectLabel(projects, p))}</b>${count}`, 'repo', 'project-link',
-    `title="${esc(p.path)}" aria-current="${active}"`)
-}
+const panelOpen = () => !addPanel.hidden || !listPanel.hidden
+
 function renderSidebar() {
-  const add = button('add-project', 'Add project', 'folder', 'project-link', `aria-current="${!addPanel.hidden}"`)
+  const row = (t, pid, label) => inboxRow(t, pid, !panelOpen() && project?.id === pid && task?.runId === t.runId, label)
+  const unsigned = recentTasks(projects).filter(pending)
   const suggest = suggestedPath && !projects.some((p) => p.path === suggestedPath)
-    ? button('add-current', 'Add ' + esc(suggestedPath.split('/').at(-1)), 'plus', 'project-link', `title="${esc(suggestedPath)}"`) : ''
+    ? button('add-current', 'Add ' + esc(suggestedPath.split('/').at(-1)), 'plus', 'rail-link', `title="${esc(suggestedPath)}"`) : ''
   const groups = projects.map((p) => {
-    const label = projectButton(p)
-    if (!p.runs.length) return label
-    return `<details data-key="${p.id}" open>
-      <summary data-action="fold-${p.id}">${label}${icon('chevron')}</summary>${taskRows(p.runs, true, p.id)}</details>`
+    const rest = p.runs.filter((t) => !pending(t))
+    const n = p.runs.filter(running).length
+    const count = p.error ? `<small>${badge('Unavailable', 'bad', 'reject')}</small>` : n ? `<small>${n} active</small>` : ''
+    const current = !panelOpen() && p.id === project?.id && !task
+    const label = button('project-' + p.id, `<b>${esc(projectLabel(projects, p))}</b>${count}`, '', 'project-link',
+      `title="${esc(p.path)}" aria-current="${current}"`)
+    if (!rest.length) return `<div class="mailbox" data-key="${p.id}">${label}</div>`
+    return `<details class="mailbox" data-key="${p.id}" open>
+      <summary data-action="fold-${p.id}">${label}${icon('chevron')}</summary>${rest.map((t) => row(t, p.id)).join('')}</details>`
   }).join('')
   $('#activeCount').textContent = projects.reduce((n, p) => n + p.runs.filter(running).length, 0) + ' active'
-  patch($('#tasks'), add + suggest + groups)
+  $('#tools [data-action=history]').setAttribute('aria-current', !listPanel.hidden)
+  patch($('#tasks'), `
+    ${unsigned.length ? `<section class="mailbox" data-key="unsigned"><h2>Awaiting sign-off <span>${unsigned.length}</span></h2>
+      ${unsigned.map((t) => row(t, t.projectId, projectName(t))).join('')}</section>` : ''}
+    ${groups}${suggest}
+    ${button('add-project', 'Add project', 'plus', 'rail-link', `aria-current="${!addPanel.hidden}"`)}`)
+}
+function projectTasks() {
+  return project.runs.map((t) => ({ ...t, projectId: project.id }))
 }
 function overview(message = '') {
   document.title = project.name + ' · spectl'
   const errors = project.error ? [project.error] : workspace.errors
-  $('#main').innerHTML = `<section class="project-home">
-    ${message ? `<div class="note good">${icon('ok')} ${esc(message)}</div>` : ''}
-    <div class="between intro"><h1>${esc(project.name)}</h1>${button('remove-project', 'Remove project', '', 'quiet')}</div>
-    <code>${esc(project.path)}</code>
+  $('#main').innerHTML = `
+    ${message ? `<div class="note good" role="status">${icon('ok')}${esc(message)}</div>` : ''}
+    <header class="subject"><h1 tabindex="-1">${esc(project.name)}</h1>
+      <div class="actions">${button('remove-project', 'Remove project', '', 'link danger-link')}</div>
+      <div class="meta"><code>${esc(project.path)}</code>${project.error ? '' : `<span>Branch <code>${esc(workspace.branch || 'none')}</code></span>`}</div></header>
     ${errors.length ? `<div class="note bad"><h2>${project.error ? 'Unavailable' : 'Workflow setup'}</h2>
-      <p>${esc(errors.join(' '))}</p>${button('add-current', 'Check directory', 'folder', 'link', 'data-selected="true"')}</div>` :
-      `<h2>Workflows</h2>${workspace.workflows.map((w) =>
-        button('workflow-' + esc(w.name), `<b>${esc(workflowType(w.name, w.type).label)}</b>${w.isDefault ? '<small>Default</small>' : ''}<span>${icon('plus')} New task</span>`,
-          'tree', 'workflow-row')).join('')}`}
-    <h2>Recent tasks</h2><div id="recent">${taskRows(project.runs)}</div></section>`
+      <p>${esc(errors.join(' '))}</p>${button('add-current', 'Check directory', '', 'btn', 'data-selected="true"')}</div>` :
+      `<section class="section"><h2>Workflows</h2><ul class="workflows">${workspace.workflows.map((w) =>
+        `<li>${button('workflow-' + esc(w.name), `<b>${esc(workflowType(w.name, w.type).label)}</b>
+          <span class="stages">${w.stages.map((s) => esc(title(s.name))).join(' → ')}</span><small>${w.isDefault ? 'Default' : ''}</small><span class="start">New task</span>`,
+          '', 'workflow-row')}</li>`).join('')}</ul></section>`}
+    <section class="section"><h2>Recent tasks</h2><div id="recent">${taskTable(projectTasks(), () => '')}</div></section>`
 }
-function hideAdd() {
-  addPanel.hidden = true
-  addPanel.replaceChildren()
-  $('#main').hidden = false
-  updateWorkspace(workspace)
-  renderSidebar()
-}
-function showAdd(initial) {
+function openPanel(panel) {
   ++epoch
   dialog.close()
-  addPanel.hidden = false
+  addPanel.hidden = panel !== addPanel
+  listPanel.hidden = panel !== listPanel
   $('#main').hidden = true
-  updateWorkspace(workspace)
   renderSidebar()
+  scrollTo(0, 0)
+}
+function closePanels() {
+  const measured = !$('#main').hidden
+  const focused = [addPanel, listPanel].some((panel) => panel.contains(document.activeElement))
+  addPanel.hidden = listPanel.hidden = true
+  addPanel.replaceChildren()
+  $('#main').hidden = false
+  renderSidebar()
+  // The graph and timeline measure the page, so draw them again once it is visible.
+  if (!measured && task) render()
+  if (focused) focusHeading()
+  return focused
+}
+function focusHeading() {
+  $('#main h1')?.focus({ preventScroll: true })
+}
+function showAdd(initial) {
+  openPanel(addPanel)
+  document.title = 'Add project · spectl'
   const parent = project && !project.error && project.path.slice(0, project.path.lastIndexOf('/') + 1)
   addProjectForm(addPanel, initial || parent || '~/', requestApi, async (result) => {
     await refresh(result.id, result.initialized ? 'Created workflows.yaml and added missing role skills.' : '')
-  }, project ? hideAdd : null)
+  }, project ? closePanels : null)
+}
+function renderTasks() {
+  if (listPanel.hidden) return
+  const found = searchTasks(recentTasks(projects), search.query, projectName)
+  const [, , matches] = taskFilters.find(([name]) => name === search.filter)
+  patch($('#task-filters'), taskFilters.map(([name, label, test]) => {
+    const n = found.filter(test).length
+    return button('filter-' + name, `${label} <span>${n}</span>`, '', 'filter', `aria-pressed="${name === search.filter}"`)
+  }).join(''))
+  const blank = search.query || search.filter !== 'all' ? 'No tasks match.' : 'No tasks yet.'
+  patch($('#task-results'), taskTable(found.filter(matches), projects.length > 1 ? projectName : () => '', blank))
+  patch($('#project-index'), projects.map((p) => `<li data-key="${p.id}">${button('project-' + p.id,
+    `<b>${esc(p.name)}</b><code>${esc(p.path)}</code><small>${p.error ? badge('Unavailable', 'bad', 'reject') : plural(p.runs.length, 'task')}</small>`, '', 'workflow-row')}</li>`).join(''))
+}
+function showTasks() {
+  openPanel(listPanel)
+  document.title = 'All tasks · spectl'
+  listPanel.innerHTML = `<header class="subject"><h1 id="all-tasks-title">All tasks</h1></header>
+    <div class="task-search"><label for="task-query" class="sr">Search tasks</label>
+      <input id="task-query" type="search" autocomplete="off" spellcheck="false" placeholder="Search by title, project, workflow or run ID" value="${esc(search.query)}"></div>
+    <div id="task-filters" class="filters" role="group" aria-label="Filter by status"></div>
+    <div id="task-results" aria-live="polite"></div>
+    <section class="section"><div class="between"><h2>Projects</h2>${button('add-project', 'Add project')}</div><ul id="project-index" class="workflows"></ul></section>`
+  $('#task-query').oninput = (event) => {
+    search.query = event.target.value
+    renderTasks()
+  }
+  renderTasks()
 }
 function setTask(data) {
   const start = new Date(data.status.startedAt)
@@ -1030,16 +1052,22 @@ async function selectTask(runId, id = project.id, message = '') {
   ++epoch // Ignore any poll that started while the new project was loading.
   dialog.close()
   tab = 'graph'
-  selected = ''
+  selected = signing = ''
   reviewDiff = diff = draft = task = null
   project = next
   workspace = ws
-  hideAdd()
+  const focused = closePanels()
   sessionStorage.setItem('spectl-project', id)
   sessionStorage.setItem('spectl-run', runId || '')
-  if (!data) return overview(message)
-  setTask(data)
-  render()
+  scrollTo(0, 0)
+  if (!data) overview(message)
+  else {
+    setTask(data)
+    tab = firstView(task)
+    if (tab === 'changes') await loadDiff()
+    else render()
+  }
+  if (focused) focusHeading()
 }
 async function refresh(preferred, message, runId) {
   const currentEpoch = preferred ? ++epoch : epoch
@@ -1069,9 +1097,10 @@ async function refresh(preferred, message, runId) {
   const checkPrevious = previous && project.runs.some((r) => r.runId === previous) && !next.runs.some((r) => r.runId === previous)
   project = next
   renderSidebar()
+  renderTasks()
   if (!task) {
     const recent = $('#recent')
-    if (recent) recent.innerHTML = taskRows(project.runs)
+    if (recent) patch(recent, taskTable(projectTasks(), () => ''))
     return
   }
   const row = project.runs.find((r) => r.runId === task.runId)
@@ -1116,9 +1145,16 @@ async function poll() {
   setTimeout(poll, streaming ? 500 : running(task || {}) ? 1000 : 3000)
 }
 async function act(action, control) {
-  if (action === 'history') {
-    popup('All tasks', `<div class="project-list">${button('add-project', 'Add project', 'folder', 'project-link')}
-      ${projects.map(projectButton).join('')}</div>${taskRows(recentTasks(projects))}`)
+  const jump = /^(file|thread|note)-(.+)$/.exec(action)
+  if (jump) {
+    const place = $(`#main [data-${jump[1]}="${CSS.escape(jump[2])}"]`)
+    place?.setAttribute('tabindex', '-1')
+    place?.scrollIntoView({ block: 'start' })
+    place?.focus({ preventScroll: true })
+  } else if (action === 'history') showTasks()
+  else if (action.startsWith('filter-')) {
+    search.filter = action.slice(7)
+    renderTasks()
   } else if (action === 'add-project') showAdd(suggestedPath && !projects.some((p) => p.path === suggestedPath) ? suggestedPath : null)
   else if (action === 'add-current') showAdd(control.dataset.selected ? project.path : suggestedPath)
   else if (action === 'overview') await selectTask(null)
@@ -1159,8 +1195,16 @@ async function act(action, control) {
     const name = action.slice(4)
     if (!task.workflow.tabs.includes(name)) return
     tab = name
+    signing = ''
     if (tab === 'changes') await loadDiff()
     else render()
+  } else if (action.startsWith('show-')) {
+    const [, name, key] = /^show-(\w+?)-(.+)$/.exec(action)
+    tab = name
+    signing = ''
+    selected = key
+    render()
+    scrollTo(0, 0)
   } else if (action.startsWith('pick-')) {
     selected = action.slice(5)
     render()
@@ -1225,16 +1269,18 @@ async function act(action, control) {
     target = { branch, baseSha, candidateSha, targetBranch: destination.name, targetCurrent: destination.current }
     popup(
       'Merge into ' + esc(target.targetBranch) + '?',
-      `<div class="content"><p>Fast-forward this local branch to the reviewed commit. ${target.targetCurrent ? 'Your working tree will update.' : 'Your current checkout will stay unchanged.'} Nothing will be pushed.</p>
+      `<div class="content"><p>Fast-forward this local branch to the reviewed commit. ${target.targetCurrent ? 'Your working tree will update.' : 'Your current checkout will stay unchanged.'} The commits stay as reviewed. Nothing will be pushed.</p>
       <dl><dt>Base</dt><dd><code>${target.baseSha}</code></dd><dt>Candidate</dt><dd><code>${target.candidateSha}</code></dd></dl></div>`,
       'Confirm merge',
       'land',
     )
   } else if (action === 'land') {
     await api('runs/' + task.runId + '/landings', target)
+    signing = task.runId
     dialog.close()
     await refresh()
-    updateWorkspace(await api('workspace'))
+    $('#notice').textContent = 'Merged into local ' + target.targetBranch + '.'
+    workspace = await api('workspace')
   }
 }
 document.addEventListener('change', (event) => {
@@ -1252,7 +1298,7 @@ document.addEventListener('click', async (event) => {
   const control = event.target.closest('button[data-action]')
   if (!control || control.disabled) return
   $('#error').hidden = true
-  if (!control.closest('#tasks,.tabs')) control.disabled = true
+  if (!control.closest('#tasks,.tabs,.filters')) control.disabled = true
   try {
     await act(control.dataset.action, control)
   } catch (e) {
@@ -1261,11 +1307,13 @@ document.addEventListener('click', async (event) => {
     control.disabled = false
   }
 })
+// Sticky rows sit below any alert.
+new ResizeObserver(([entry]) => {
+  document.documentElement.style.setProperty('--top', entry.contentRect.height + 'px')
+}).observe($('#alerts'))
 window.addEventListener('resize', () => {
   if (task && (tab === 'graph' || tab === 'timeline')) render()
 })
-$('.brand button').innerHTML = icon('plus')
 $('#alerts button').innerHTML = icon('x')
-$('#tools').innerHTML =
-  button('history', 'All tasks', 'list', 'quiet') + button('new', 'New task', 'plus', 'btn primary')
+$('#tools').innerHTML = button('new', 'New task') + button('history', 'All tasks', '', 'rail-link')
 poll()

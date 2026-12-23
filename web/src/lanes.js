@@ -29,14 +29,20 @@ export const source = (t) => ({ web: 'Web', cli: 'CLI', legacy: 'Imported' })[t.
 export const changesRequested = (t) =>
   t.state === 'FAST_FAIL' && (t.reviewState === 'FAST_FAIL' ||
     !!t.stages?.some((s) => s.kind === 'review' && s.state === 'FAST_FAIL'))
-const needsFixes = ['Needs fixes', 'changes', 'comment']
+// Opens a task where its next decision is made.
+export function firstView(t) {
+  const reviewed = changesRequested(t) || (t.state === 'PASSED' && !t.workflow.tabs.includes('changes'))
+  const view = pending(t) ? 'changes' : reviewed ? 'review' : 'graph'
+  return t.workflow.tabs.includes(view) ? view : 'graph'
+}
+export const needsFixes = ['Needs fixes', 'changes', 'comment']
 export function state(t) {
   if (t.hostState === 'interrupted') return ['Interrupted', 'bad', 'stop']
   if (t.hostState === 'stopping') return ['Stopping', 'muted', 'stop']
   if (t.hostState === 'finalizing') return ['Finishing', 'active', 'clock']
   if (running(t)) return ['Running', 'active', 'spinner']
   if (t.delivery === 'rebasing') return ['Rebasing and verifying', 'active', 'clock']
-  if (pending(t)) return ['Ready for review', 'good', 'shield']
+  if (pending(t)) return ['Ready to merge', 'good', 'pen']
   if (t.delivery === 'landed') return ['Merged', 'good', 'ok']
   if (t.delivery === 'landing') return ['Merging', 'active', 'clock']
   if (t.delivery === 'applied') return ['Applied', 'good', 'ok']
@@ -172,7 +178,7 @@ export function makeLanes(task) {
     return {
       stage,
       stageName,
-      stageLabel: showRole ? `${stageName} <span class="stage-role">${esc(role.name)}</span>` : stageName,
+      stageLabel: showRole ? `${stageName}<span class="stage-role">${esc(role.name)}</span>` : stageName,
       role: role.name,
       parents,
       column: parents.length ? Math.max(...parents.map((p) => p.column)) + 1 : 0,

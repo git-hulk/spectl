@@ -1,5 +1,6 @@
 export const $ = (selector) => document.querySelector(selector)
 const glyphs = {
+  pen: 'M4 20l1-5L16 4l4 4L9 19zM14 6l4 4',
   folder: 'M3 5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
   up: 'M12 20V4m-7 7 7-7 7 7',
   timeline: 'M3 4v16h18M7 8h5m-2 4h7m-3 4h7',
@@ -66,6 +67,12 @@ const pad = (i) => String(i).padStart(2, '0')
 export const clock = (date) => date.toTimeString().slice(0, 8)
 export const dateTime = (date) =>
   `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock(date)}`
+// Shows the time for today's tasks and the date for older ones.
+export function when(date, now = new Date()) {
+  if (date.toDateString() === now.toDateString()) return clock(date).slice(0, 5)
+  const year = date.getFullYear() === now.getFullYear() ? undefined : 'numeric'
+  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year })
+}
 export const badge = (text, color, glyph, extra = '') =>
   `<span class="status ${color} ${extra}">${icon(glyph)}${text}</span>`
 
