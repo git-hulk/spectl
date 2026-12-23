@@ -105,8 +105,8 @@ export function graph(task, lanes, selected, inspect) {
   }
   const parents = new Set(lanes.flatMap((l) => l.parents))
   let links = ''
-  // Keep failures and requests for changes visible on shared segments.
-  const priority = (l) => l.status[1] === 'bad' ? 2 : l.status[1] === 'changes' ? 1 : 0
+  // Shared segments show the most important result.
+  const priority = (l) => ['good', 'changes', 'bad'].indexOf(l.status[1])
   for (const l of lanes.toSorted((a, b) => priority(a) - priority(b))) {
     for (const p of l.parents.length ? l.parents : [start]) links += route(p, l)
     if (!parents.has(l)) links += route(l, end)

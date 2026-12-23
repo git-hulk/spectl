@@ -155,6 +155,8 @@ components:
     rounded: "{rounded.none}"
     padding: "0 8px"
     height: "76px"
+  graph-node-passed:
+    backgroundColor: "{colors.good-bg}"
   graph-node-changes:
     backgroundColor: "{colors.changes-bg}"
   graph-node-failed:
@@ -219,8 +221,8 @@ Ink on white with one blue for actions and three status hues. The frontmatter ho
 - **Action Blue Hover** (#174a96): The primary button under the pointer. Nothing else.
 
 ### Secondary
-- **Passed Green** (#1a7f37): Icons for passed, approved, merged and ready to merge. Added-line counts.
-- **Passed Tint** (#daf1e0): Passed timeline bars and the success note.
+- **Passed Green** (#1a7f37): Icons for passed, approved, merged and ready to merge. Passed graph borders and wires. Added-line counts.
+- **Passed Tint** (#daf1e0): Passed graph nodes and timeline bars, and the success note.
 - **Failed Red** (#cf222e): Icons for failed and rejected, failed graph borders and wires, removed-line counts, form error text. Also a solid fill for danger buttons, the alert bar and P0 to P2 badges.
 - **Failed Tint** (#ffebe9): Failed graph nodes and timeline bars, error notes and the feedback sent to the next round.
 - **Changes Ochre** (#855200): The comment icon, graph border and wire for requested changes.
@@ -381,10 +383,11 @@ Where the reader decides.
 
 ### Graph Node
 - **Style:** White, 76px high, up to 230px wide, with a 1px wire-gray border. It shows the stage, the role if there are several, the runtime and a status with its round.
-- **State:** Passed stays white. Running has an ink border. Requested changes and failures take the matching border and tint. Waiting and stopped are gray with a dashed border.
+- **State:** Passed steps, requested changes and failures take the green, ochre or red border and tint. Running is white with an ink border. Waiting and stopped are gray with a dashed border.
+- **Hover:** A 1px ink outline. The status color stays.
 - **Selected:** A 2px ink outline. The status color stays.
 - **Focus:** A 3px blue outline with a 3px offset.
-- **Wires:** 1.5px and colored by the node they lead to: gray, ochre or red. A wire to End takes the color of the node before it. The wire to the selected node is 2.5px.
+- **Wires:** 1.5px and colored by the node they lead to: green, ochre or red for a result, otherwise gray. A wire to End takes the color of the node before it. The wire to the selected node is 2.5px.
 
 ### Timeline Bar
 - **Row:** Stage and runtime, a 12px status, then bars on a shared clock axis with no gridlines. The selected row has a soft gray fill.

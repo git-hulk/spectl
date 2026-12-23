@@ -30,7 +30,7 @@ The workbench presents each task as a patch waiting for a signature. Use English
 
 Keep color, type and weight to a few fixed choices:
 
-- **Color** sits on status icons and on what needs a response. Green and red mark verdicts, ochre marks requested changes, and blue marks links and the primary action. Other text is ink `#15181c` or gray `#59636e`. Runtime logos are gray.
+- **Color** sits on status icons, finished steps in Graph and Timeline, and what needs a response. Green and red mark verdicts, ochre marks requested changes, and blue marks links and the primary action. Other text is ink `#15181c` or gray `#59636e`. Runtime logos are gray.
 - **Size** is 24px for the page title, 16px for section headings, 14px for body text and controls, and 12px for details and code.
 - **Bold** is for headings, tasks awaiting sign-off and the sign-off line.
 - **Monospace** is for paths, hashes, code and sign-off trailers. Everything else, including times, uses the sans-serif face. Design for desktop windows from 700px wide. Phones are not supported.
@@ -90,7 +90,7 @@ Before starting any agents, the CLI and Web runner compare the in-repository wor
 
 | State | Surface | Text and icon |
 | --- | --- | --- |
-| Passed or complete | White with a gray outline in Graph, light green `#daf1e0` in Timeline | Green `#1a7f37` check |
+| Passed or complete | Light green `#daf1e0` | Green `#1a7f37` check |
 | Code Review changes requested | Light ochre `#fdf1d3` | **Needs fixes** with an ochre `#855200` comment icon |
 | Failed or rejected | Light red `#ffebe9` | Red `#cf222e` cross |
 | Waiting, canceled or stopped | White with a dashed outline in Graph, light gray in Timeline | Muted label |
@@ -100,7 +100,7 @@ When a read-only reviewer requests changes or reports a P0–P2 finding, the wor
 
 Graph nodes and timeline segments keep their status colors when selected. An outline indicates selection. Timeline segments too short for a tint use the solid status color. A passed retry shows a green check on the current node while earlier rejected rounds remain red.
 
-Graph connections follow the destination node's status. Passed connections are gray, requests for changes are ochre and failures are red. On shared segments, failures take priority over requests for changes, which take priority over passes. Connections to End use the preceding node's status. The Timeline axis shows timestamps without vertical ticks or gridlines.
+Graph connections follow the destination node's status. Passed connections are green, requests for changes are ochre, failures are red and others are gray. On shared segments, failures take priority over requests for changes, which take priority over passes. Connections to End use the preceding node's status. The Timeline axis shows timestamps without vertical ticks or gridlines.
 
 Each agent has a runtime logo and a model label. The graph shows the active role during execution and the assigned role when work finishes. The timeline inspector identifies the exact activity. Review presents the implementer and reviewer separately. The task dialog previews each configured role. Use the bundled [Lobe Icons](https://github.com/lobehub/lobe-icons) marks for Claude and Codex, a terminal icon for custom adapters and the spectl logo for deterministic verification.
 

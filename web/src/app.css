@@ -326,6 +326,7 @@ details[open]>summary:not(.finding,.mailbox summary){margin-bottom:8px}
 .flow{position:relative}
 .wires{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .wires path{fill:none;stroke:var(--wire);stroke-width:1.5;vector-effect:non-scaling-stroke}
+.wires .good{stroke:var(--good)}
 .wires .changes{stroke:var(--changes)}
 .wires .bad,.wires .loop{stroke:var(--bad)}
 .wires .future{stroke-dasharray:5 5}
@@ -339,6 +340,7 @@ details[open]>summary:not(.finding,.mailbox summary){margin-bottom:8px}
 .vertex small{display:flex;align-items:center;gap:4px}
 .vertex small svg{width:12px;height:12px}
 .vertex small span{overflow:hidden;text-overflow:ellipsis}
+.vertex.good{border-color:var(--good);background:var(--good-bg)}
 .vertex.good small svg{color:var(--good)}
 .vertex.changes{border-color:var(--changes);background:var(--changes-bg)}
 .vertex.changes small svg{color:var(--changes)}
@@ -346,7 +348,7 @@ details[open]>summary:not(.finding,.mailbox summary){margin-bottom:8px}
 .vertex.bad small svg{color:var(--bad)}
 .vertex:is(.active,.heat){border-color:var(--ink)}
 .vertex.muted{border-style:dashed;color:var(--muted)}
-button.vertex:hover{background:var(--soft)}
+:where(button).vertex:hover{outline:1px solid var(--ink)}
 .vertex[aria-pressed=true]{outline:2px solid var(--ink);outline-offset:-1px}
 .vertex:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
 .name .stage-role:before{content:" · "}
