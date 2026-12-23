@@ -30,7 +30,7 @@ The workbench presents each task as a patch waiting for a signature. Use English
 
 Keep color, type and weight to a few fixed choices:
 
-- **Color** sits on status icons, finished steps in Graph and Timeline, and what needs a response. Green and red mark verdicts, ochre marks requested changes, and blue marks links and the primary action. Other text is ink `#15181c` or gray `#59636e`. Runtime logos are gray.
+- **Color** sits on status icons, finished steps in Graph and Timeline, and what needs a response. Green and red mark verdicts, ochre marks requested changes, and blue marks links and the primary action. Other text is ink `#15181c` or gray `#59636e`. Runtime logos keep their official colors.
 - **Size** is 24px for the page title, 16px for section headings, 14px for body text and controls, and 12px for details and code.
 - **Bold** is for headings, tasks awaiting sign-off and the sign-off line.
 - **Monospace** is for paths, hashes, code and sign-off trailers. Everything else, including times, uses the sans-serif face. Design for desktop windows from 700px wide. Phones are not supported.

@@ -402,7 +402,7 @@ button.identity:hover b{text-decoration:underline;text-underline-offset:3px}
 .sub{color:var(--muted)}
 .role{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px 10px}
 .runtime{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%;font:12px/1.4 var(--sans);color:var(--muted)}
-.runtime img,.runtime svg{width:14px;height:14px;flex:none;filter:grayscale(1)}
+.runtime img,.runtime svg{width:14px;height:14px;flex:none}
 .runtime span{min-width:0;overflow-wrap:anywhere}
 .turns{margin-top:12px}
 .evidence{display:flex;align-items:flex-start;justify-content:space-between;gap:16px 28px;margin-top:12px}

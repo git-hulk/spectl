@@ -330,7 +330,7 @@ Every corner is square (0px), including buttons, fields, badges, dialogs and gra
 
 Lines have fixed meanings. A solid 1px rule divides. A 2px ink rule frames the sign-off line. A dashed gray border or wire is work that has not run or was stopped. A dashed red loop above a graph node is a rejected round.
 
-Icons are one drawn set: 24-unit grid, 1.85 stroke, round caps and joins, no fill, in the current text color. They are 16px by default, 14px beside a status and 12px inside a graph node. The Claude, Codex and spectl runtime logos are 14px and grayscale. The spectl logo at the top of the rail is the only logo in full color.
+Icons are one drawn set: 24-unit grid, 1.85 stroke, round caps and joins, no fill, in the current text color. They are 16px by default, 14px beside a status and 12px inside a graph node. The Claude, Codex and spectl runtime logos are 14px and keep their official colors.
 
 ## Components
 
@@ -438,7 +438,7 @@ Used for starting a task and for confirming anything that changes a branch, dele
 - **Do** invert selected rows in lists, and use an ink outline in Graph and Timeline so the status color stays visible.
 - **Do** keep the sign-off line in view above the diff.
 - **Do** use white, regular-weight text on the blue and red buttons.
-- **Do** keep runtime logos grayscale.
+- **Do** show runtime logos in their official colors.
 - **Do** keep diffs in the Primer light colors, with line numbers and plus and minus signs.
 
 ### Don't:
