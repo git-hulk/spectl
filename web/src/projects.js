@@ -128,7 +128,7 @@ export function addProjectForm(host, initial, api, onAdded, cancel) {
       const { root, branch, needsInit, existing, workflows } = result
       info.innerHTML = `<div class="group"><span class="row">${icon('repo')}<strong>${esc(root)}</strong></span>
         <span class="row">${branch ? icon('branch') + esc(branch) : 'Detached HEAD'}</span></div>
-        ${needsInit ? '<h3>No workflows.yaml found</h3><p>Create <code>workflows.yaml</code> and missing role skills under <code>.agents/skills/</code>. Existing files stay unchanged.</p>'
+        ${needsInit ? '<h3>No workflows.yaml found</h3><p>A read-only agent will look for verification commands. The workbench will create <code>workflows.yaml</code> and add missing role skills under <code>.agents/skills/</code>.</p>'
           : existing ? '<h3>Already in this workspace</h3>'
             : `<h3>Found workflows.yaml</h3><p>Load ${esc(workflows.join(', '))} and existing task history. No project files will change.</p>`}`
       preview = result
@@ -165,7 +165,7 @@ export function addProjectForm(host, initial, api, onAdded, cancel) {
     if (action !== 'confirm-add' || !preview) return
     const { id, root, needsInit, existing } = preview
     host.inert = true
-    submit.textContent = 'Opening…'
+    submit.textContent = needsInit ? 'Analyzing project…' : 'Opening…'
     try {
       const result = existing && !needsInit ? { id } : await api('projects', { path: root, initialize: needsInit })
       if (input.isConnected) await onAdded(result)

@@ -2539,7 +2539,7 @@ fn stage_depends_on(workflow: &CompiledWorkflow, stage_name: &str, target_dep: &
     false
 }
 
-fn inspect_project_auth_and_specs(
+pub(crate) fn inspect_project_auth_and_specs(
     config_path: Option<&Path>,
 ) -> (BTreeSet<String>, Vec<String>, Option<BTreeSet<String>>) {
     let mut forbidden = BTreeSet::new();

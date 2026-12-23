@@ -790,9 +790,9 @@ async function newTask(retry, id = project?.error ? null : project?.id, text = '
       if (!link && ws?.errors.length) {
         info.innerHTML = `<p class="bad">${esc(ws.errors.join('\n'))}</p><p>Check the branch and <code>workflows.yaml</code>.</p>${button('recheck-' + id, 'Recheck', '', 'link')}`
       } else if (checkout) {
-        info.innerHTML += `<p role="status">${icon('spinner')} ${checkout.needsClone ? 'Cloning repository…' : 'Preparing project…'}</p>`
+        info.innerHTML += `<p role="status">${icon('spinner')} ${checkout.needsClone ? 'Cloning and preparing project…' : checkout.needsInit ? 'Analyzing project…' : 'Preparing project…'}</p>`
       } else if (!link) {
-        info.textContent = 'A GitHub link selects the project automatically and clones the repository if needed.'
+        info.textContent = 'A GitHub link selects or clones the project. If workflows.yaml is missing, a read-only agent will look for verification commands.'
       }
       return validate()
     }

@@ -20,7 +20,7 @@ Starting in a configured checkout selects it alongside saved projects. Starting 
 
 You can browse and select ordinary folders. Only Git working trees can be added. Selecting a subdirectory previews the checkout root without writing files. Each linked worktree has its own identity. Adding the same checkout again opens it.
 
-**Add project** loads existing workflows and history. Invalid workflow files show a diagnostic and stay untouched. For a missing file, **Initialize & add** uses the same stack detection and role skills as `spectl workflow init`. It preserves existing skills. Adding a project never commits changes or starts agents. An empty Git repository needs its first commit before a task can run.
+**Add project** loads existing workflows and history. Invalid workflow files show a diagnostic and stay untouched. Previewing a directory does not call an agent. For a missing file, **Initialize & add** uses the same read-only agent as `spectl workflow init` to choose verification commands, with stack defaults as a fallback. It preserves existing skills and leaves the generated files uncommitted. An empty Git repository needs its first commit before a task can run.
 
 The registry at `~/.spectl/projects.yaml` stores checkout paths. The workbench remembers projects added through the UI and checkouts opened with a valid default workflow file. Custom `--workflows` and `--config` paths apply to the launch checkout for that session. Restoring projects never recreates deleted workflows. Missing checkouts appear as **Unavailable**. Select the project name and choose **Remove project** to forget the path. Files, tasks and running jobs stay intact.
 
@@ -74,7 +74,7 @@ In **New task**, describe a goal or paste one GitHub Issue or PR URL. The workbe
 
 The workbench matches the GitHub `origin` of saved projects first, then checks the checkout containing the launch directory and its immediate subdirectories. HTTPS and SSH remotes work even when the local folder has a different name.
 
-Once the GitHub preview succeeds, the workbench automatically clones a missing repository into `<launch directory>/<repo>`, adds the project and initializes missing workflows and role skills as needed. An unrelated folder or symlink at that path blocks cloning. Review the displayed checkout, workflow and target. Only **Start task** or **Start review** starts agents. Canceling leaves any checkout and project created during setup in place.
+Once the GitHub preview succeeds, the workbench automatically clones a missing repository into `<launch directory>/<repo>`, adds the project and initializes missing workflows and role skills as needed. An unrelated folder or symlink at that path blocks cloning. Review the displayed checkout, workflow and target. Only **Start task** or **Start review** starts the workflow roles. Canceling leaves any checkout and project created during setup in place.
 
 PRs suggest **Code Review**. Issues labeled `bug` suggest **Bug Fixer**, and `enhancement` suggests **Feature**. Suggestions use available workflows in `workflows.yaml` and respect manual selections. Other issues keep the project default. Check the target before starting. A PR review checks out the displayed commit in an isolated worktree. An implementation uses the local branch and treats the link as a reference. Expand **Workflow details** for roles and checks.
 
@@ -90,7 +90,7 @@ Descriptions and comments are untrusted. Render their Markdown and HTML with a f
 
 Use **Check directory** to preview a missing workflow file before initializing it again. Stop and merge each require confirmation. In narrow windows stack the trailers, file list and review notes and keep wide graphs and code independently scrollable.
 
-Before starting any agents, the CLI and Web runner compare the in-repository workflow file with the copy in the isolated worktree. If the base commit has no workflow file, use the local one, or the defaults that `spectl workflow init` would generate when there is no `workflows.yaml` either. In both cases require the path to remain absent in all isolated worktrees. If the base commit has a workflow file and the local copy differs or was deleted, report the file, base commit and how to resolve the mismatch. If a check fails during execution, show the failed shard and the reason in Graph, Timeline and Review.
+Before starting workflow roles, the CLI and Web runner compare the in-repository workflow file with the copy in the isolated worktree. If the base commit has no workflow file, use the local one, or the offline stack defaults when there is no local `workflows.yaml` either. In both cases require the path to remain absent in all isolated worktrees. If the base commit has a workflow file and the local copy differs or was deleted, report the file, base commit and how to resolve the mismatch. If a check fails during execution, show the failed shard and the reason in Graph, Timeline and Review.
 
 ### Node status and runtime
 

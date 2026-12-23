@@ -91,14 +91,20 @@ fn workflow_init_binds_each_role_to_its_own_project_skill() {
     let existing = root.join(".agents/skills/backend");
     fs::create_dir_all(&existing).unwrap();
     fs::write(existing.join("SKILL.md"), "Team skill").unwrap();
+    fs::write(root.join("go.mod"), "module example.test/local\n").unwrap();
+    fs::write(root.join("Makefile"), "test:\n\tgo test ./...\n").unwrap();
     let args = ["workflow", "--workflows", "project/workflows.yaml", "init"];
-    let init = run_spectl(&args, &[], tmp.path());
+    let init = run_spectl(&args, &[("PATH", "")], tmp.path());
     assert!(
         init.status.success(),
         "{}",
         String::from_utf8_lossy(&init.stderr)
     );
     let path = root.join("workflows.yaml");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        spectl_workflow::scaffold_workflows_yaml(&root, None)
+    );
     let initial = spectl_workflow::compile_workflows(&path).unwrap();
     assert_eq!(initial.roles.len(), 8);
     assert!(!initial.roles.contains_key("frontend"));
@@ -117,7 +123,7 @@ fn workflow_init_binds_each_role_to_its_own_project_skill() {
     fs::create_dir(root.join("web")).unwrap();
     let mut force = args.to_vec();
     force.push("--force");
-    let update = run_spectl(&force, &[], tmp.path());
+    let update = run_spectl(&force, &[("PATH", "")], tmp.path());
     assert!(
         update.status.success(),
         "{}",
@@ -144,7 +150,11 @@ fn workflow_init_refuses_symlinks_in_role_skill_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(outside.path(), tmp.path().join(".agents")).unwrap();
-    let init = run_spectl(&["workflow", "init", "--force"], &[], tmp.path());
+    let init = run_spectl(
+        &["workflow", "init", "--force"],
+        &[("PATH", "")],
+        tmp.path(),
+    );
     assert_eq!(init.status.code(), Some(2));
     assert!(!tmp.path().join("workflows.yaml").exists());
     assert!(fs::read_dir(outside.path()).unwrap().next().is_none());

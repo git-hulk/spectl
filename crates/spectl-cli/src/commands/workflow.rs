@@ -10,7 +10,7 @@ use spectl_core::compiler::load_and_compile_project;
 use spectl_core::error::ExitCode;
 use spectl_core::evidence::mask_secrets_and_controls;
 use spectl_core::loader::resolve_contained_path;
-use spectl_workflow::init::scaffold_workflows;
+use spectl_workflow::init::{scaffold_with_agent, scaffold_workflows};
 use spectl_workflow::{
     StageKind, WorkflowDiagnostic, WorkflowRunOptions, WorkflowStatus, github, inspect_runtimes,
     load_workflow_status, load_workflows, prepare_data_dir, run_workflow,
@@ -19,6 +19,8 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write as IoWrite;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub async fn execute_workflow(config_path: &Path, args: WorkflowArgs) -> i32 {
     let uses_data = matches!(
@@ -47,7 +49,7 @@ pub async fn execute_workflow(config_path: &Path, args: WorkflowArgs) -> i32 {
             }
         }
         WorkflowCommands::Init { force } => {
-            execute_workflow_init(&args.workflows, config_path, force)
+            execute_workflow_init(&args.workflows, config_path, force).await
         }
         WorkflowCommands::List { format } => {
             execute_workflow_list(&args.workflows, config_path, format)
@@ -92,13 +94,12 @@ async fn execute_workflow_runtime(args: WorkflowRuntimeArgs) -> i32 {
     }
 }
 
-fn execute_workflow_init(workflows_path: &Path, config_path: &Path, force: bool) -> i32 {
-    let base_dir = workflows_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-
-    if let Err(error) = initialize_workflows(base_dir, workflows_path, config_path, force) {
+async fn execute_workflow_init(workflows_path: &Path, config_path: &Path, force: bool) -> i32 {
+    let cancel = spawn_ctrlc_listener();
+    if let Err(error) = initialize_workflows(workflows_path, config_path, force, &cancel).await {
+        if cancel.load(Ordering::SeqCst) {
+            return ExitCode::Interrupted.as_i32();
+        }
         eprintln!("[PARSE_ERROR] {error:#}");
         return ExitCode::Invalid.as_i32();
     }
@@ -106,17 +107,20 @@ fn execute_workflow_init(workflows_path: &Path, config_path: &Path, force: bool)
     println!(
         "Initialized workflows configuration at '{}' and role skills in '{}'",
         workflows_path.display(),
-        base_dir.join(".agents/skills").display()
+        resolve_repo_root(workflows_path)
+            .join(".agents/skills")
+            .display()
     );
     ExitCode::Success.as_i32()
 }
 
-pub(crate) fn initialize_workflows(
-    base_dir: &Path,
+pub(crate) async fn initialize_workflows(
     workflows_path: &Path,
     config_path: &Path,
     force: bool,
+    cancel: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
+    let base_dir = &resolve_repo_root(workflows_path);
     fs::create_dir_all(base_dir)
         .with_context(|| format!("failed to create directory '{}'", base_dir.display()))?;
     let exists = match fs::symlink_metadata(workflows_path) {
@@ -141,7 +145,16 @@ pub(crate) fn initialize_workflows(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),
     };
-    let scaffold = scaffold_workflows(base_dir, Some(config_path));
+    eprintln!("Analyzing project verification commands with a read-only agent…");
+    let scaffold = scaffold_with_agent(base_dir, config_path, cancel).await;
+    anyhow::ensure!(
+        !cancel.load(Ordering::SeqCst),
+        "workflow initialization cancelled"
+    );
+    let scaffold = scaffold.unwrap_or_else(|| {
+        eprintln!("No usable agent recommendation. Using the default verification commands.");
+        scaffold_workflows(base_dir, Some(config_path))
+    });
     write_missing_skills(base_dir, &scaffold.skills).context("failed to initialize role skills")?;
     if exists {
         write_file_atomically(workflows_path, scaffold.yaml.as_bytes()).map_err(anyhow::Error::msg)
@@ -326,11 +339,12 @@ async fn prepare_github_checkout(opts: &mut WorkflowRunOptions) -> anyhow::Resul
     }
     if !opts.workflows_path.try_exists()? {
         initialize_workflows(
-            &opts.repo_root,
             &opts.workflows_path,
             &opts.config_path,
             false,
-        )?;
+            &opts.cancel_flag,
+        )
+        .await?;
     }
     Ok(())
 }

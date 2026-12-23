@@ -24,7 +24,7 @@ In practice, however, adopting AI-native workflows across repositories still req
 - **Single-host port collisions across concurrent instances**: As noted in the limitations of [profile-managed-services.md](profile-managed-services.md), running multiple `spectl` instances concurrently on the same host contends over fixed ports unless an orchestration layer dynamically leases free ports per worktree and injects them into `{env: VAR}`.
 - **Test tampering (Reward Hacking) and self-review blind spots**: Under repeated test failures, coding agents tend to weaken spec assertions, sneak `XFAIL` waivers into `known-failures.yaml`, or delete failing tests; meanwhile, asking the same coding context to review its own diff rarely catches missed edge cases.
 
-Building this deterministic control plane into `spectl` lets projects in any language stand up a production-grade multi-agent concurrent development loop within 30 seconds via `spectl workflow init`, without coupling fast-moving LLM HTTP SDKs into `spectl`.
+Building this deterministic control plane into `spectl` lets projects in any language stand up a production-grade multi-agent concurrent development loop via `spectl workflow init`, without coupling fast-moving LLM HTTP SDKs into `spectl`.
 
 ## Detailed Design
 
@@ -265,7 +265,7 @@ Field constraints and static/runtime semantics:
 - **`defaults`** (global defaults overridable per workflow or role):
   - `runtime` (default `"claude"`), `maxParallel` (`1..=32`, default `4`), `maxRounds` (`1..=10`, default `3`), `portsPerShard` (`1..=16`, default `3`), `shardEnv` (dynamic port template map), and `protectedPaths` (at runtime, `workflows.yaml` itself—plus `spectl.config.yaml`, `knownFailuresFile`, and `specDir/**` whenever `spectl.config.yaml` is present—are automatically merged into the immutable set).
 - **`roles.<name>`** (top-level reusable role pool):
-  - `spectl workflow init` creates `.agents/skills/spectl-<role>/SKILL.md` alongside the workflow configuration for each generated role, including `frontend` when detected. Edit these files to customize the role procedures and commit them with the configuration. The runner resolves relative `skills` paths from the workflow directory and includes the file contents in each role's prompt or custom command input. A skill file that cannot be read stops the run before any agent starts. Without a `workflows.yaml`, `list`, `run` and the workbench use the same defaults in memory. Existing skill files at the generated paths still apply, and built-in instructions replace missing ones. A missing file with any other name is an error.
+  - `spectl workflow init` creates `.agents/skills/spectl-<role>/SKILL.md` alongside the workflow configuration for each generated role, including `frontend` when detected. Edit these files to customize the role procedures and commit them with the configuration. The runner resolves relative `skills` paths from the workflow directory and includes the file contents in each role's prompt or custom command input. A skill file that cannot be read stops the run before any agent starts. When loading a project without a `workflows.yaml`, `list`, `run` and the workbench use the offline stack defaults in memory without calling an agent. Existing skill files at the generated paths still apply, and built-in instructions replace missing ones. A missing file with any other name is an error.
   - Centrally declares each role's `runtime` (`"claude" | "codex" | "custom"`), optional `model`, `command` (`configScriptBlock`), `description`, `skills`, `instructions`, `writablePaths` (enforced only in `implement` stages), and `timeout`.
   - Generated roles omit `writablePaths`. After resolving stage overrides, an implementation role with no paths uses `["**"]`, which matches every repository path. A nonempty list limits the role to the specified paths. Without a design stage, the single shard inherits these paths.
   - Every agent receives the user's original request in `context.goal`. Implementers use it to interpret their shard. Reviewers also check the shard against it, because a plan can misread the request. Work assigned to other shards does not count as missing.
@@ -315,10 +315,12 @@ Add three Draft 2020-12 JSON Schemas under `schemas/v1alpha1/`:
 
 #### 3.3 CLI Subcommands and Exit Codes
 
+Initialization asks Claude Code to inspect project instructions, CI, manifests and test scripts. If the call fails, spectl tries Codex. Each call has a 60-second timeout. The agent should prefer local targets that manage dependencies and return two single-line Bash commands, one for feature checks and one for bug fix regression tests. spectl checks their syntax without running them. A missing or invalid recommendation falls back to the existing stack rules for both commands. Stack detection still determines the roles and optional spectl profile.
+
 Add a top-level `spectl workflow` subcommand group in `spectl-cli` ([cli.rs](../../crates/spectl-cli/src/cli.rs)) sharing `--workflows <PATH>` (default `./workflows.yaml`):
 
 ```bash
-spectl workflow init                                      # Detect repo stack and scaffold workflows.yaml and role skills
+spectl workflow init                                      # Analyze project checks and scaffold workflows.yaml and role skills
 spectl workflow list                                      # Validate offline and list available workflows with stage & role topology
 spectl workflow run --type "feature" --goal "..."         # Run the selected workflow through verification, review, and landing
 spectl workflow run --type code-review --goal "Check error handling on this branch"
@@ -331,7 +333,7 @@ spectl workflow runtime list                              # Detect local agent r
 
 | Command | Flags | Behavior |
 | --- | --- | --- |
-| `spectl workflow init` | `[--force]` | Auto-detect the repository stack (`Cargo.toml`, `go.mod`, `package.json`, `pyproject.toml`, `Makefile`, plus optional `spectl.config.yaml`) and generate `workflows.yaml` with `feature` (default), `fixes`, `code-review` and their role skills. Use `--force` to replace the workflow configuration. Existing skill files are preserved. |
+| `spectl workflow init` | `[--force]` | Ask a read-only agent to choose verification commands, then generate `workflows.yaml` with `feature` (default), `fixes`, `code-review` and their role skills. Use `--force` to replace the workflow configuration. Existing skill files are preserved. |
 | `spectl workflow list` | `[--format console\|json]` | Validate `workflows.yaml` schema, `roles` references, and acyclic stage `requires` topology completely offline, then print declared workflows (e.g., `code-review`, `feature` [default], `fixes`) and their stage graphs in deterministic order. |
 | `spectl workflow run` | `[--type <NAME>] --goal <TEXT> [--commit] [--format console\|json] [--output <PATH>]` | Execute the workflow selected by `--type` (defaulting to `defaultWorkflow`): freeze `BaselineManifest`, advance the stage DAG, isolate external `git worktree`s and dynamic ports, run bounded rework loops, run full integrated verification, land changes into the main working tree, and update the shared SQLite snapshot throughout execution. |
 | `spectl workflow web` | `[--port <PORT>]` | Serve the local [workflow workbench](workflow-web.md) with the same task history as the CLI. |

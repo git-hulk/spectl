@@ -67,6 +67,7 @@ workflows:
 fn cli(root: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_spectl"));
     cmd.current_dir(root)
+        .env("PATH", "/usr/bin:/bin")
         .env("HOME", root.parent().unwrap())
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
@@ -317,11 +318,25 @@ esac
 
 #[tokio::test]
 async fn projects_preview_initialize_restore_and_remove() {
+    use std::os::unix::fs::PermissionsExt;
+
     let temp = tempfile::tempdir().unwrap();
     let root = init_repo(&temp).canonicalize().unwrap();
     let outside = temp.path().join("outside");
     fs::create_dir(&outside).unwrap();
-    let server = Server::new(&outside);
+    fs::write(root.join("go.mod"), "module example.test/local\n").unwrap();
+    fs::write(root.join("Makefile"), "test:\n\ttouch ran-tests\n").unwrap();
+    let claude = temp.path().join("claude");
+    fs::write(&claude, r#"#!/bin/sh
+test -f Makefile && test "$SPECTL_WORKFLOW_STAGE" = init || exit 1
+echo called >> "$0.calls"
+cat >/dev/null
+echo '{"type":"result","structured_output":{"feature":"go vet ./... && make test","fixes":"make test"}}'
+"#).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = cli(&outside);
+    cmd.env("PATH", format!("{}:/usr/bin:/bin", temp.path().display()));
+    let server = Server::start(cmd);
     assert_eq!(server.get("projects").await["projects"], json!([]));
     let input = json!({"path":outside});
     server
@@ -348,7 +363,21 @@ async fn projects_preview_initialize_restore_and_remove() {
             .any(|p| p.as_str().unwrap().ends_with("/repo"))
     );
     let add = json!({"path":root,"initialize":true});
+    assert!(!claude.with_extension("calls").exists());
     let added = server.post("projects", &add).await;
+    let workflows = spectl_workflow::compile_workflows(&root.join("workflows.yaml")).unwrap();
+    for (name, expected) in [
+        ("feature", "go vet ./... && make test"),
+        ("fixes", "make test"),
+    ] {
+        let verify = workflows.workflows[name]
+            .stages
+            .iter()
+            .find(|s| s.name == "verify")
+            .unwrap();
+        assert_eq!(verify.checks[0].script.run, expected);
+    }
+    assert!(!root.join("ran-tests").exists());
     let id = added["id"].as_str().unwrap();
     assert_eq!(fs::read_to_string(&skill).unwrap(), "keep");
     assert!(root.join(".agents/skills/spectl-design/SKILL.md").exists());
@@ -360,6 +389,10 @@ async fn projects_preview_initialize_restore_and_remove() {
         3
     );
     assert_eq!(server.post("projects", &add).await["id"], id);
+    assert_eq!(
+        fs::read_to_string(claude.with_extension("calls")).unwrap(),
+        "called\n"
+    );
     assert_eq!(
         server.get("projects").await["projects"]
             .as_array()

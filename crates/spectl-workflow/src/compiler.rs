@@ -55,8 +55,8 @@ pub fn compile_workflows(path: &Path) -> Result<CompiledWorkflows, Vec<WorkflowD
     compile_bytes(path, &bytes)
 }
 
-/// Like [`compile_workflows`], but a project without a `workflows.yaml` gets the defaults
-/// that `spectl workflow init` would create, without writing any files.
+/// Use offline stack defaults when `workflows.yaml` is missing. Only explicit
+/// initialization consults an agent or writes files.
 pub fn load_workflows(
     path: &Path,
     config: Option<&Path>,

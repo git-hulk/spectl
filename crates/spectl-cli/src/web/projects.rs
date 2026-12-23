@@ -506,7 +506,6 @@ pub(super) async fn add(State(server): State<Arc<Server>>, Json(input): Json<Dir
                 &std::sync::atomic::AtomicBool::new(false),
             ))?;
         }
-        let mut entries = projects.entries.blocking_lock();
         let root = git_root(&dir)?;
         let needs_init = inspect(&root)?.is_none();
         ensure!(
@@ -520,8 +519,14 @@ pub(super) async fn add(State(server): State<Arc<Server>>, Json(input): Json<Dir
                 input.initialize,
                 "The workflow file is missing. Confirm initialization first."
             );
-            initialize_workflows(&root, &workflows, &config, false)?;
+            tokio::runtime::Handle::current().block_on(initialize_workflows(
+                &workflows,
+                &config,
+                false,
+                &Arc::default(),
+            ))?;
         }
+        let mut entries = projects.entries.blocking_lock();
         let entry = Entry::open(root.clone(), workflows, config);
         entry.available()?;
         projects.remember(&root, true)?;

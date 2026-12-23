@@ -27,7 +27,7 @@ pub(crate) use output::{
     AgentOutput, LivePreview, OutputOrder, publish as publish_preview, recorded_stream,
 };
 
-const AGENT_CLI_AUTH_ALLOWLIST: &[&str] = &[
+pub(crate) const AGENT_CLI_AUTH_ALLOWLIST: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
@@ -239,6 +239,48 @@ pub(crate) enum AgentCallError {
     Cancelled,
 }
 
+pub(crate) async fn run_init_turn(req: &AgentTurnRequest<'_>) -> Option<SpecValue> {
+    let preview = tempfile::tempdir().ok()?;
+    // This runs directly in the checkout. Workflow roles use full access in their worktrees.
+    let runtime = req.role.spec.runtime;
+    let mut cmd = Command::new(runtime.as_str());
+    match runtime {
+        RuntimeKind::Claude => cmd.args([
+            "-p",
+            "--restricted",
+            "--strict-mcp-config",
+            "--tools",
+            "Read,Glob,Grep",
+            "--permission-mode",
+            "dontAsk",
+            "--no-session-persistence",
+            "--disable-slash-commands",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ]),
+        RuntimeKind::Codex => cmd.args([
+            "exec",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--json",
+            "-",
+        ]),
+        RuntimeKind::Custom => unreachable!(),
+    };
+    run_agent_json(
+        req,
+        cmd.current_dir(req.worktree_dir).kill_on_drop(true),
+        &preview.path().join("agent.json"),
+        &mut AgentOutput::default(),
+    )
+    .await
+    .ok()
+}
+
 pub(crate) async fn run_research_turn(
     req: &AgentTurnRequest<'_>,
     live_path: &Path,
@@ -395,23 +437,28 @@ async fn invoke_agent_json(
         )])
     })?;
 
+    let (mut cmd, working_dir, _script_dir) = match req.role.spec.command {
+        Some(ref script_cfg) => {
+            let (c, wd, td) = prepare_custom_command(script_cfg, &canon_wt)?;
+            (c, wd, Some(td))
+        }
+        None => (req.builtin_command(), canon_wt, None),
+    };
+    run_agent_json(req, cmd.current_dir(working_dir), live_path, captured).await
+}
+
+async fn run_agent_json(
+    req: &AgentTurnRequest<'_>,
+    cmd: &mut Command,
+    live_path: &Path,
+    captured: &mut AgentOutput,
+) -> Result<SpecValue, AgentCallError> {
     let child_env = build_isolated_agent_env(req)?;
     let skills = load_role_skills(req.role, req.repo_root)
         .map_err(|d| AgentCallError::Diagnostic(vec![d]))?;
     let stdin_bytes = build_stdin_payload(req, &skills);
 
-    let mut tmp_holder = None;
-    let (mut cmd, working_dir) = match req.role.spec.command {
-        Some(ref script_cfg) => {
-            let (c, wd, td) = prepare_custom_command(script_cfg, &canon_wt, &child_env)?;
-            tmp_holder = Some(td);
-            (c, wd)
-        }
-        None => (req.builtin_command(), canon_wt),
-    };
-
-    cmd.current_dir(&working_dir)
-        .env_clear()
+    cmd.env_clear()
         .envs(&child_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -473,7 +520,6 @@ async fn invoke_agent_json(
     let Some(timed_res) = wait_res else {
         kill_pg(pid);
         let _ = child.wait().await;
-        drop(tmp_holder);
         return Err(AgentCallError::Cancelled);
     };
 
@@ -482,7 +528,6 @@ async fn invoke_agent_json(
         Ok(Err(e)) => {
             kill_pg(pid);
             let _ = child.wait().await;
-            drop(tmp_holder);
             return Err(AgentCallError::Diagnostic(vec![WorkflowDiagnostic::new(
                 WorkflowDiagnosticCode::AgentExecutionFailed,
                 format!("error running role '{}' process: {e}", req.role.name),
@@ -491,7 +536,6 @@ async fn invoke_agent_json(
         Err(_) => {
             kill_pg(pid);
             let _ = child.wait().await;
-            drop(tmp_holder);
             return Err(AgentCallError::Diagnostic(vec![WorkflowDiagnostic::new(
                 WorkflowDiagnosticCode::AgentExecutionFailed,
                 format!(
@@ -503,7 +547,6 @@ async fn invoke_agent_json(
         }
     };
 
-    drop(tmp_holder);
     let stdout_bytes = &captured.reply;
     let stderr_bytes = &captured.diagnostic;
 
@@ -619,7 +662,6 @@ fn build_isolated_agent_env(
 fn prepare_custom_command(
     script_cfg: &ConfigScriptConfig,
     canon_wt: &Path,
-    _child_env: &BTreeMap<String, String>,
 ) -> Result<(Command, PathBuf, tempfile::TempDir), AgentCallError> {
     let working_dir = match script_cfg.working_dir.as_deref() {
         Some(rel_wd) => resolve_contained_path(canon_wt, rel_wd, "role.command.workingDir")

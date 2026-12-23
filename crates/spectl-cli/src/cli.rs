@@ -189,7 +189,7 @@ pub enum WorkflowCommands {
         #[arg(long, default_value_t = 0)]
         port: u16,
     },
-    /// Auto-detect the repository stack and scaffold workflows.yaml and role skills
+    /// Ask a read-only agent for verification commands and scaffold workflows.yaml and role skills
     Init {
         /// Overwrite workflows.yaml while preserving existing role skills
         #[arg(long)]
