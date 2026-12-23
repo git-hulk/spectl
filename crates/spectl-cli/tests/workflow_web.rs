@@ -2475,23 +2475,29 @@ fn freshly_initialized_workflow_runs_without_committing_the_scaffold() {
 
     let temp = tempfile::tempdir().unwrap();
     let root = &init_repo(&temp);
-    git(root, &["add", "src"]);
+    fs::write(root.join("go.mod"), "module example.test/local\n").unwrap();
+    fs::create_dir_all(root.join("storage/kafka")).unwrap();
+    fs::write(root.join("storage/kafka/manager.go"), "package kafka\n").unwrap();
+    git(root, &["add", "."]);
     git(root, &["commit", "-m", "initial"]);
     let base = git(root, &["rev-parse", "HEAD"]);
     assert!(cli(root).arg("init").output().unwrap().status.success());
     let untracked = git(root, &["ls-files", "--others"]);
 
-    for name in ["claude", "codex"] {
+    for name in ["claude", "codex", "go"] {
         let path = temp.path().join(name);
         fs::write(
             &path,
             r#"#!/bin/sh
+if [ "${0##*/}" = go ]; then grep -q updated storage/kafka/manager.go; exit; fi
 request="$(cat)"
 case "$request" in
   *"name: spectl-orchestrator"*)
-    echo '{"type":"result","structured_output":{"apiVersion":"spectl/v1alpha1","kind":"FlowPlan","goal":"Update data","design":{"summary":"Plan","contracts":[]},"shards":[{"id":"data","role":"backend","title":"Data","ownedPaths":["src/data"],"designNotes":"Update data","acceptanceCriteria":["Updated"]}]}}' ;;
+    printf '%s' "$request" > "$0.prompt"
+    echo '{"type":"result","structured_output":{"apiVersion":"spectl/v1alpha1","kind":"FlowPlan","goal":"Update data","design":{"summary":"Plan","contracts":[]},"shards":[{"id":"data","role":"backend","title":"Data","ownedPaths":["storage/kafka/**"],"designNotes":"Update data","acceptanceCriteria":["Updated"]}]}}' ;;
   *"name: spectl-backend"*)
-    echo updated > src/data
+    printf '%s' "$request" > "$0.prompt"
+    echo '// updated' >> storage/kafka/manager.go
     printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"{\"summary\":\"Updated\",\"assumptions\":[],\"selfVerified\":true}"}}' ;;
   *"name: spectl-codebase"*|*"name: spectl-contracts"*)
     echo '{"type":"result","structured_output":{"summary":"Checked data"}}' ;;
@@ -2509,9 +2515,22 @@ esac
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    let context = |name: &str| -> Value {
+        let prompt = fs::read_to_string(temp.path().join(format!("{name}.prompt"))).unwrap();
+        let (_, json) = prompt.split_once("Context JSON:\n").unwrap();
+        serde_json::from_str(json.split("\n\n").next().unwrap()).unwrap()
+    };
     assert_eq!(
-        fs::read_to_string(root.join("src/data")).unwrap(),
-        "updated\n"
+        context("claude")["writablePathsByRole"]["backend"],
+        json!(["**"])
+    );
+    let coder = context("codex");
+    assert_eq!(coder["role"]["writablePaths"], json!(["**"]));
+    assert_eq!(coder["shard"]["ownedPaths"], json!(["storage/kafka/**"]));
+    assert_eq!(coder["protectedPaths"], json!(["workflows.yaml"]));
+    assert_eq!(
+        fs::read_to_string(root.join("storage/kafka/manager.go")).unwrap(),
+        "package kafka\n// updated\n"
     );
     assert_eq!(git(root, &["rev-parse", "HEAD"]), base);
     assert_eq!(git(root, &["ls-files", "--others"]), untracked);

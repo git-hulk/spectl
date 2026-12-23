@@ -4,7 +4,6 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 struct DetectedStack {
-    backend_paths: Vec<&'static str>,
     has_frontend: bool,
     feature_check_id: &'static str,
     feature_check_cmd: &'static str,
@@ -36,56 +35,28 @@ fn detect_stack(project_dir: &Path, config_path: Option<&Path>) -> DetectedStack
     let has_make = project_dir.join("Makefile").is_file();
     let has_web_dir = project_dir.join("web").is_dir() || project_dir.join("frontend").is_dir();
 
-    let (mut backend_paths, feature_check_id, feature_check_cmd, fixes_check_cmd) = if has_cargo {
-        let mut paths = Vec::new();
-        if project_dir.join("crates").is_dir() {
-            paths.push("crates/**");
-        }
-        if project_dir.join("src").is_dir() || paths.is_empty() {
-            paths.push("src/**");
-        }
+    let (feature_check_id, feature_check_cmd, fixes_check_cmd) = if has_cargo {
         (
-            paths,
             "fmt_clippy_unit",
             "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --locked",
             "cargo test --workspace --locked",
         )
     } else if has_go {
-        (
-            vec!["cmd/**", "internal/**", "pkg/**"],
-            "vet_unit",
-            "go vet ./... && go test ./...",
-            "go test ./...",
-        )
+        ("vet_unit", "go vet ./... && go test ./...", "go test ./...")
     } else if has_python {
-        (
-            vec!["src/**", "app/**", "tests/**"],
-            "unit_test",
-            "pytest",
-            "pytest",
-        )
+        ("unit_test", "pytest", "pytest")
     } else if has_node {
-        (
-            vec!["src/**", "packages/**"],
-            "lint_and_test",
-            "npm test",
-            "npm test",
-        )
+        ("lint_and_test", "npm test", "npm test")
     } else if has_make {
-        (vec!["src/**"], "make_test", "make test", "make test")
+        ("make_test", "make test", "make test")
     } else {
-        (vec!["src/**"], "smoke_check", "true", "true")
+        ("smoke_check", "true", "true")
     };
-
-    if backend_paths.is_empty() {
-        backend_paths.push("src/**");
-    }
 
     let has_frontend = has_web_dir || (has_node && (has_cargo || has_go || has_python));
     let spectl_profile = detect_spectl_profile(project_dir, config_path);
 
     DetectedStack {
-        backend_paths,
         has_frontend,
         feature_check_id,
         feature_check_cmd,
@@ -174,9 +145,6 @@ fn render_workflows(stack: &DetectedStack) -> WorkflowScaffold {
         let _ = writeln!(out, "    skills: [\"{path}\"]");
         if role == "backend" {
             let _ = writeln!(out, "    runtime: codex");
-            let _ = writeln!(out, "    writablePaths: {:?}", stack.backend_paths);
-        } else if role == "frontend" {
-            let _ = writeln!(out, "    writablePaths: [\"web/**\", \"frontend/**\"]");
         }
         skills.push((path, content));
     }

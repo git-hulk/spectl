@@ -1272,13 +1272,18 @@ async fn execute_design_stage(
     })?;
 
     let mut latest_plan: Option<CompiledFlowPlan> = None;
-    let implement_roles: Vec<&str> = input
+    let mut implement_roles = Vec::new();
+    let mut writable_paths = BTreeMap::new();
+    for role in input
         .workflow
         .stages
         .iter()
         .filter(|s| s.kind == StageKind::Implement)
-        .flat_map(|s| s.roles.iter().map(|r| r.name.as_str()))
-        .collect();
+        .flat_map(|s| &s.roles)
+    {
+        implement_roles.push(&role.name);
+        writable_paths.insert(&role.name, &role.spec.writable_paths);
+    }
     let review_roles: Vec<&str> = input
         .workflow
         .stages
@@ -1301,14 +1306,16 @@ async fn execute_design_stage(
         let ctx_json = env.context(serde_json::json!({
             "goal": env.goal,
             "implementRoles": implement_roles,
+            "writablePathsByRole": writable_paths,
+            "protectedPaths": env.manifest.protected_globs,
             "reviewRoles": review_roles,
             "knownSpecIds": env.known_spec_ids,
             "research": input.research_notes,
         }));
         let prompt = r#"Synthesize research in read-only mode. Emit a JSON object with apiVersion "spectl/v1alpha1", kind "FlowPlan", the original goal, design and a nonempty shards array.
 Include design.summary (string), design.contracts (string array) and optional design.assumptions (string array). Start design.summary with "I propose:" and a Markdown list of 1-3 short bullets describing the main decisions. Keep implementation details in the shards.
-Give each shard a unique id, title, role from implementRoles, nonempty ownedPaths within that role's writable paths, designNotes (one string) and acceptanceCriteria (nonempty string array).
-Use requires for prerequisite shard IDs. Keep ownedPaths disjoint per parallel wave and exclude protected files. Use only knownSpecIds for specIds. Omit reviewRoles unless selecting a subset of the supplied reviewers."#;
+Give each shard a unique id, title, role from implementRoles, nonempty ownedPaths within writablePathsByRole[role], designNotes (one string) and acceptanceCriteria (nonempty string array).
+Use requires for prerequisite shard IDs. Keep ownedPaths disjoint per parallel wave and exclude protectedPaths. The ** glob matches all repository paths. Use only knownSpecIds for specIds. Omit reviewRoles unless selecting a subset of the supplied reviewers."#;
         let req = AgentTurnRequest {
             stage_name: &input.stage.name,
             stage_kind: StageKind::Design,
@@ -1667,7 +1674,7 @@ async fn run_single_shard_loop(
         .research_notes
         .iter()
         .any(|note| note.output.regression_script.is_some());
-    let mut impl_prompt = "Implement the assigned shard inside the current isolated worktree, staying strictly within shard.ownedPaths ∩ role.writablePaths without touching protected files. Address any reworkFeedback. Emit JSON { \"summary\": string, \"assumptions\": string[], \"selfVerified\": boolean }. Start summary with \"I changed:\" and a Markdown list of 1-3 short bullets describing the changes and checks run. Put supporting evidence in a separate paragraph. Set selfVerified to true only after verifying the required behavior.".to_owned();
+    let mut impl_prompt = "Implement the assigned shard inside the current isolated worktree. Edit only paths matching both shard.ownedPaths and role.writablePaths. The ** glob matches all repository paths. Never edit files matching protectedPaths. Address any reworkFeedback. Emit JSON { \"summary\": string, \"assumptions\": string[], \"selfVerified\": boolean }. Start summary with \"I changed:\" and a Markdown list of 1-3 short bullets describing the changes and checks run. Put supporting evidence in a separate paragraph. Set selfVerified to true only after verifying the required behavior.".to_owned();
     if env.follow_up.is_some() {
         impl_prompt.push_str(" Continue the existing implementation in this worktree. Address the user's goal and followUp.comments within this shard. LEFT refers to baseSha and RIGHT to candidateSha. Preserve previous work and regression tests.");
     }
@@ -1699,6 +1706,12 @@ async fn run_single_shard_loop(
             "maxRounds": max_rounds,
             "design": ctx.plan_design,
             "shard": ctx.shard,
+            "role": { "name": impl_role.name, "writablePaths": impl_role.spec.writable_paths },
+            "protectedPaths": if ctx.shard.allow_protected {
+                env.manifest.workflows_rel_path.as_slice()
+            } else {
+                &env.manifest.protected_globs
+            },
             "research": ctx.research_notes,
             "reworkFeedback": rework_feedback,
         }));
@@ -2439,12 +2452,8 @@ fn synthesize_default_plan(goal: &str, stage: &CompiledStage) -> CompiledFlowPla
     let (id, role, owned_paths) = if stage.kind == StageKind::Review {
         ("branch", stage.name.clone(), Vec::new())
     } else {
-        let first_role = &stage.roles[0];
-        let mut paths = first_role.spec.writable_paths.clone();
-        if paths.is_empty() {
-            paths.push("**".to_string());
-        }
-        ("main", first_role.name.clone(), paths)
+        let role = &stage.roles[0];
+        ("main", role.name.clone(), role.spec.writable_paths.clone())
     };
     let title: String = goal.chars().take(72).collect();
 

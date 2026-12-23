@@ -653,6 +653,15 @@ fn compile_stage(
         }
     }
 
+    // Resolve the unrestricted default after stage overrides, for both agents and scope checks.
+    if kind == StageKind::Implement {
+        for role in &mut roles {
+            if role.spec.writable_paths.is_empty() {
+                role.spec.writable_paths.push("**".to_owned());
+            }
+        }
+    }
+
     Some(CompiledStage {
         name: stage_name.to_string(),
         kind,

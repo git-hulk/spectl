@@ -69,6 +69,8 @@ The workbench first checks saved projects for a matching GitHub `origin`. Both e
 
 Commit the code the agents need and review the roles, checks and per-role instructions in `.agents/skills/spectl-<role>/SKILL.md` before starting a task. For CLI use, run `spectl workflow init` in a checkout without a workflow file, then `spectl workflow run --goal "…"`.
 
+Generated roles can edit any files within their assigned shard except protected paths. Set `writablePaths` on an implementation role to restrict it further. Existing configurations keep their limits. To update an older, unmodified local template, review it first and run `spectl workflow init --force` only if you want to replace it.
+
 When the base commit has no workflow file, the runner accepts the unchanged output of `spectl workflow init` as local input. The generated files stay out of the task's changes. Commit customized workflows with their role skills before running them. CLI `--commit` and merging into the checked-out branch still require a clean checkout.
 
 The [workflow workbench](docs/design/workflow-web.md) shares local SQLite history with `spectl workflow run` and `spectl workflow status`. Web tasks retain the reviewed commit until you confirm a local fast-forward in **Changes**. CLI tasks keep their existing patch and `--commit` behavior.
