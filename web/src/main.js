@@ -12,7 +12,7 @@ import { graph, interval, timeline } from './graph.js'
 import { diagnostic, failureOutput, finalAnswer, findingDetails, liveOutput, replayTable, responseDetails, reviewFindings, roundFailures, verificationSummary } from './evidence.js'
 import { changedFiles, patchHtml, reviewFile } from './diff.js'
 import { commentList, editLine, feedbackRequest } from './feedback.js'
-import { addProjectForm, initialSelection, projectLabel, recentTasks } from './projects.js'
+import { addProjectForm, initialSelection, linkedTask, projectLabel, recentTasks, taskLink } from './projects.js'
 import { diffStat, plural, shortPath, signatures, trailers } from './signoff.js'
 import { inboxRow, searchTasks, taskFilters, taskTable, taskTitle } from './tasks.js'
 
@@ -984,12 +984,12 @@ function renderSidebar() {
 function projectTasks() {
   return project.runs.map((t) => ({ ...t, projectId: project.id }))
 }
-function overview(message = '') {
+function overview(message = '', missing = false) {
   document.title = project.name + ' · spectl'
   renderGithub()
   const errors = project.error ? [project.error] : workspace.errors
   $('#main').innerHTML = `
-    ${message ? `<div class="note good" role="status">${icon('ok')}${esc(message)}</div>` : ''}
+    ${message ? `<div class="note ${missing ? '' : 'good'}" role="status">${missing ? '' : icon('ok')}${esc(message)}</div>` : ''}
     <header class="subject"><h1 tabindex="-1">${esc(project.name)}</h1>
       <div class="actions">${button('remove-project', 'Remove project', '', 'link danger-link')}</div>
       <div class="meta"><code>${esc(project.path)}</code>${project.error ? '' : `<span>Branch <code>${esc(workspace.branch || 'none')}</code></span>`}</div></header>
@@ -1078,7 +1078,7 @@ function setTask(data) {
   if (!task.workflow.tabs.includes(tab)) tab = 'graph'
   renderSidebar()
 }
-async function selectTask(runId, id = project.id, message = '') {
+async function selectTask(runId, id = project.id, message = '', missing = false) {
   const version = ++epoch
   const next = projects.find((p) => p.id === id)
   if (!next) return
@@ -1096,10 +1096,9 @@ async function selectTask(runId, id = project.id, message = '') {
   project = next
   workspace = ws
   const focused = closePanels()
-  sessionStorage.setItem('spectl-project', id)
-  sessionStorage.setItem('spectl-run', runId || '')
+  history.replaceState(null, '', taskLink(id, runId))
   scrollTo(0, 0)
-  if (!data) overview(message)
+  if (!data) overview(message, missing)
   else {
     setTask(data)
     readGithub()
@@ -1129,8 +1128,16 @@ async function refresh(preferred, message, runId) {
       if (addPanel.hidden) showAdd(suggestedPath)
       return
     }
-    const initial = initialSelection(projects, result.currentId, sessionStorage.getItem('spectl-project'), sessionStorage.getItem('spectl-run'))
-    return selectTask(initial.runId, initial.id)
+    const link = project ? {} : linkedTask(location.search)
+    const { id, runId } = initialSelection(projects, result.currentId, link)
+    if (link.id && link.id !== id) return selectTask(null, id, 'The linked project is not in this workspace.', true)
+    try {
+      return await selectTask(runId, id)
+    } catch (e) {
+      // The link can point to a task older than the listed ones, so only a failed read proves it is gone.
+      if (e.status !== 409 || recentTasks(projects).some((r) => r.projectId === id && r.runId === runId)) throw e
+      return selectTask(null, id, 'The linked task is not in this project’s history.', true)
+    }
   }
   if (next.error !== project.error) return selectTask(null, next.id)
   const previous = task?.trace.followUp?.runId

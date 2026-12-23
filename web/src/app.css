@@ -151,6 +151,7 @@ nav{padding:20px 0 10px}
 .note.bad{background:var(--bad-bg)}
 .note.good{display:flex;gap:8px;align-items:center;margin:0 0 20px;background:var(--good-bg)}
 .note.good>svg{color:var(--good)}
+.note:has(+.subject){margin:0 0 20px}
 .note .btn{margin-top:12px}
 .diagnostic{padding:12px 16px;margin-top:14px;background:var(--bad-bg);overflow-wrap:anywhere}
 .diagnostic .group{gap:2px 14px;color:var(--muted)}

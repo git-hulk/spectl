@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { folderRows, initialSelection, projectLabel, recentTasks } from '../src/projects.js'
+import { folderRows, initialSelection, linkedTask, projectLabel, recentTasks, taskLink } from '../src/projects.js'
 import { githubLink, suggestWorkflow } from '../src/github.js'
 import { interval } from '../src/graph.js'
 import { canDeleteTask, current, firstView, isBugFix, makeLanes, state, workflowType } from '../src/lanes.js'
@@ -298,9 +298,20 @@ test('task selection and recent history distinguish checkouts even with identica
   assert.deepEqual(recentTasks(projects).map((r) => r.projectId), ['two', 'one'])
   assert.deepEqual(initialSelection(projects), { id: 'two', runId: 'same' })
   assert.deepEqual(initialSelection(projects, 'two'), { id: 'two', runId: 'same' })
-  assert.deepEqual(initialSelection(projects, 'one', 'two', 'same'), { id: 'two', runId: 'same' })
   assert.deepEqual(initialSelection([{ ...one, error: 'Unavailable' }, two], 'one'), { id: 'two', runId: 'same' })
   assert.deepEqual(initialSelection([{ ...one, runs: [] }, two], 'one'), { id: 'one', runId: undefined })
+})
+
+test('a copied link reopens its task, even one older than the listed tasks', () => {
+  const projects = [
+    { id: 'one', runs: [{ runId: 'wf-1', startedAt: '2026-06-01T14:00:00Z' }] },
+    { id: 'two', runs: [{ runId: 'wf-1', startedAt: '2026-06-01T15:00:00Z' }] },
+  ]
+  const open = (search) => initialSelection(projects, 'one', linkedTask(search))
+  for (const runId of ['wf-1', 'wf-0']) assert.deepEqual(open(taskLink('two', runId)), { id: 'two', runId })
+  assert.deepEqual(open(taskLink('two')), { id: 'two', runId: null })
+  assert.deepEqual(open(taskLink('gone', 'wf-1')), { id: 'one', runId: 'wf-1' })
+  assert.equal(linkedTask('?project=one&run=../workspace').runId, null)
 })
 
 test('the failed replay identifies the round, phase and compiler error ahead of hints and log noise', () => {

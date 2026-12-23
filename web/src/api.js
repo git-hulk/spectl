@@ -1,12 +1,10 @@
-const token = location.hash.slice(1) || sessionStorage.getItem('spectl-token')
-if (location.hash) {
-  if (token !== sessionStorage.getItem('spectl-token')) {
-    sessionStorage.removeItem('spectl-project')
-    sessionStorage.removeItem('spectl-run')
-  }
-  sessionStorage.setItem('spectl-token', token)
-  history.replaceState(null, '', location.pathname)
+// Shared by the tabs of this origin, so a copied task link works without carrying the token.
+if (/^#[0-9a-f]{64}$/.test(location.hash)) {
+  localStorage.setItem('spectl-token', location.hash.slice(1))
+  history.replaceState(null, '', location.pathname + location.search)
 }
+const token = localStorage.getItem('spectl-token')
+
 export async function api(path, body, key) {
   const headers = { Authorization: 'Bearer ' + token }
   if (body) {

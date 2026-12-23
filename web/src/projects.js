@@ -6,12 +6,22 @@ export function recentTasks(projects) {
     .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))
 }
 
-export function initialSelection(projects, currentId, savedId, savedRun) {
+export function taskLink(id, runId) {
+  return '?' + new URLSearchParams({ project: id, ...(runId && { run: runId }) })
+}
+
+export function linkedTask(search) {
+  const params = new URLSearchParams(search)
+  const run = params.get('run')
+  return { id: params.get('project'), runId: /^[\w-]+$/.test(run) ? run : null }
+}
+
+export function initialSelection(projects, currentId, link) {
+  if (projects.some((p) => p.id === link?.id)) return link
   const available = projects.filter((p) => !p.error)
-  const preferred = available.find((p) => p.id === savedId) || available.find((p) => p.id === currentId)
+  const preferred = available.find((p) => p.id === currentId)
   const tasks = recentTasks(preferred ? [preferred] : available)
-  const run = tasks.find((r) => r.projectId === savedId && r.runId === savedRun)
-    || tasks.find(pending) || tasks.find(running) || tasks[0]
+  const run = tasks.find(pending) || tasks.find(running) || tasks[0]
   return { id: run?.projectId || preferred?.id || available[0]?.id || projects[0]?.id, runId: run?.runId }
 }
 
