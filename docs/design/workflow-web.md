@@ -84,7 +84,7 @@ The GitHub title becomes the task name in history and `status.goal`. The workben
 
 Use **Check directory** to preview a missing workflow file before initializing it again. Stop and merge each require confirmation. In narrow windows stack the trailers, file list and review notes and keep wide graphs and code independently scrollable.
 
-Before starting any agents, the CLI and Web runner compare the in-repository workflow file with the copy in the isolated worktree. If the base commit has no workflow file and the local bytes match what `spectl workflow init` generates for the project, use the local configuration and require its path to remain absent in all isolated worktrees. For other missing or mismatched files, report the file, base commit and how to resolve the mismatch. If a check fails during execution, show the failed shard and the reason in Graph, Timeline and Review.
+Before starting any agents, the CLI and Web runner compare the in-repository workflow file with the copy in the isolated worktree. If the base commit has no workflow file, use the local one, or the defaults that `spectl workflow init` would generate when there is no `workflows.yaml` either. In both cases require the path to remain absent in all isolated worktrees. If the base commit has a workflow file and the local copy differs or was deleted, report the file, base commit and how to resolve the mismatch. If a check fails during execution, show the failed shard and the reason in Graph, Timeline and Review.
 
 ### Node status and runtime
 

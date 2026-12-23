@@ -4,7 +4,7 @@ use crate::tasks::{Task, TaskDb};
 use crate::verify::{RegressionChecks, ReplayResults, run_verify_with_replay};
 use crate::{
     BaselineManifest, StageKind, VerifyOutcome, VerifyRequest, VerifyTarget, WorkflowRunState,
-    WorktreeSandbox, compile_workflows, expand_shard_env, lease_ports,
+    WorktreeSandbox, expand_shard_env, lease_ports, load_workflows,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -386,7 +386,7 @@ async fn replay_and_verify(
                 .join(" ")
         )
     };
-    let compiled = compile_workflows(workflows).map_err(diagnostics)?;
+    let compiled = load_workflows(workflows, config).map_err(diagnostics)?;
     let stage = compiled
         .workflows
         .get(&task.status.workflow_type)

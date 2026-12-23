@@ -71,6 +71,20 @@ fn init_version_a37_no_match_and_a44_offline_validate() {
 }
 
 #[test]
+fn workflow_defaults_apply_only_to_the_standard_file_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let list = run_spectl(&["workflow", "list"], &[], tmp.path());
+    assert_eq!(list.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&list.stdout).contains("feature [default]"));
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+    for path in ["workflow.yaml", "missing/workflows.yaml"] {
+        let mistyped = run_spectl(&["workflow", "--workflows", path, "list"], &[], tmp.path());
+        assert_eq!(mistyped.status.code(), Some(2), "{path}");
+    }
+}
+
+#[test]
 fn workflow_init_binds_each_role_to_its_own_project_skill() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("project");

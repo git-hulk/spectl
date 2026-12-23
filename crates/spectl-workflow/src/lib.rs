@@ -18,7 +18,7 @@ pub mod status;
 pub mod tasks;
 pub mod verify;
 
-pub use compiler::compile_workflows;
+pub use compiler::{compile_workflows, load_workflows};
 pub use error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
 pub use guardrail::{
     BaselineManifest, compute_worktree_state_hash, verify_readonly_unchanged, verify_write_scope,

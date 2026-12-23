@@ -760,7 +760,7 @@ async function newTask(retry, id = project?.error ? null : project?.id, text = '
       goal.placeholder = link ? 'Add any requirements or constraints' : 'Paste a GitHub Issue or PR URL'
       submit.textContent = link?.pr ? 'Start review' : 'Start task'
       if (!link && ws?.errors.length) {
-        info.innerHTML = `<p class="bad">${esc(ws.errors.join('\n'))}</p><p>Check the branch and configuration. Use Add project to initialize missing workflows.</p>${button('recheck-' + id, 'Recheck', '', 'link')}`
+        info.innerHTML = `<p class="bad">${esc(ws.errors.join('\n'))}</p><p>Check the branch and <code>workflows.yaml</code>.</p>${button('recheck-' + id, 'Recheck', '', 'link')}`
       } else if (checkout) {
         info.innerHTML += `<p role="status">${icon('spinner')} ${checkout.needsClone ? 'Cloning repository…' : 'Preparing project…'}</p>`
       } else if (!link) {

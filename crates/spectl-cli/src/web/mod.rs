@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use spectl_core::evidence::mask_secrets_and_controls;
 use spectl_workflow::{
-    WorkflowStatus, compile_workflows, delivery, github,
+    WorkflowStatus, delivery, github, load_workflows,
     orchestrator::{Launch, project_secrets, start_web_run},
     pull_request,
     tasks::TaskDb,
@@ -205,7 +205,7 @@ async fn workspace(Extension(app): Extension<App>) -> Api {
             .into_iter()
             .collect();
         let mut errors = vec![];
-        let (workflows, digest) = match compile_workflows(&app.workflows) {
+        let (workflows, digest) = match load_workflows(&app.workflows, Some(&app.config)) {
             Ok(compiled) => (
                 serde_json::to_value(workflow_items(&compiled))?,
                 Some(compiled.digest),

@@ -1,6 +1,6 @@
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
 use crate::glob::path_matches_any;
-use crate::init::scaffold_workflows_yaml;
+use crate::init::{default_workflows, parent_dir};
 use crate::sandbox::run_git;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -66,15 +66,23 @@ impl BaselineManifest {
         };
 
         let wf_display = workflows_path.to_string_lossy();
-        let wf_bytes =
-            read_bounded_file(workflows_path, &wf_display, MAX_DOCUMENT_BYTES).map_err(|d| {
-                vec![WorkflowDiagnostic::new(
-                    WorkflowDiagnosticCode::ParseError,
-                    d.message,
-                )]
-            })?;
+        let wf_bytes = match default_workflows(workflows_path, config_path) {
+            Some(defaults) => defaults.yaml.into_bytes(),
+            None => {
+                read_bounded_file(workflows_path, &wf_display, MAX_DOCUMENT_BYTES).map_err(|d| {
+                    vec![WorkflowDiagnostic::new(
+                        WorkflowDiagnosticCode::ParseError,
+                        d.message,
+                    )]
+                })?
+            }
+        };
         let workflows_sha256 = sha256_prefixed(&wf_bytes);
         let workflows_rel_path = fs::canonicalize(workflows_path)
+            .or_else(|_| {
+                let name = workflows_path.file_name().unwrap_or_default();
+                fs::canonicalize(parent_dir(workflows_path)).map(|dir| dir.join(name))
+            })
             .ok()
             .and_then(|p| relative_to_root(&canon_repo, &p));
 
@@ -137,16 +145,15 @@ impl BaselineManifest {
         let mut protected_files =
             snapshot_protected_files(&canon_repo, &protected_globs).map_err(|d| vec![d])?;
         if let Some(path) = &workflows_rel_path {
-            // A fresh scaffold is local input. Protect its absence in every worktree
-            // so it cannot become part of a shard commit or the delivered patch.
-            if wf_bytes == scaffold_workflows_yaml(&canon_repo, config_path).as_bytes()
-                && run_git(
-                    &canon_repo,
-                    &["--literal-pathspecs", "ls-tree", &base_git_sha, "--", path],
-                    "check the workflow file in the base commit",
-                )
-                .map_err(|d| vec![d])?
-                .is_empty()
+            // A workflow file outside the base commit is local input. Protect its absence in every
+            // worktree so it cannot become part of a shard commit or the delivered patch.
+            if run_git(
+                &canon_repo,
+                &["--literal-pathspecs", "ls-tree", &base_git_sha, "--", path],
+                "check the workflow file in the base commit",
+            )
+            .map_err(|d| vec![d])?
+            .is_empty()
             {
                 protected_files.remove(path);
             } else {

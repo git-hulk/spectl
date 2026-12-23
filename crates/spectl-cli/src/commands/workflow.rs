@@ -12,8 +12,8 @@ use spectl_core::evidence::mask_secrets_and_controls;
 use spectl_core::loader::resolve_contained_path;
 use spectl_workflow::init::scaffold_workflows;
 use spectl_workflow::{
-    StageKind, WorkflowDiagnostic, WorkflowRunOptions, WorkflowStatus, compile_workflows, github,
-    inspect_runtimes, load_workflow_status, run_workflow,
+    StageKind, WorkflowDiagnostic, WorkflowRunOptions, WorkflowStatus, github, inspect_runtimes,
+    load_workflow_status, load_workflows, run_workflow,
 };
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -41,7 +41,9 @@ pub async fn execute_workflow(config_path: &Path, args: WorkflowArgs) -> i32 {
         WorkflowCommands::Init { force } => {
             execute_workflow_init(&args.workflows, config_path, force)
         }
-        WorkflowCommands::List { format } => execute_workflow_list(&args.workflows, format),
+        WorkflowCommands::List { format } => {
+            execute_workflow_list(&args.workflows, config_path, format)
+        }
         WorkflowCommands::Run(run_args) => {
             execute_workflow_run(&args.workflows, config_path, run_args).await
         }
@@ -241,8 +243,12 @@ pub(crate) fn workflow_items(
         .collect()
 }
 
-fn execute_workflow_list(workflows_path: &Path, format: TextOrJsonFormat) -> i32 {
-    let compiled = match compile_workflows(workflows_path) {
+fn execute_workflow_list(
+    workflows_path: &Path,
+    config_path: &Path,
+    format: TextOrJsonFormat,
+) -> i32 {
+    let compiled = match load_workflows(workflows_path, Some(config_path)) {
         Ok(c) => c,
         Err(diags) => {
             print_workflow_diagnostics_stderr(&diags);

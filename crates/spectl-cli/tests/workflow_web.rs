@@ -370,6 +370,8 @@ async fn projects_preview_initialize_restore_and_remove() {
     fs::remove_file(root.join("workflows.yaml")).unwrap();
     let server = Server::new(&outside);
     assert_eq!(server.get("projects").await["projects"][0]["id"], id);
+    let workspace = server.get(&format!("projects/{id}/workspace")).await;
+    assert_eq!(workspace["workflows"].as_array().unwrap().len(), 3);
     assert!(!root.join("workflows.yaml").exists());
     drop(server);
     let moved = temp.path().join("moved");
@@ -2469,7 +2471,29 @@ async fn read_only_status_then_import_legacy_history_once() {
 }
 
 #[test]
-fn freshly_initialized_workflow_runs_without_committing_the_scaffold() {
+fn uncommitted_workflows_run_as_local_input() {
+    runs_without_a_committed_workflow(json!(["**"]), |root| {
+        assert!(cli(root).arg("init").output().unwrap().status.success());
+    });
+    runs_without_a_committed_workflow(json!(["storage/**"]), |root| {
+        assert!(cli(root).arg("init").output().unwrap().status.success());
+        let path = root.join("workflows.yaml");
+        let config = fs::read_to_string(&path).unwrap();
+        let limited = config.replace(
+            "    runtime: codex\n",
+            "    runtime: codex\n    writablePaths: [\"storage/**\"]\n",
+        );
+        assert_ne!(config, limited);
+        fs::write(path, limited).unwrap();
+    });
+}
+
+#[test]
+fn a_project_without_workflows_runs_the_defaults() {
+    runs_without_a_committed_workflow(json!(["**"]), |_| {});
+}
+
+fn runs_without_a_committed_workflow(writable: Value, prepare: impl Fn(&Path)) {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::tempdir().unwrap();
@@ -2480,7 +2504,7 @@ fn freshly_initialized_workflow_runs_without_committing_the_scaffold() {
     git(root, &["add", "."]);
     git(root, &["commit", "-m", "initial"]);
     let base = git(root, &["rev-parse", "HEAD"]);
-    assert!(cli(root).arg("init").output().unwrap().status.success());
+    prepare(root);
     let untracked = git(root, &["ls-files", "--others"]);
 
     for name in ["claude", "codex", "go"] {
@@ -2521,10 +2545,10 @@ esac
     };
     assert_eq!(
         context("claude")["writablePathsByRole"]["backend"],
-        json!(["**"])
+        writable
     );
     let coder = context("codex");
-    assert_eq!(coder["role"]["writablePaths"], json!(["**"]));
+    assert_eq!(coder["role"]["writablePaths"], writable);
     assert_eq!(coder["shard"]["ownedPaths"], json!(["storage/kafka/**"]));
     assert_eq!(coder["protectedPaths"], json!(["workflows.yaml"]));
     assert_eq!(
@@ -2540,15 +2564,12 @@ esac
 fn workflow_must_match_the_base_before_agents_start() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
-    let local = format!("{WORKFLOW}\n# local edit\n");
-    fs::write(root.join("workflows.yaml"), &local).unwrap();
-    for expected in ["differs", "missing"] {
-        if expected == "missing" {
-            git(root, &["rm", "--cached", "--", "workflows.yaml"]);
-            git(
-                root,
-                &["commit", "-m", "Remove workflow from test baseline"],
-            );
+    let path = root.join("workflows.yaml");
+    let edited = format!("{WORKFLOW}\n# local edit\n");
+    for local in [Some(edited), None] {
+        match &local {
+            Some(text) => fs::write(&path, text).unwrap(),
+            None => fs::remove_file(&path).unwrap(),
         }
         let output = cli(root)
             .args([
@@ -2578,13 +2599,10 @@ fn workflow_must_match_the_base_before_agents_start() {
         assert_eq!(error["file"], "workflows.yaml");
         let message = error["message"].as_str().unwrap();
         assert!(
-            message.contains(expected) && message.contains("base commit"),
+            message.contains("differs") && message.contains("base commit"),
             "{message}"
         );
-        assert_eq!(
-            fs::read_to_string(root.join("workflows.yaml")).unwrap(),
-            local
-        );
+        assert_eq!(fs::read_to_string(&path).ok(), local);
     }
 }
 

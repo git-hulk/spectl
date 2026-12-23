@@ -1,4 +1,5 @@
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
+use crate::init::{default_workflows, is_missing, parent_dir};
 use crate::model::{
     CompiledStage, CompiledWorkflow, CompiledWorkflows, ExecutionMode, RoleSpec, RuntimeKind,
     StageKind, StageRoleBinding, WorkflowDefaults,
@@ -51,14 +52,45 @@ pub fn compile_workflows(path: &Path) -> Result<CompiledWorkflows, Vec<WorkflowD
         ]
     })?;
 
+    compile_bytes(path, &bytes)
+}
+
+/// Like [`compile_workflows`], but a project without a `workflows.yaml` gets the defaults
+/// that `spectl workflow init` would create, without writing any files.
+pub fn load_workflows(
+    path: &Path,
+    config: Option<&Path>,
+) -> Result<CompiledWorkflows, Vec<WorkflowDiagnostic>> {
+    let Some(defaults) = default_workflows(path, config) else {
+        return compile_workflows(path);
+    };
+    let mut compiled = compile_bytes(path, defaults.yaml.as_bytes())?;
+    let roles = compiled
+        .workflows
+        .values_mut()
+        .flat_map(|w| &mut w.stages)
+        .flat_map(|s| &mut s.roles);
+    for role in roles {
+        for (skill, content) in &defaults.skills {
+            if role.spec.skills.contains(skill) && is_missing(&parent_dir(path).join(skill)) {
+                role.spec.skills.retain(|s| s != skill);
+                role.spec.instructions = Some((*content).to_owned());
+            }
+        }
+    }
+    Ok(compiled)
+}
+
+fn compile_bytes(path: &Path, bytes: &[u8]) -> Result<CompiledWorkflows, Vec<WorkflowDiagnostic>> {
+    let display_file = path.to_string_lossy();
     let is_json = path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext == "json");
     let parsed = if is_json {
-        parse_json_strict(&bytes, MAX_DOCUMENT_BYTES, MAX_NESTING_DEPTH)
+        parse_json_strict(bytes, MAX_DOCUMENT_BYTES, MAX_NESTING_DEPTH)
     } else {
-        parse_yaml_strict(&bytes, MAX_DOCUMENT_BYTES, MAX_NESTING_DEPTH)
+        parse_yaml_strict(bytes, MAX_DOCUMENT_BYTES, MAX_NESTING_DEPTH)
     };
     let val = parsed.map_err(|pe| {
         vec![
@@ -68,7 +100,7 @@ pub fn compile_workflows(path: &Path) -> Result<CompiledWorkflows, Vec<WorkflowD
         ]
     })?;
 
-    compile_workflows_document(&val, &display_file, &bytes)
+    compile_workflows_document(&val, &display_file, bytes)
 }
 
 pub(crate) fn compile_workflows_document(

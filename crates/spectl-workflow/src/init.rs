@@ -1,6 +1,8 @@
 use spectl_core::compiler::compile_project_config;
 use spectl_core::loader::load_document_file;
 use std::fmt::Write as _;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 struct DetectedStack {
@@ -25,6 +27,24 @@ pub fn scaffold_workflows_yaml(project_dir: &Path, config_path: Option<&Path>) -
 pub fn scaffold_workflows(project_dir: &Path, config_path: Option<&Path>) -> WorkflowScaffold {
     let stack = detect_stack(project_dir, config_path);
     render_workflows(&stack)
+}
+
+/// The defaults for a project directory without a `workflows.yaml`.
+/// A missing file under any other name is a mistyped path, not a request for defaults.
+pub(crate) fn default_workflows(path: &Path, config: Option<&Path>) -> Option<WorkflowScaffold> {
+    let dir = parent_dir(path);
+    (path.file_name()? == "workflows.yaml" && dir.is_dir() && is_missing(path))
+        .then(|| scaffold_workflows(dir, config))
+}
+
+pub(crate) fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+pub(crate) fn is_missing(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
 fn detect_stack(project_dir: &Path, config_path: Option<&Path>) -> DetectedStack {

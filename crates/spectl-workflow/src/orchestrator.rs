@@ -1,4 +1,4 @@
-use crate::compiler::compile_workflows;
+use crate::compiler::load_workflows;
 use crate::delivery;
 use crate::error::{WorkflowDiagnostic, WorkflowDiagnosticCode};
 use crate::github::{self, Source};
@@ -267,7 +267,7 @@ pub async fn start_web_run(
         .transpose()?;
     let linked = launch.source.is_some() || github::is_reference(goal);
     let github = if follow_up.is_none() && linked {
-        let compiled = compile_workflows(&workflows_path)
+        let compiled = load_workflows(&workflows_path, Some(&config_path))
             .map_err(|_| anyhow::anyhow!("Cannot load workflows. Reopen the task dialog."))?;
         let workflow = compiled
             .workflows
@@ -321,7 +321,7 @@ async fn reserve_cli(opts: &mut WorkflowRunOptions) -> AnyResult<Reservation> {
     let Some((_, kind, _)) = github::parse_url(&opts.goal) else {
         return reserve(opts, None, None, None);
     };
-    let Ok(compiled) = compile_workflows(&opts.workflows_path) else {
+    let Ok(compiled) = load_workflows(&opts.workflows_path, Some(&opts.config_path)) else {
         // Let execute report configuration diagnostics in the normal status format.
         return reserve(opts, None, None, None);
     };
@@ -431,7 +431,7 @@ async fn execute(
     let run_id = owner.id.clone();
     let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
-    let compiled_wfs = match compile_workflows(&opts.workflows_path) {
+    let compiled_wfs = match load_workflows(&opts.workflows_path, Some(&opts.config_path)) {
         Ok(c) => c,
         Err(diags) => {
             return preflight_failed_status(
