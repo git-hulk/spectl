@@ -297,7 +297,8 @@ pub(crate) fn authenticated_git() -> Command {
             "-c",
             "credential.helper=",
             "-c",
-            "credential.https://github.com.helper=!gh auth git-credential",
+            // gh refuses a request for any username other than its own login, and PR fetches use a placeholder.
+            "credential.https://github.com.helper=!sed '/^username=/d' | gh auth git-credential",
         ]);
     git
 }
@@ -454,4 +455,46 @@ async fn lookup(
         }
     }
     Ok((source, details))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn git_signs_in_with_the_gh_account_despite_the_placeholder_username() {
+        let temp = tempfile::tempdir().unwrap();
+        let gh = temp.path().join("gh");
+        // Like gh with a stored login, reject every other username.
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+            test "$*" = "auth git-credential get" || exit 1
+            user=$(sed -n 's/^username=//p')
+            test "${user:-mona}" = mona || exit 1
+            printf 'protocol=https\nhost=github.com\nusername=mona\npassword=placeholder\n'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let output = run(
+            authenticated_git()
+                .env("PATH", format!("{}:{path}", temp.path().display()))
+                .env("GIT_ASKPASS", "false")
+                .args(["credential", "fill"]),
+            temp.path(),
+            &AtomicBool::new(false),
+            Some(b"protocol=https\nhost=github.com\nusername=x-access-token\n\n"),
+            "no credential",
+        )
+        .await
+        .unwrap();
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("username=mona\n")
+        );
+    }
 }
