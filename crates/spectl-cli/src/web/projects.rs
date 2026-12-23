@@ -11,10 +11,11 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use spectl_core::{compiler::sha256_prefixed, loader::load_document_file};
+use spectl_core::loader::load_document_file;
 use spectl_workflow::{
     compile_workflows, data_dir, delivery, github,
     orchestrator::project_secrets,
+    short_id,
     tasks::{TaskDb, database_path},
     workflow_cache_root,
 };
@@ -57,9 +58,7 @@ fn git_root(dir: &Path) -> Result<PathBuf> {
 }
 
 fn project_id(root: &Path) -> String {
-    sha256_prefixed(root.to_string_lossy().as_bytes())
-        .trim_start_matches("sha256:")
-        .to_owned()
+    short_id(&root.to_string_lossy())
 }
 
 impl Workspace {

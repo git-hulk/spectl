@@ -15,6 +15,7 @@ use crate::verify::{
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use spectl_core::compiler::sha256_prefixed;
 use spectl_core::evidence::mask_secrets_and_controls;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -154,7 +155,16 @@ pub(crate) fn next_workflow_run_id() -> String {
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     let ts = Utc::now().timestamp_millis();
     let pid = std::process::id();
-    format!("wf-{ts}-{pid}-{seq}")
+    short_id(&format!("{ts}-{pid}-{seq}"))
+}
+
+/// Project and run IDs share this format to keep links short.
+pub fn short_id(text: &str) -> String {
+    sha256_prefixed(text.as_bytes())
+        .trim_start_matches("sha256:")
+        .chars()
+        .take(16)
+        .collect()
 }
 
 #[derive(Default, Serialize, Deserialize)]

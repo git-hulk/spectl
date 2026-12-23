@@ -418,6 +418,7 @@ async fn projects_load_existing_workflows_and_isolate_runs() {
     let launch = json!({"branch":"main","baseSha":ws["baseSha"],"workflow":"feature","goal":"Update data","workflowDigest":ws["workflowDigest"]});
     let run = server.post(&format!("projects/{id}/runs"), &launch).await;
     let run_id = run["runId"].as_str().unwrap();
+    assert_eq!([id.len(), run_id.len()], [16, 16]);
     let detail = format!("projects/{id}/runs/{run_id}");
     tokio::time::timeout(Duration::from_secs(30), async {
         while server.get(&detail).await["status"]["state"] == "RUNNING" {

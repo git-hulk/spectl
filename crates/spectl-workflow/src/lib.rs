@@ -39,6 +39,6 @@ pub use runtime::{
 pub use sandbox::{PortLease, WorktreeSandbox, expand_shard_env, lease_ports, workflow_cache_root};
 pub use status::{
     ItemState, RoleProgress, RoundRecord, ShardProgress, StageProgress, VerifySummary,
-    WorkflowRunState, WorkflowStatus, load_workflow_status,
+    WorkflowRunState, WorkflowStatus, load_workflow_status, short_id,
 };
 pub use verify::{VerifyOutcome, VerifyRequest, VerifyTarget, run_verify_stage};
