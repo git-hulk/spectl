@@ -1180,12 +1180,13 @@ async fn fixes_requires_reproduction_before_research_and_implementation() {
     }
 }
 
-fn run_go_fix(name: &str) -> Value {
+fn run_go_fix(name: &str, stage: &str, check: &str) -> Value {
     let temp = tempfile::tempdir().unwrap();
     let root = &init_repo(&temp);
+    fs::write(root.join("go.mod"), "module example.org/service\n").unwrap();
     // Simulate go test -v so the CLI suite needs no Go installation.
     let command = format!(
-        "test -s src/manager_test.go; if grep -qx fixed src/data; then echo PASS {name}; else echo FAIL {name}; exit 1; fi"
+        "{check}; if grep -qx fixed src/data; then echo PASS {name}; else echo FAIL {name}; exit 1; fi"
     );
     let report = json!({"summary":"Fixed data","assumptions":[],"selfVerified":true,
         "regressionTests":[{"file":"src/manager_test.go","name":name,"command":command,
@@ -1203,6 +1204,7 @@ func TestHandler(t *testing.T) {{
 GO
         git add src/manager_test.go
         echo fixed > src/data
+        {stage}
         echo '{report}'
     "#
     );
@@ -1227,13 +1229,24 @@ GO
 
 #[test]
 fn fixes_recognizes_table_driven_go_subtests() {
-    let status = run_go_fix("TestHandler/single");
+    let status = run_go_fix("TestHandler/single", "", "test -s src/manager_test.go");
     assert_eq!(status["state"], "PASSED", "{status}");
 
     for name in ["TestOther/single", "TestHandler/sing"] {
-        let status = run_go_fix(name);
+        let status = run_go_fix(name, "", "true");
         assert_eq!(status["state"], "FAST_FAIL", "{status}");
     }
+}
+
+#[test]
+fn fixes_replays_staged_go_test_dependencies() {
+    // Even accidentally staging the fix must leave the original behavior in the baseline.
+    let status = run_go_fix(
+        "TestHandler",
+        "echo require example.org/kfake v1.0.0 >> go.mod; echo checksum > go.sum; git add go.mod go.sum src/data",
+        "grep -q kfake go.mod && grep -qx checksum go.sum || exit 2",
+    );
+    assert_eq!(status["state"], "PASSED", "{status}");
 }
 
 #[tokio::test]

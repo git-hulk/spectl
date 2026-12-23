@@ -364,6 +364,23 @@ fn regression_baseline(
     let baseline =
         WorktreeSandbox::create_at(req.worktree_root, &next_workflow_run_id(), req.base_git_sha)
             .map_err(error)?;
+
+    let mut paths = BTreeSet::new();
+    for test in tests {
+        let path = Path::new(&test.file);
+        paths.insert(path.to_owned());
+        // A Go test can introduce dependencies in its enclosing module.
+        if test.file.ends_with("_test.go")
+            && let Some(dir) = path
+                .ancestors()
+                .skip(1)
+                .find(|dir| req.worktree_root.join(dir).join("go.mod").is_file())
+        {
+            paths.insert(dir.join("go.mod"));
+            paths.insert(dir.join("go.sum"));
+        }
+    }
+
     // The index holds the test-only snapshot, even when the fix edits the same file.
     let patch = std::process::Command::new("git")
         .args([
@@ -380,7 +397,7 @@ fn regression_baseline(
             req.base_git_sha,
             "--",
         ])
-        .args(tests.iter().map(|t| &t.file))
+        .args(paths)
         .current_dir(req.worktree_root)
         .output()
         .map_err(|e| error(diagnostic(e)))?;
