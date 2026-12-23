@@ -32,8 +32,8 @@ export function sourceLink(link) {
 }
 
 export function referenceToggle(link, open) {
-  return `<span class="reference-toggle">${button('github', name(link), link.pr ? 'pr' : 'issue', 'github-link link', `aria-expanded="${open}" aria-controls="github-panel"`)}
-    <a class="github-link" href="${esc(link.url)}" target="_blank" rel="noreferrer" aria-label="Open on GitHub" title="Open on GitHub">${icon('external')}</a></span>`
+  return `${sourceLink(link)}
+    ${button('github', 'Description and comments', '', 'link', `aria-expanded="${open}" aria-controls="github-panel"`)}`
 }
 
 export function referenceDetails(link, item) {

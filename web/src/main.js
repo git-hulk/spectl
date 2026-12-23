@@ -16,6 +16,8 @@ import { addProjectForm, initialSelection, linkedTask, projectLabel, recentTasks
 import { diffStat, plural, shortPath, signatures, trailers } from './signoff.js'
 import { inboxRow, searchTasks, taskFilters, taskTable, taskTitle } from './tasks.js'
 
+// The GitHub panel covers part of the task in a narrower window.
+const besideTask = matchMedia('(min-width:1400px)')
 let projects = [],
   project,
   suggestedPath,
@@ -30,7 +32,7 @@ let projects = [],
   diffError = '',
   updated,
   signing,
-  github = { open: false },
+  github = { open: besideTask.matches && !localStorage.getItem('spectl-github-closed') },
   epoch = 0
 const projectApi = (id, path, ...args) => requestApi('projects/' + id + '/' + path, ...args)
 const api = (...args) => projectApi(project.id, ...args)
@@ -1268,6 +1270,10 @@ async function act(action, control) {
     if (diff === previous && tab === 'changes') popup('Changes since previous task', `<div class="patch">${patchHtml(patch)}</div>`)
   } else if (action === 'github') {
     github = { open: !github.open }
+    if (besideTask.matches) {
+      if (github.open) localStorage.removeItem('spectl-github-closed')
+      else localStorage.setItem('spectl-github-closed', 'true')
+    }
     readGithub()
     render()
     if (!github.open) $('#main [data-action=github]').focus({ preventScroll: true })

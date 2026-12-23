@@ -358,7 +358,7 @@ The task list reads like a mailbox.
 - **State:** Gray by default. Ink with a gray underline on hover. Ink with a 2px ink underline when selected.
 
 ### GitHub Panel
-The linked issue or PR, opened from its name in the metadata line.
+The linked issue or PR, beside the task. It starts open from 1400px and stays closed once dismissed. **Description and comments** in the metadata line opens and closes it, next to a link to GitHub.
 - **Shape:** White and full height at the right edge, between 320px and 440px wide, behind a 1px gray rule. It scrolls on its own. Below 1400px it covers the page and the rule turns ink.
 - **Content:** A header like a dialog's, one gray line of facts, one line saying which version this is, then the description.
 - **Edited on GitHub:** A soft gray note with a link that switches between the two versions.
