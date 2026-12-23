@@ -63,13 +63,12 @@ struct SharedRunEnv {
 
 impl SharedRunEnv {
     fn context(&self, mut value: serde_json::Value) -> serde_json::Value {
+        value["goal"] = self.goal.as_str().into();
         if let Some(item) = &self.github {
-            value["goal"] = self.goal.as_str().into();
             value["github"] =
                 serde_json::json!({"source":item.source, "body":item.details["body"]});
         }
         if let Some(feedback) = &self.follow_up {
-            value["goal"] = self.goal.as_str().into();
             value["followUp"] = feedback.clone();
         }
         value
@@ -1035,7 +1034,7 @@ async fn execute_research_stage(
         )
     })?;
 
-    let mut ctx_json = env.context(serde_json::json!({ "goal": env.goal }));
+    let mut ctx_json = env.context(serde_json::json!({}));
     let upstream: Vec<_> = research_notes
         .iter()
         .filter(|note| stage.requires.contains(&note.stage))
@@ -1304,7 +1303,6 @@ async fn execute_design_stage(
             },
         );
         let ctx_json = env.context(serde_json::json!({
-            "goal": env.goal,
             "implementRoles": implement_roles,
             "writablePathsByRole": writable_paths,
             "protectedPaths": env.manifest.protected_globs,
@@ -1708,7 +1706,7 @@ async fn run_single_shard_loop(
         .research_notes
         .iter()
         .any(|note| note.output.regression_script.is_some());
-    let mut impl_prompt = "Implement the assigned shard inside the current isolated worktree. Edit only paths matching both shard.ownedPaths and role.writablePaths. The ** glob matches all repository paths. Never edit files matching protectedPaths. Address any reworkFeedback. Emit JSON { \"summary\": string, \"assumptions\": string[], \"selfVerified\": boolean }. Start summary with \"I changed:\" and a Markdown list of 1-3 short bullets describing the changes and checks run. Put supporting evidence in a separate paragraph. Set selfVerified to true only after verifying the required behavior.".to_owned();
+    let mut impl_prompt = "Implement the assigned shard inside the current isolated worktree. Use goal, the user's original request, to interpret the shard. Other shards may cover the rest of it. Edit only paths matching both shard.ownedPaths and role.writablePaths. The ** glob matches all repository paths. Never edit files matching protectedPaths. Address any reworkFeedback. Emit JSON { \"summary\": string, \"assumptions\": string[], \"selfVerified\": boolean }. Start summary with \"I changed:\" and a Markdown list of 1-3 short bullets describing the changes and checks run. Put supporting evidence in a separate paragraph. Set selfVerified to true only after verifying the required behavior.".to_owned();
     if env.follow_up.is_some() {
         impl_prompt.push_str(" Continue the existing implementation in this worktree. Address the user's goal and followUp.comments within this shard. LEFT refers to baseSha and RIGHT to candidateSha. Preserve previous work and regression tests.");
     }
@@ -2370,7 +2368,7 @@ async fn invoke_single_reviewer(
         "shard": input.shard,
         "gitDiff": input.diff_text,
     }));
-    let prompt = r#"Conduct a fresh, read-only adversarial code review of gitDiff against shard acceptanceCriteria and design contracts. Do NOT modify any files. Emit JSON { "approved": boolean, "findings": [{ "severity": "P0"|"P1"|"P2"|"P3", "title": string, "file": string, "line"?: integer, "side"?: "LEFT"|"RIGHT", "detail": string, "suggestedFix"?: string }], "verificationNote": string }. Use a short title without priority labels or icons. Explain the problem, evidence and impact in detail. Put the smallest concrete correction in suggestedFix, separate from detail. Omit suggestedFix only when no reliable correction is known. Use Markdown without HTML or section labels. Anchor findings to a changed line in gitDiff. Use the repository-relative path without the diff prefix and the 1-based new line number (RIGHT). For a deletion use the old path, old line number and LEFT. Omit line and side only for file-level comments. P0 (critical), P1 (high) and P2 (medium) block approval. P3 suggestions are advisory. Start verificationNote with "I have checked:" followed by a blank line and 1-3 short Markdown bullets naming checks you actually performed. Put supporting evidence and any coverage gaps in a separate paragraph after the list. Keep individual issues in findings."#;
+    let prompt = r#"Conduct a fresh, read-only adversarial code review of gitDiff against shard acceptanceCriteria and design contracts. Also check it against goal, the user's original request. Report changes that contradict goal even when they match the design. Other shards may cover the rest of goal, so do not report work outside this shard as missing. Do NOT modify any files. Emit JSON { "approved": boolean, "findings": [{ "severity": "P0"|"P1"|"P2"|"P3", "title": string, "file": string, "line"?: integer, "side"?: "LEFT"|"RIGHT", "detail": string, "suggestedFix"?: string }], "verificationNote": string }. Use a short title without priority labels or icons. Explain the problem, evidence and impact in detail. Put the smallest concrete correction in suggestedFix, separate from detail. Omit suggestedFix only when no reliable correction is known. Use Markdown without HTML or section labels. Anchor findings to a changed line in gitDiff. Use the repository-relative path without the diff prefix and the 1-based new line number (RIGHT). For a deletion use the old path, old line number and LEFT. Omit line and side only for file-level comments. P0 (critical), P1 (high) and P2 (medium) block approval. P3 suggestions are advisory. Start verificationNote with "I have checked:" followed by a blank line and 1-3 short Markdown bullets naming checks you actually performed. Put supporting evidence and any coverage gaps in a separate paragraph after the list. Keep individual issues in findings."#;
     let req = AgentTurnRequest {
         stage_name: input.stage_name,
         stage_kind: StageKind::Review,

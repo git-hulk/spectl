@@ -2840,6 +2840,52 @@ fn run_workflow(root: &Path, name: &str) -> (Option<i32>, Value) {
 }
 
 #[test]
+fn implementers_and_reviewers_receive_the_goal_behind_a_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let plan = json!({
+        "apiVersion":"spectl/v1alpha1", "kind":"FlowPlan", "goal":"Reworded",
+        "design":{"summary":"Reworded", "contracts":[]},
+        "shards":[{
+            "id":"data", "role":"developer", "title":"Reworded", "ownedPaths":["src/data"],
+            "designNotes":"Reworded", "acceptanceCriteria":["Reworded"]
+        }]
+    });
+    let replies = [
+        ("planner", plan),
+        (
+            "developer",
+            json!({"summary":"Done", "assumptions":[], "selfVerified":true}),
+        ),
+        (
+            "reviewer",
+            json!({"approved":true, "findings":[], "verificationNote":"Fine"}),
+        ),
+    ];
+    let path = root.join("workflows.yaml");
+    let mut workflow = spectl_core::loader::load_document_file(&path, "workflows.yaml")
+        .unwrap()
+        .to_serde_json();
+    let input = |role: &str| temp.path().join(format!("{role}.json"));
+    for (role, reply) in &replies {
+        let run = format!("cat >'{}'\necho '{reply}'", input(role).display());
+        workflow["roles"][role] = json!({"command":{"run":run}});
+    }
+    let feature = &mut workflow["workflows"]["feature"];
+    feature["design"] = json!({"roles":["planner"], "requires":["research"]});
+    feature["implement"]["requires"] = json!(["design"]);
+    fs::write(path, workflow.to_string()).unwrap();
+    git(root, &["commit", "-am", "Plan the change"]);
+
+    let (code, status) = run_workflow(root, "feature");
+    assert_eq!(code, Some(0), "{status}");
+    for (role, _) in &replies {
+        let envelope: Value = serde_json::from_slice(&fs::read(input(role)).unwrap()).unwrap();
+        assert_eq!(envelope["context"]["goal"], "Update data", "{role}");
+    }
+}
+
+#[test]
 fn every_review_stage_must_approve() {
     let temp = tempfile::tempdir().unwrap();
     let root = &repo(&temp);
