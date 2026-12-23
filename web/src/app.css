@@ -88,7 +88,7 @@ body:has(#offline:not([hidden])) .spinner{animation-play-state:paused}
 
 /* Shell */
 body{min-width:700px}
-.layout{display:grid;grid-template-columns:var(--rail) minmax(0,1fr)}
+.layout{display:grid;grid-template-columns:var(--rail) minmax(0,1fr) auto}
 .rail{position:sticky;top:var(--top);height:calc(100dvh - var(--top));display:flex;flex-direction:column;border-right:1px solid var(--line)}
 main,.page{padding:26px var(--gutter) 56px;min-width:0;width:100%;max-width:1560px}
 nav{padding:20px 0 10px}
@@ -140,6 +140,8 @@ nav{padding:20px 0 10px}
 .github-link{display:inline-flex;align-items:center;gap:5px;text-decoration:none;overflow-wrap:anywhere}
 .github-link:hover{text-decoration:underline}
 .github-link svg{width:14px;height:14px}
+.reference-toggle{display:inline-flex;align-items:center;gap:8px}
+.reference-toggle [aria-expanded=true]{text-decoration:underline;text-underline-offset:3px}
 .tabs{display:flex;gap:28px;margin-top:14px;border-bottom:1px solid var(--line)}
 .tab{padding:9px 0 10px;color:var(--muted)}
 .tab:hover{color:var(--ink);box-shadow:inset 0 -2px var(--line)}
@@ -161,6 +163,26 @@ nav{padding:20px 0 10px}
 .empty h2{color:var(--ink)}
 .empty p{margin:6px 0 18px;max-width:70ch}
 .no-tasks{padding:22px 0;color:var(--muted)}
+
+/* GitHub panel */
+#github-panel{position:sticky;top:var(--top);width:clamp(320px,25vw,440px);height:calc(100dvh - var(--top));overflow:auto;border-left:1px solid var(--line);background:var(--paper);overflow-wrap:anywhere}
+#github-panel .dialog-head{position:sticky;top:0;z-index:1;background:var(--paper)}
+.github-text{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;padding:16px 22px 22px}
+.github-text .note{margin:0}
+.github-text .note .link{margin-top:4px}
+.github-text .origin{padding-bottom:12px;border-bottom:1px solid var(--line);font-size:12px}
+#github-panel p>.link{display:inline}
+.github-text>p code{display:block;margin-top:3px}
+.remarks{margin:0 22px 40px;border-top:1px solid var(--line)}
+.remarks>.between{padding:12px 0}
+.remarks>p{padding:0 0 12px}
+.remark{padding:12px 0 14px;border-top:1px solid var(--line)}
+.remark .group{gap:2px 12px}
+.remark>code{display:block;margin-top:2px}
+.remark>.output{margin-top:6px}
+/* Tables and code blocks do not count as lines. */
+.remark>.output.preview{-webkit-line-clamp:8;max-height:16em}
+.remark>details{margin-top:6px}
 
 /* Trailers and the sign-off line */
 .letter{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:18px 20px;align-items:start;padding:15px 0 14px}
@@ -454,7 +476,7 @@ table.replay{border-collapse:collapse;table-layout:fixed;text-align:left}
 div.output{min-width:0;max-width:min(100%,75ch);overflow-wrap:anywhere;line-height:1.6}
 .output :is(p,ul,ol,pre,blockquote,h3,h4,h5,h6){margin:0;line-height:inherit}
 .output :is(h3,h4,h5,h6){font-size:1em;line-height:1.4}
-.output :is(p,ul,ol,pre,blockquote,table,hr):not(:first-child){margin-top:.65em}
+.output :is(p,ul,ol,pre,blockquote,table,hr,details):not(:first-child){margin-top:.65em}
 .output>:not(:first-child):is(h3,h4,h5,h6){margin-top:1em}
 .output :is(ul,ol){padding-left:1.4em}
 .output ul{list-style:disc}
@@ -463,10 +485,10 @@ div.output{min-width:0;max-width:min(100%,75ch);overflow-wrap:anywhere;line-heig
 .output input[type=checkbox]{margin:0 4px 0 -1.4em;vertical-align:middle}
 .output blockquote{padding:8px 12px;background:var(--soft)}
 .output hr{border:0;border-top:1px solid var(--line)}
-:is(#main,#modal) code{color:inherit;background:none;white-space:normal;border-radius:0;padding:0}
-:is(#main,#modal) :is(.output,.finding,.finding-title,.review-heading,h4) code:not(.file,pre code){padding:.1em .3em;background:var(--soft);color:var(--ink)}
-#main :is(.code-line,.output pre) code{white-space:pre}
-:is(#main,#modal) .command-output pre code{white-space:inherit}
+:is(#main,#modal,#github-panel) code{color:inherit;background:none;white-space:normal;border-radius:0;padding:0}
+:is(#main,#modal,#github-panel) :is(.output,.finding,.finding-title,.review-heading,h4) code:not(.file,pre code){padding:.1em .3em;background:var(--soft);color:var(--ink)}
+:is(#main,#modal,#github-panel) :is(.code-line,.output pre) code{white-space:pre}
+:is(#main,#modal,#github-panel) .command-output pre code{white-space:inherit}
 .output pre{overflow:auto;padding:12px 14px;background:var(--soft);border-radius:0;tab-size:4}
 .output table{display:block;max-width:100%;overflow:auto;border-collapse:collapse}
 .output :is(th,td){padding:5px 10px;border:1px solid var(--line)}
@@ -552,8 +574,11 @@ dt{color:var(--muted)}
 #referenceHint{margin:0 0 12px;font-size:12px}
 #checkout:not(:empty){margin-bottom:16px;color:var(--muted)}
 #reference:not(:empty){padding:0 0 14px;margin-bottom:16px;border-bottom:1px solid var(--line)}
-#reference b{display:block;margin:4px 0}
-#reference code{display:block;margin-top:3px}
+#reference>b{display:block;margin:4px 0}
+#reference>.muted code{display:block;margin-top:3px}
+#reference .description{margin-top:10px}
+#reference .description>.preview{max-height:9em}
+#reference .description>details{margin-top:6px}
 #reference .mini{display:flex;align-items:center;gap:6px}
 #plan .role{display:flex}
 #plan .role+.role{margin-top:5px}
@@ -607,4 +632,18 @@ dt{color:var(--muted)}
 }
 @media(min-width:1400px){
   .letter{grid-template-columns:minmax(0,1.75fr) minmax(0,1fr)}
+}
+@media(max-width:1399px){
+  #github-panel{position:fixed;right:0;z-index:4;border-left-color:var(--ink)}
+}
+/* Beside the panel, a task has the width of a narrow window. */
+@media(min-width:1400px) and (max-width:1799px){
+  main:has(~#github-panel:not([hidden])){
+    --gutter:24px;--left:290px;
+    .letter,.round-entry,.review-note{grid-template-columns:minmax(0,1fr)}
+    .index{padding:0;border:0}
+    .merge-target span{display:none}
+    .evidence{flex-wrap:wrap}
+    .round-entry>*{grid-column:1!important}
+  }
 }

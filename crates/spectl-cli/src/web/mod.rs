@@ -64,6 +64,7 @@ pub async fn serve(root: PathBuf, workflows: PathBuf, config: PathBuf, port: u16
         .route("/runs/{id}/review-diffs/{shard}/{round}", get(review_diff))
         .route("/runs/{id}/changes", get(changes))
         .route("/runs/{id}/follow-up-diff", get(follow_up_diff))
+        .route("/runs/{id}/github-comments", get(github_comments))
         .route("/runs/{id}/github-reviews", post(github_review))
         .route("/runs/{id}/rebases", post(rebase))
         .route("/runs/{id}/cancellations", post(stop))
@@ -233,10 +234,19 @@ async fn workspace(Extension(app): Extension<App>) -> Api {
 
 async fn github_preview(Extension(app): Extension<App>, Json(input): Json<Value>) -> Api {
     let url = input["url"].as_str().unwrap_or_default();
-    github::preview(&app.root, url)
+    let mut preview = github::preview(&app.root, url)
         .await
-        .map(Json)
-        .map_err(|e| (StatusCode::CONFLICT, Json(json!({"error": e.message}))))
+        .map_err(|e| (StatusCode::CONFLICT, Json(json!({"error": e.message}))))?;
+    blocking(move || {
+        // Task history masks the saved description. Mask this one too so the two can be compared.
+        let body = preview["body"].as_str().unwrap_or_default();
+        preview["body"] = json!(mask_secrets_and_controls(
+            body,
+            &project_secrets(&app.config)
+        ));
+        Ok(preview)
+    })
+    .await
 }
 
 async fn list(Extension(app): Extension<App>) -> Api {
@@ -336,6 +346,18 @@ async fn review_diff(
     blocking(move || {
         let patch = app.db.review_patch(&id, &shard, round)?;
         Ok(json!({ "patch": patch }))
+    })
+    .await
+}
+
+async fn github_comments(
+    Extension(app): Extension<App>,
+    Path(RunPath { id }): Path<RunPath>,
+) -> Api {
+    blocking(move || {
+        let task = app.db.get(&id)?.context("Task not found.")?;
+        let secrets = project_secrets(&app.config);
+        tokio::runtime::Handle::current().block_on(github::comments(&app.root, &task, &secrets))
     })
     .await
 }

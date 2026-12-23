@@ -2,7 +2,8 @@ import 'highlight.js/styles/github.css'
 import 'diff2html/bundles/css/diff2html.min.css'
 import './app.css'
 import { api as requestApi } from './api.js'
-import { githubLink, referenceCard, sourceLink, suggestWorkflow } from './github.js'
+import { githubLink, referenceCard, referenceToggle, suggestWorkflow } from './github.js'
+import { descriptionBrief, referencePanel, remarks } from './reference.js'
 import { $, agent, badge, button, clock, dateTime, empty, esc, glyphFor, icon, runtimeLabel, syncReviewFindings, title } from './ui.js'
 import { highlight, output } from './output.js'
 import { patch } from './patch.js'
@@ -29,6 +30,7 @@ let projects = [],
   diffError = '',
   updated,
   signing,
+  github = { open: false },
   epoch = 0
 const projectApi = (id, path, ...args) => requestApi('projects/' + id + '/' + path, ...args)
 const api = (...args) => projectApi(project.id, ...args)
@@ -69,8 +71,34 @@ function instructions(task) {
   return task.trace.githubInstructions ?? (task.goal === task.trace.githubSource?.url ? '' : task.goal)
 }
 
+function renderGithub() {
+  const ref = task?.trace.githubSource
+  const panel = $('#github-panel')
+  panel.hidden = !ref || !github.open || panelOpen()
+  if (panel.hidden) return
+  patch(panel, referencePanel(ref, task.trace.githubDetails, github))
+  highlight(panel)
+}
+function readGithub() {
+  const ref = task.trace.githubSource
+  if (!github.open || !ref) return
+  const request = github = { open: true }
+  // Leave the task view alone in case someone is writing an inline comment.
+  const show = () => { if (github === request) renderGithub() }
+  api('github-preview', { url: ref.url })
+    .then((latest) => { request.latest = latest })
+    .catch((e) => { request.error = e.message })
+    .then(show)
+  api('runs/' + task.runId + '/github-comments')
+    .then((result) => { request.comments = remarks(result, ref.url) })
+    .catch((e) => { request.commentsError = e.message })
+    .then(show)
+}
+
 function render() {
   if (!task) return
+  // The graph and timeline measure the space beside the panel.
+  renderGithub()
   const active = document.activeElement
   const fromSignoff = active.closest('.signoff')
   const details = [...document.querySelectorAll('#inspector details[open][id]')].map((d) => d.id)
@@ -99,7 +127,7 @@ function render() {
       <div class="meta">
         ${badge(label, color, glyph)}
         ${button('overview', `${esc(projectLabel(projects, project))} / ${esc(task.branch)}`, '', 'link', 'title="Open project"')}
-        ${link ? sourceLink(link) : ''}
+        ${link ? referenceToggle(link, github.open) : ''}
         <span>${esc(task.workflow.label)}</span>
         ${task.previousTaskAvailable ? button('task-' + esc(followUp.runId), 'Previous task', '', 'link') : ''}
         ${followUp?.comments.length ? button('sent-comments', 'Inline comments (' + followUp.comments.length + ')', '', 'link') : ''}
@@ -812,7 +840,15 @@ async function newTask(retry, id = project?.error ? null : project?.id, text = '
     submit.disabled = !ws || !!ws.errors.length || !!another || (link ? !preview : !goal.value.trim())
   }
   function renderCard(error) {
-    card.innerHTML = link ? referenceCard(link, preview, error) : ''
+    const expanded = card.querySelector('.description>details')?.open
+    card.innerHTML = link ? referenceCard(link, preview, error) + (preview && !error ? descriptionBrief(preview.body) : '') : ''
+    const brief = card.querySelector('.preview')
+    if (brief) {
+      const full = brief.nextElementSibling
+      if (brief.scrollHeight <= brief.clientHeight) full.remove()
+      else full.open = !!expanded
+      highlight(card)
+    }
     if (link) {
       $('#removeLink').onclick = () => {
         link = preview = null
@@ -950,6 +986,7 @@ function projectTasks() {
 }
 function overview(message = '') {
   document.title = project.name + ' · spectl'
+  renderGithub()
   const errors = project.error ? [project.error] : workspace.errors
   $('#main').innerHTML = `
     ${message ? `<div class="note good" role="status">${icon('ok')}${esc(message)}</div>` : ''}
@@ -970,6 +1007,7 @@ function openPanel(panel) {
   addPanel.hidden = panel !== addPanel
   listPanel.hidden = panel !== listPanel
   $('#main').hidden = true
+  renderGithub()
   renderSidebar()
   scrollTo(0, 0)
 }
@@ -1054,6 +1092,7 @@ async function selectTask(runId, id = project.id, message = '') {
   tab = 'graph'
   selected = signing = ''
   reviewDiff = diff = draft = task = null
+  github = { open: github.open }
   project = next
   workspace = ws
   const focused = closePanels()
@@ -1063,6 +1102,7 @@ async function selectTask(runId, id = project.id, message = '') {
   if (!data) overview(message)
   else {
     setTask(data)
+    readGithub()
     tab = firstView(task)
     if (tab === 'changes') await loadDiff()
     else render()
@@ -1219,6 +1259,17 @@ async function act(action, control) {
     const previous = diff
     const { patch } = await api('runs/' + task.runId + '/follow-up-diff')
     if (diff === previous && tab === 'changes') popup('Changes since previous task', `<div class="patch">${patchHtml(patch)}</div>`)
+  } else if (action === 'github') {
+    github = { open: !github.open }
+    readGithub()
+    render()
+    if (!github.open) $('#main [data-action=github]').focus({ preventScroll: true })
+  } else if (action === 'github-version') {
+    github.showLatest = !github.showLatest
+    renderGithub()
+  } else if (action === 'github-retry') {
+    readGithub()
+    renderGithub()
   } else if (action === 'github-comment' || action === 'github-approve') {
     githubReview(action === 'github-approve')
   } else if (action === 'post-github-review') {
@@ -1307,6 +1358,9 @@ document.addEventListener('click', async (event) => {
     control.disabled = false
   }
 })
+$('#github-panel').onkeydown = (event) => {
+  if (event.key === 'Escape') act('github')
+}
 // Sticky rows sit below any alert.
 new ResizeObserver(([entry]) => {
   document.documentElement.style.setProperty('--top', entry.contentRect.height + 'px')

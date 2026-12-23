@@ -53,34 +53,68 @@ export function highlight(root) {
     highlighter.observe(block)
   }
 }
-const markdown = new Marked({
-  breaks: true,
-  renderer: {
-    html: ({ text }) => esc(text),
-    image: ({ text }) => esc(text),
-    codespan: ({ text }) => `<code>${syntax(text, 'bash')}</code>`,
-    code({ text, lang }) {
-      const language = lang?.trim().split(/\s+/, 1)[0].toLowerCase()
-      return `<pre><code>${syntax(text, language || undefined)}</code></pre>\n`
-    },
-    link({ href, tokens }) {
-      // Leave local paths and non-web URLs as text. The workbench uses the URL fragment for sign-in.
-      return /^https?:\/\//i.test(href) ? false : this.parser.parseInline(tokens)
-    },
-    heading({ tokens, depth }) {
-      const level = Math.min(6, depth + 2)
-      return `<h${level}>${this.parser.parseInline(tokens)}</h${level}>`
-    },
+const renderer = {
+  codespan: ({ text }) => `<code>${syntax(text, 'bash')}</code>`,
+  code({ text, lang }) {
+    const language = lang?.trim().split(/\s+/, 1)[0].toLowerCase()
+    return `<pre><code>${syntax(text, language || undefined)}</code></pre>\n`
   },
-})
+  link({ href, tokens }) {
+    // Leave local paths and non-web URLs as text. The workbench uses the URL fragment for sign-in.
+    return /^https?:\/\//i.test(href) ? false : this.parser.parseInline(tokens)
+  },
+  heading({ tokens, depth }) {
+    const level = Math.min(6, depth + 2)
+    return `<h${level}>${this.parser.parseInline(tokens)}</h${level}>`
+  },
+}
+const literal = ({ text }) => esc(text)
+const markdown = new Marked({ breaks: true, renderer: { ...renderer, html: literal, image: literal } })
+const githubMarkdown = new Marked({ breaks: true, renderer })
+const tags = [
+  'p', 'br', 'hr', 'h3', 'h4', 'h5', 'h6', 'strong', 'em', 'del', 'a', 'pre', 'code', 'span',
+  'blockquote', 'ol', 'ul', 'li', 'input', 'table', 'thead', 'tbody', 'tr', 'th', 'td',
+]
+const attributes = ['href', 'title', 'start', 'align', 'type', 'disabled', 'checked', 'data-syntax']
 export function output(text, inline = false) {
   const html = DOMPurify.sanitize(inline ? markdown.parseInline(text) : markdown.parse(text), {
-    ALLOWED_TAGS: [
-      'p', 'br', 'hr', 'h3', 'h4', 'h5', 'h6', 'strong', 'em', 'del', 'a', 'pre', 'code', 'span',
-      'blockquote', 'ol', 'ul', 'li', 'input', 'table', 'thead', 'tbody', 'tr', 'th', 'td',
-    ],
-    ALLOWED_ATTR: ['href', 'title', 'start', 'align', 'type', 'disabled', 'checked', 'data-syntax'],
-    ALLOW_DATA_ATTR: false,
+    ALLOWED_TAGS: tags, ALLOWED_ATTR: attributes, ALLOW_DATA_ATTR: false,
   })
   return inline ? html : `<div class="output">${html}</div>`
+}
+
+let described = {}
+// Issues and PRs mix Markdown with raw HTML. Images become links so opening a task never loads remote content.
+export function githubText(text) {
+  if (described.text === text) return described.html
+  // A parsed document is inert until its sanitized markup reaches the page.
+  const { body } = new DOMParser().parseFromString(githubMarkdown.parse(text), 'text/html')
+  for (const image of body.querySelectorAll('img')) {
+    const alt = image.alt.trim()
+    const label = !alt || /^image$/i.test(alt) ? 'Image' : 'Image: ' + alt
+    if (image.closest('a')) {
+      image.replaceWith(label)
+      continue
+    }
+    const link = body.ownerDocument.createElement('a')
+    link.setAttribute('href', image.getAttribute('src'))
+    link.textContent = label
+    image.replaceWith(link)
+  }
+  for (const link of body.querySelectorAll('a')) {
+    if (/^https?:\/\//i.test(link.getAttribute('href'))) {
+      link.target = '_blank'
+      link.rel = 'noreferrer'
+    } else link.replaceWith(...link.childNodes)
+  }
+  for (const input of body.querySelectorAll('input')) {
+    if (input.type === 'checkbox') input.disabled = true
+    else input.remove()
+  }
+  const html = DOMPurify.sanitize(body.innerHTML, {
+    ALLOWED_TAGS: [...tags, 'b', 'i', 'kbd', 'sub', 'sup', 'details', 'summary'],
+    ALLOWED_ATTR: [...attributes, 'target', 'rel'], ALLOW_DATA_ATTR: false,
+  }).trim()
+  described = { text, html }
+  return html
 }

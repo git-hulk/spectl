@@ -2,13 +2,37 @@
 use crate::WorkflowDiagnostic;
 use crate::delivery::git;
 use crate::pull_request::{run, valid_oid};
-use crate::tasks::diagnostic;
+use crate::tasks::{Task, diagnostic};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use spectl_core::evidence::mask_secrets_and_controls;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use tokio::process::Command;
+
+const COMMENTS: &str = "
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issueOrPullRequest(number: $number) {
+      ... on Issue { comments(last: 50) { totalCount nodes { ...remark } } }
+      ... on PullRequest {
+        comments(last: 50) { totalCount nodes { ...remark } }
+        reviews(last: 50) {
+          totalCount
+          nodes {
+            author { login } body createdAt: submittedAt url isMinimized state
+            comments(first: 50) {
+              totalCount
+              nodes { author { login } body createdAt url isMinimized path line originalLine }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+fragment remark on IssueComment { author { login } body createdAt url isMinimized }";
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Kind {
@@ -91,14 +115,109 @@ impl Source {
 
 pub(crate) struct Reference {
     pub source: Source,
-    pub body: String,
+    pub details: Value,
     pub instructions: String,
 }
 
 pub async fn preview(root: &Path, url: &str) -> Result<Value, WorkflowDiagnostic> {
-    let (source, _, mut preview) = lookup(root, url, &AtomicBool::new(false)).await?;
+    let (source, mut preview) = lookup(root, url, &AtomicBool::new(false)).await?;
     preview["source"] = json!(source);
     Ok(preview)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Page<T> {
+    total_count: usize,
+    nodes: Vec<T>,
+}
+
+impl<T> Page<T> {
+    fn truncated(&self) -> bool {
+        self.total_count > self.nodes.len()
+    }
+}
+
+#[derive(Deserialize)]
+struct Discussion {
+    comments: Page<Remark>,
+    reviews: Option<Page<Remark>>,
+}
+
+#[derive(Deserialize)]
+struct Author {
+    login: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Remark {
+    // Deleted accounts have no author.
+    author: Option<Author>,
+    body: String,
+    // A review that has not been submitted has no date.
+    created_at: Option<String>,
+    url: String,
+    is_minimized: bool,
+    state: Option<String>,
+    path: Option<String>,
+    line: Option<u64>,
+    original_line: Option<u64>,
+    comments: Option<Page<Remark>>,
+}
+
+/// The latest comments and reviews of the issue or PR a task is linked to, oldest first.
+pub async fn comments(root: &Path, task: &Task, secrets: &[String]) -> anyhow::Result<Value> {
+    let source = task.trace.github_source.as_ref();
+    let (repo, _, number) = source
+        .and_then(|s| parse_url(&s.url))
+        .context("This task has no GitHub link.")?;
+    let (owner, name) = repo.split_once('/').unwrap();
+    let mut gh = Command::new("gh");
+    gh.env("GH_PROMPT_DISABLED", "1")
+        .args(["api", "--hostname", "github.com", "graphql"])
+        .args(["-f", &format!("owner={owner}")])
+        .args(["-f", &format!("name={name}")])
+        .args(["-F", &format!("number={number}")])
+        .args(["-f", &format!("query={COMMENTS}")]);
+    let message = "Cannot read GitHub comments. Check access and run gh auth login.";
+    let bytes = run(&mut gh, root, &AtomicBool::new(false), None, message)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+    let mut response: Value = serde_json::from_slice(&bytes)?;
+    let found: Discussion =
+        serde_json::from_value(response["data"]["repository"]["issueOrPullRequest"].take())
+            .context("GitHub returned incomplete comments.")?;
+
+    let mut truncated = found.comments.truncated();
+    let mut remarks = found.comments.nodes;
+    if let Some(reviews) = found.reviews {
+        truncated |= reviews.truncated();
+        remarks.extend(reviews.nodes);
+    }
+    remarks.retain(|r| r.created_at.is_some());
+    remarks.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+
+    let mut comments = Vec::new();
+    for mut remark in remarks {
+        let inline = remark.comments.take();
+        // GitHub wraps every inline comment in a review, usually without a message of its own.
+        let wrapper = remark.state.as_deref() == Some("COMMENTED") && remark.body.is_empty();
+        let mut thread = if wrapper { vec![] } else { vec![remark] };
+        if let Some(inline) = inline {
+            truncated |= inline.truncated();
+            thread.extend(inline.nodes);
+        }
+        comments.extend(thread.into_iter().filter(|r| !r.is_minimized).map(|r| {
+            json!({
+                "author": r.author.map_or("ghost".to_owned(), |a| a.login),
+                "body": mask_secrets_and_controls(&r.body.replace("\r\n", "\n"), secrets),
+                "createdAt": r.created_at, "url": r.url, "state": r.state,
+                "path": r.path, "line": r.line.or(r.original_line),
+            })
+        }));
+    }
+    Ok(json!({"comments": comments, "truncated": truncated}))
 }
 
 fn matches_origin(root: &Path, repo: &str) -> bool {
@@ -229,10 +348,10 @@ pub(crate) async fn resolve(
     goal: &str,
     review: bool,
     cancel: &AtomicBool,
-) -> Result<(Reference, Value), WorkflowDiagnostic> {
+) -> Result<Reference, WorkflowDiagnostic> {
     // Older clients send just the URL in the goal field.
     let url = expected.map_or(goal, |s| &s.url);
-    let (source, body, metadata) = lookup(root, url, cancel).await?;
+    let (source, details) = lookup(root, url, cancel).await?;
     if expected.is_some_and(|preview| *preview != source) {
         return Err(diagnostic(
             "The GitHub title or PR commits changed. Retry to refresh the preview.",
@@ -242,23 +361,22 @@ pub(crate) async fn resolve(
         let (repo, _, _) = parse_url(&source.url).unwrap();
         crate::pull_request::fetch(root, repo, base, head, cancel).await?;
     }
-    let item = Reference {
+    Ok(Reference {
         instructions: if expected.is_some() && goal != source.url {
             goal.to_owned()
         } else {
             String::new()
         },
         source,
-        body,
-    };
-    Ok((item, metadata))
+        details,
+    })
 }
 
 async fn lookup(
     root: &Path,
     url: &str,
     cancel: &AtomicBool,
-) -> Result<(Source, String, Value), WorkflowDiagnostic> {
+) -> Result<(Source, Value), WorkflowDiagnostic> {
     let (repo, kind, number) =
         parse_url(url).ok_or_else(|| diagnostic("Expected a github.com Issue or PR URL."))?;
     let mut gh = Command::new("gh");
@@ -270,7 +388,7 @@ async fn lookup(
         ]),
         Kind::Pr => gh.args([
             "pr", "view", &url, "--json",
-            "title,body,state,baseRefName,headRefName,baseRefOid,headRefOid,additions,deletions,changedFiles",
+            "title,body,author,state,baseRefName,headRefName,baseRefOid,headRefOid,additions,deletions,changedFiles",
         ]),
     };
     let bytes = run(
@@ -296,7 +414,17 @@ async fn lookup(
         base_ref_oid: None,
         head_ref_oid: None,
     };
-    let mut metadata = json!({"state":text("state")?.to_ascii_lowercase()});
+    // GitHub sends CRLF line endings. Task history would show each one as an escaped control character.
+    let body = item["body"].as_str().unwrap_or_default();
+    let author = match kind {
+        Kind::Issue => &item["user"]["login"],
+        Kind::Pr => &item["author"]["login"],
+    };
+    let mut details = json!({
+        "state": text("state")?.to_ascii_lowercase(),
+        "author": author,
+        "body": body.replace("\r\n", "\n"),
+    });
     match kind {
         Kind::Issue => {
             if !item["pull_request"].is_null() {
@@ -308,8 +436,8 @@ async fn lookup(
                 .flatten()
                 .filter_map(|l| l["name"].as_str())
                 .collect();
-            metadata["labels"] = json!(labels);
-            metadata["comments"] = json!(item["comments"].as_u64().ok_or_else(invalid)?);
+            details["labels"] = json!(labels);
+            details["comments"] = json!(item["comments"].as_u64().ok_or_else(invalid)?);
         }
         Kind::Pr => {
             let oid = |key| {
@@ -318,13 +446,12 @@ async fn lookup(
             source.base_ref_oid = Some(oid("baseRefOid")?);
             source.head_ref_oid = Some(oid("headRefOid")?);
             for key in ["baseRefName", "headRefName"] {
-                metadata[key] = json!(text(key)?);
+                details[key] = json!(text(key)?);
             }
             for key in ["additions", "deletions", "changedFiles"] {
-                metadata[key] = json!(item[key].as_u64().ok_or_else(invalid)?);
+                details[key] = json!(item[key].as_u64().ok_or_else(invalid)?);
             }
         }
     }
-    let body = item["body"].as_str().unwrap_or_default().to_owned();
-    Ok((source, body, metadata))
+    Ok((source, details))
 }

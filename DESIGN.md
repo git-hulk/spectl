@@ -307,7 +307,7 @@ Rows are dense: 36px for rail links and folders, 40px for project names and sing
 
 Sticky parts stack in a fixed order: alerts, sign-off line (62px), then the current file header. Dialog footers stick to the bottom of the dialog. Wide graphs and code scroll inside their own box.
 
-- **1400px and up:** trailers get a wider share beside the diffstat.
+- **1400px and up:** trailers get a wider share beside the diffstat. The GitHub panel sits beside the page, and up to 1800px the page then uses the 1180px layout.
 - **1180px and below:** 24px gutter. The diffstat drops below the trailers. Round history and review notes become one column.
 - **940px and below:** 226px rail, 20px gutter. Timeline rows drop the model name and keep the runtime logo. Inbox rows drop the project or workflow, and the task table drops the workflow and source.
 - **800px and below:** 196px rail, 18px gutter and a narrower branch selector. Trailers drop the model name too.
@@ -356,6 +356,13 @@ The task list reads like a mailbox.
 ### Tabs
 - **Style:** Text only, 28px apart, on a 1px gray rule.
 - **State:** Gray by default. Ink with a gray underline on hover. Ink with a 2px ink underline when selected.
+
+### GitHub Panel
+The linked issue or PR, opened from its name in the metadata line.
+- **Shape:** White and full height at the right edge, between 320px and 440px wide, behind a 1px gray rule. It scrolls on its own. Below 1400px it covers the page and the rule turns ink.
+- **Content:** A header like a dialog's, one gray line of facts, one line saying which version this is, then the description.
+- **Edited on GitHub:** A soft gray note with a link that switches between the two versions.
+- **Comments:** A 16px heading with "Not sent to agents" in small gray, then one entry per comment between gray rules: author, linked date and review decision, the file and line in monospace, then the text. Long comments stop after eight lines with a link to expand.
 
 ### Trailers
 Who built, tested and reviewed the patch, in Git's own format.

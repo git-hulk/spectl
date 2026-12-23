@@ -174,6 +174,9 @@ pub struct Trace {
     pub(crate) github_source: Option<crate::github::Source>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) github_instructions: Option<String>,
+    // What the agents received at launch, since the issue or PR can be edited later.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github_details: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) follow_up: Option<crate::delivery::FollowUp>,
     // Keep the original run, shard commits and agent reviews tied to their original base.
@@ -233,6 +236,7 @@ impl Trace {
             follow_up,
             github_source: item.map(|g| g.source.clone()),
             github_instructions: item.map(|g| g.instructions.clone()),
+            github_details: item.map(|g| g.details.clone()),
             ..Default::default()
         }
     }

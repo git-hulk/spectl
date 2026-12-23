@@ -65,7 +65,8 @@ impl SharedRunEnv {
     fn context(&self, mut value: serde_json::Value) -> serde_json::Value {
         if let Some(item) = &self.github {
             value["goal"] = self.goal.as_str().into();
-            value["github"] = serde_json::json!({"source":item.source, "body":item.body});
+            value["github"] =
+                serde_json::json!({"source":item.source, "body":item.details["body"]});
         }
         if let Some(feedback) = &self.follow_up {
             value["goal"] = self.goal.as_str().into();
@@ -274,7 +275,7 @@ pub async fn start_web_run(
             .get(&launch.workflow)
             .filter(|_| compiled.digest == launch.workflow_digest)
             .ok_or_else(|| anyhow::anyhow!("The workflow changed. Reopen the task dialog."))?;
-        let (item, _) = github::resolve(
+        let item = github::resolve(
             &repo_root,
             launch.source.as_ref(),
             goal,
@@ -342,12 +343,11 @@ async fn reserve_cli(opts: &mut WorkflowRunOptions) -> AnyResult<Reservation> {
         review = opts.workflow_type.is_some();
     }
 
-    let (item, metadata) =
-        github::resolve(&opts.repo_root, None, &opts.goal, review, &opts.cancel_flag)
-            .await
-            .map_err(|e| anyhow::anyhow!(e.message))?;
+    let item = github::resolve(&opts.repo_root, None, &opts.goal, review, &opts.cancel_flag)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
     if opts.workflow_type.is_none()
-        && let Some(labels) = metadata["labels"].as_array()
+        && let Some(labels) = item.details["labels"].as_array()
     {
         let has = |tag: &str| {
             labels

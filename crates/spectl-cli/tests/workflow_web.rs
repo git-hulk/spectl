@@ -634,7 +634,7 @@ async fn github_issue_is_reference_material_even_without_instructions() {
     let config = WORKFLOW.replace(
         "case \"$(cat)\" in",
         r#"input="$(cat)"
-        case "$input" in *'"body":"Steps to reproduce"'*) ;; *) exit 1 ;; esac
+        case "$input" in *'"body":"Steps to reproduce'*) ;; *) exit 1 ;; esac
         case "$input" in *'"goal":"Address the linked GitHub issue."'*) ;; *) exit 1 ;; esac
         case "$input" in"#,
     );
@@ -644,7 +644,7 @@ async fn github_issue_is_reference_material_even_without_instructions() {
         root,
         r#"
         test "$*" = 'api --hostname github.com repos/acme/widgets/issues/17' || exit 1
-        echo '{"title":"Cannot save","state":"open","body":"Steps to reproduce","labels":[{"name":"bug"}],"comments":3}'
+        printf '%s' '{"title":"Cannot save","state":"open","user":{"login":"sam"},"body":"Steps to reproduce\r\n1. Save","labels":[{"name":"bug"}],"comments":3}'
     "#,
     ));
     let url = "https://github.com/acme/widgets/issues/17";
@@ -660,23 +660,31 @@ async fn github_issue_is_reference_material_even_without_instructions() {
     );
     assert_eq!(preview["labels"], json!(["bug"]));
     assert_eq!(preview["comments"], 3);
-    assert!(!preview.to_string().contains("Steps to reproduce"));
+    assert_eq!(preview["author"], "sam");
+    assert_eq!(preview["body"], "Steps to reproduce\n1. Save");
     let ws = server.get("workspace").await;
     let launch = json!({"workflow":"feature","goal":"","source":preview["source"],"branch":"main",
         "baseSha":ws["baseSha"],"workflowDigest":ws["workflowDigest"]});
     let gh = temp.path().join("gh");
-    let script = fs::read(&gh).unwrap();
+    let script = fs::read_to_string(&gh).unwrap();
     fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
     let failure = server
         .request("runs", Some(&launch), StatusCode::CONFLICT)
         .await;
     assert!(failure["error"].as_str().unwrap().contains("Cannot read"));
     assert_eq!(server.get("runs").await, json!([]));
-    fs::write(&gh, script).unwrap();
+    fs::write(&gh, &script).unwrap();
     let started = server.post("runs", &launch).await;
+    fs::write(&gh, script.replace("1. Save", "2. Reload")).unwrap();
     let task = server.wait(started["runId"].as_str().unwrap()).await;
     assert_eq!(task["status"]["state"], "PASSED", "{task}");
     assert_eq!(task["status"]["goal"], "Cannot save");
+    let current = server.post("github-preview", &json!({"url":url})).await;
+    assert_eq!(current["body"], "Steps to reproduce\n2. Reload");
+    let saved = &task["trace"]["githubDetails"];
+    for key in ["body", "author", "state", "labels", "comments"] {
+        assert_eq!(saved[key], preview[key], "{key}");
+    }
     assert_eq!(server.get("runs").await[0]["goal"], "Cannot save");
     assert_eq!(task["trace"]["githubSource"], preview["source"]);
     assert_eq!(
@@ -684,7 +692,6 @@ async fn github_issue_is_reference_material_even_without_instructions() {
         preview["source"]
     );
     assert!(task["trace"]["pullRequest"].is_null());
-    assert!(!task.to_string().contains("Steps to reproduce"));
     fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
     assert_eq!(server.post("runs", &launch).await, started);
     let mut other = launch.clone();
@@ -711,6 +718,95 @@ async fn github_issue_is_reference_material_even_without_instructions() {
             )
             .await;
     }
+}
+
+#[tokio::test]
+async fn github_comments_include_submitted_reviews_in_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &repo(&temp);
+    let base = git(root, &["rev-parse", "HEAD"]);
+    let details = json!({"baseRefOid":base,"headRefOid":"a".repeat(40),"state":"OPEN","title":"Change data",
+        "baseRefName":"main","headRefName":"topic","additions":1,"deletions":0,"changedFiles":1});
+    let remark = |body: &str, time: Option<&str>| {
+        json!({"author":{"login":"sam"},"body":body,"createdAt":time,
+            "url":"https://github.com/acme/widgets/pull/17#1","isMinimized":false})
+    };
+    let page = |total: usize, nodes: Value| json!({"totalCount":total,"nodes":nodes});
+    let review = |body: &str, state: &str, time: Option<&str>, comments: Value| {
+        let mut review = remark(body, time);
+        review["state"] = json!(state);
+        review["comments"] = comments;
+        review
+    };
+    let mut inline = remark("inline", Some("2026-01-01T00:00:00Z"));
+    inline["path"] = json!("src/data");
+    inline["originalLine"] = json!(3);
+    let mut spam = remark("spam", Some("2026-01-01T00:00:00Z"));
+    spam["isMinimized"] = json!(true);
+    let mut deleted = remark("last", Some("2026-01-04T00:00:00Z"));
+    deleted["author"] = Value::Null;
+    let mut found = json!({
+        "comments": page(3, json!([spam, remark("second\r\nline", Some("2026-01-03T00:00:00Z")), deleted])),
+        "reviews": page(2, json!([
+            review("", "COMMENTED", Some("2026-01-02T00:00:00Z"), page(1, json!([inline]))),
+            review("", "APPROVED", Some("2026-01-05T00:00:00Z"), page(0, json!([]))),
+            review("draft", "PENDING", None, page(1, json!([remark("draft", None)]))),
+        ])),
+    });
+    let replies = temp.path().join("comments.json");
+    let respond = |found: &Value| {
+        let response = json!({"data":{"repository":{"issueOrPullRequest":found}}});
+        fs::write(&replies, response.to_string()).unwrap();
+    };
+    respond(&found);
+    let server = Server::start(with_gh(
+        root,
+        &format!(
+            r#"case "$1" in
+              pr) echo '{details}' ;;
+              api) case "$*" in *owner=acme*name=widgets*number=17*) cat '{}' ;; *) exit 1 ;; esac ;;
+            esac"#,
+            replies.display()
+        ),
+    ));
+    let url = "https://github.com/acme/widgets/pull/17";
+    let preview = server.post("github-preview", &json!({"url":url})).await;
+    let ws = server.get("workspace").await;
+    let launch = json!({"workflow":"feature","goal":"","source":preview["source"],"branch":"main",
+        "baseSha":ws["baseSha"],"workflowDigest":ws["workflowDigest"]});
+    let started = server.post("runs", &launch).await;
+    let id = started["runId"].as_str().unwrap();
+    let path = format!("runs/{id}/github-comments");
+    let result = server.get(&path).await;
+    let comments = result["comments"].as_array().unwrap();
+    let bodies: Vec<_> = comments.iter().map(|c| &c["body"]).collect();
+    assert_eq!(bodies, ["inline", "second\nline", "last", ""]);
+    assert_eq!(comments[0]["path"], "src/data");
+    assert_eq!(comments[0]["line"], 3);
+    assert_eq!(comments[2]["author"], "ghost");
+    assert_eq!(comments[3]["state"], "APPROVED");
+    assert_eq!(result["truncated"], false);
+
+    found["comments"]["totalCount"] = json!(80);
+    respond(&found);
+    assert_eq!(server.get(&path).await["truncated"], true);
+    server.wait(id).await;
+
+    let plain = json!({"workflow":"feature","goal":"No link","branch":"main",
+        "baseSha":ws["baseSha"],"workflowDigest":ws["workflowDigest"]});
+    let other = server
+        .keyed_request("runs", Some(&plain), StatusCode::OK, "plain")
+        .await;
+    let id = other["runId"].as_str().unwrap();
+    let error = server
+        .request(
+            &format!("runs/{id}/github-comments"),
+            None,
+            StatusCode::CONFLICT,
+        )
+        .await;
+    assert!(error["error"].as_str().unwrap().contains("no GitHub link"));
+    server.wait(id).await;
 }
 
 #[tokio::test]
