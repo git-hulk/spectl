@@ -1,6 +1,6 @@
 ---
 name: spectl workbench
-description: Flat, light workbench where each task is a patch waiting for a signature
+description: Flat, light workbench where each task is a patch waiting for a decision
 colors:
   paper: "#ffffff"
   ink: "#15181c"
@@ -64,16 +64,6 @@ typography:
     fontSize: "12px"
     fontWeight: 400
     lineHeight: 1.5
-  sign-off:
-    fontFamily: 'ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace'
-    fontSize: "14px"
-    fontWeight: 700
-    lineHeight: 1.5
-  trailer:
-    fontFamily: 'ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace'
-    fontSize: "14px"
-    fontWeight: 400
-    lineHeight: "28px"
   code:
     fontFamily: 'ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace'
     fontSize: "12px"
@@ -129,14 +119,14 @@ components:
   inbox-row-selected:
     backgroundColor: "{colors.ink}"
     textColor: "{colors.paper}"
-  trailer:
+  result:
     textColor: "{colors.ink}"
-    typography: "{typography.trailer}"
+    typography: "{typography.body}"
     height: "28px"
-  sign-off-line:
+  action-bar:
     backgroundColor: "{colors.paper}"
     textColor: "{colors.ink}"
-    typography: "{typography.sign-off}"
+    typography: "{typography.body}"
     padding: "9px 0"
     height: "62px"
   severity-blocking:
@@ -198,7 +188,7 @@ components:
 
 **Creative North Star: "The Unsigned Patch"**
 
-Each task is a patch waiting for a signature. The page borrows from patch email: a subject line, trailers that say who built, tested and reviewed the change, a diffstat, a sign-off line, then the diff. The task list is an inbox, with unsigned patches first.
+Each task is a patch waiting for a decision. The page borrows from patch email: a subject line, the result of every implementer, check and reviewer, a diffstat, an action bar, then the diff. The task list is an inbox, with unsigned patches first.
 
 The surface is plain on purpose. It is white, flat and light only, with near-black text, square corners and thin gray rules. Four type sizes and two weights cover every page. Color appears where a status, an action or a diff needs it, so the reader's eye goes to the decision that is waiting.
 
@@ -208,8 +198,8 @@ It is a dense desktop tool for one developer, with English copy. Windows from 70
 - White ground, ink text, square corners, no elevation
 - Four sizes and two weights, with bold kept for headings and unsigned work
 - Status color on icons and tints, while the text beside it stays ink or gray
-- Monospace trailers, paths, hashes and code against a sans-serif interface
-- A sign-off line between two ink rules that stays in view while the diff scrolls
+- Monospace paths, hashes and code against a sans-serif interface
+- An action bar that stays in view while the diff scrolls
 - Selected list rows inverted to white on ink
 
 ## Colors
@@ -230,8 +220,8 @@ Ink on white with one blue for actions and three status hues. The frontmatter ho
 
 ### Neutral
 - **Paper** (#ffffff): Every page, row, dialog and field.
-- **Ink** (#15181c): Text, the sign-off rules, the dialog border, the active tab underline and the fill of a selected row.
-- **Muted Gray** (#59636e): Metadata, timestamps, trailer names, inactive tabs and placeholders.
+- **Ink** (#15181c): Text, the dialog border, the active tab underline and the fill of a selected row.
+- **Muted Gray** (#59636e): Metadata, timestamps, inactive tabs and placeholders.
 - **Rule Gray** (#d9dde2): 1px dividers between rows, sections and columns.
 - **Wire Gray** (#8b949e): Borders of buttons, fields and graph nodes, and graph wires.
 - **Soft Gray** (#f3f5f7): Hover, neutral notes, command output, inline code in agent text and P3 badges.
@@ -284,8 +274,6 @@ One palette for diffs, code blocks, commands and their output. In logs, passed r
 - **Small title** (700, 14px, 1.4): Inbox groups, project names in the inbox, finding titles, failure headings, and the round, activity and feedback headings in Round history.
 - **Body** (400, 14px, 1.5): Text, controls, table rows and statuses. Agent text uses a line height of 1.6 and stops at 75ch.
 - **Label** (400, 12px, 1.5): Metadata under a title, model names, table facts, graph details and hints.
-- **Sign-off** (700, 14px, 1.5, mono): The `Signed-off-by:` and `Reviewed-by:` labels on the sign-off line.
-- **Trailer** (400, 14px, 28px, mono): Trailer names, people and results.
 - **Code** (400, 12px, 1.5, mono): Paths, hashes, the target branch selector, the diffstat and severity badges. Diffs use a 20px line and command output uses 1.6.
 
 The wordmark and the search field on All tasks use 16px at regular weight.
@@ -293,29 +281,29 @@ The wordmark and the search field on All tasks use 16px at regular weight.
 ### Named Rules
 **The Four Sizes Rule.** Use 24, 16, 14 or 12px. Nothing sits between them.
 
-**The Unsigned Is Bold Rule.** Bold is for headings, tasks awaiting sign-off and the sign-off label. A task title loses its bold once the task no longer waits for a signature. Agent-written Markdown keeps its own bold.
+**The Unsigned Is Bold Rule.** Bold is for headings and tasks awaiting sign-off. A task title loses its bold once the task no longer waits for a decision. Agent-written Markdown keeps its own bold.
 
-**The Git Is Mono Rule.** Monospace is for trailers, paths, hashes, code and command output. Times are sans-serif, and so are model names outside the trailers.
+**The Git Is Mono Rule.** Monospace is for paths, hashes, code and command output. Times and model names are sans-serif.
 
 ## Layout
 
 A sticky inbox rail on the left and one scrolling page on the right, split by a 1px rule. The rail is 23% of the window, between 264px and 330px. The page has a 36px gutter and stops at 1560px. The Add project form stops at 760px.
 
-A task page reads top to bottom: title and actions, one line of metadata, view tabs, then the view. Changes and Review place trailers on the left and the diffstat or findings on the right behind a 1px rule, then the sign-off line, then the diff.
+A task page reads top to bottom: title and actions, one line of metadata, view tabs, then the view. Changes and Review place results on the left and the diffstat or findings on the right behind a 1px rule, then the action bar, then the diff.
 
 Rows are dense: 36px for rail links and folders, 40px for project names and single-track timeline rows, 46px for table rows. There is no spacing scale in the code. The recurring distances are the ones in the frontmatter.
 
-Sticky parts stack in a fixed order: alerts, sign-off line (62px), then the current file header. Dialog footers stick to the bottom of the dialog. Wide graphs and code scroll inside their own box.
+Sticky parts stack in a fixed order: alerts, action bar (62px), then the current file header. Dialog footers stick to the bottom of the dialog. Wide graphs and code scroll inside their own box.
 
-- **1400px and up:** trailers get a wider share beside the diffstat. The GitHub panel sits beside the page, and up to 1800px the page then uses the 1180px layout.
-- **1180px and below:** 24px gutter. The diffstat drops below the trailers. Round history and review notes become one column.
+- **1400px and up:** results get a wider share beside the diffstat. The GitHub panel sits beside the page, and up to 1800px the page then uses the 1180px layout.
+- **1180px and below:** 24px gutter. The diffstat drops below the results. Round history and review notes become one column.
 - **940px and below:** 226px rail, 20px gutter. Timeline rows drop the model name and keep the runtime logo. Inbox rows drop the project or workflow, and the task table drops the workflow and source.
-- **800px and below:** 196px rail, 18px gutter and a narrower branch selector. Trailers drop the model name too.
+- **800px and below:** 196px rail, 18px gutter and no label on the branch selector. Results drop the model name too.
 - **700px:** the minimum page width. Narrower windows scroll sideways.
 
 ## Elevation & Depth
 
-Flat. There are no elevation shadows, gradients or blurs. Structure comes from 1px gray rules, and emphasis comes from the 2px ink rules around the sign-off line. A dialog is separated by its 1px ink border and a 45% ink backdrop.
+Flat. There are no elevation shadows, gradients or blurs. Structure comes from 1px gray rules. A dialog is separated by its 1px ink border and a 45% ink backdrop.
 
 Soft gray marks hover, notes and command output. It never sits behind a group of content as a card.
 
@@ -328,7 +316,7 @@ The underlines on tabs and the search field are drawn with a hard-edged shadow o
 
 Every corner is square (0px), including buttons, fields, badges, dialogs and graph nodes. Checkboxes and select arrows keep the browser's own shape and take the action blue.
 
-Lines have fixed meanings. A solid 1px rule divides. A 2px ink rule frames the sign-off line. A dashed gray border or wire is work that has not run or was stopped. A dashed red loop above a graph node is a rejected round.
+Lines have fixed meanings. A solid 1px rule divides. A dashed gray border or wire is work that has not run or was stopped. A dashed red loop above a graph node is a rejected round.
 
 Icons are one drawn set: 24-unit grid, 1.85 stroke, round caps and joins, no fill, in the current text color. They are 16px by default, 14px beside a status and 12px inside a graph node. The Claude, Codex and spectl runtime logos are 14px and keep their official colors.
 
@@ -364,19 +352,18 @@ The linked issue or PR, beside the task. It starts open from 1400px and stays cl
 - **Edited on GitHub:** A soft gray note with a link that switches between the two versions.
 - **Comments:** A 16px heading with "Not sent to agents" in small gray, then one entry per comment between gray rules: author, linked date and review decision, the file and line in monospace, then the text. Long comments stop after eight lines with a link to expand.
 
-### Trailers
-Who built, tested and reviewed the patch, in Git's own format.
-- **Row:** A gray `Implemented-by:`, `Tested-by:` or `Reviewed-by:` label, the role in ink with its runtime logo and model, then the result. Rows are 28px high.
-- **Result:** A colored icon and an underlined word that opens the evidence. The underline thickens on hover. A 12px gray sans-serif note adds counts such as "1 suggestion".
+### Results
+What every implementer, check and reviewer concluded.
+- **Row:** The role or check name in ink with its runtime logo and model, then the result. Rows are 28px high and follow the order of the workflow.
+- **Result:** A colored icon and an underlined word that opens the evidence. The underline thickens on hover. A 12px gray note adds counts such as "1 suggestion".
 - **Beside it:** The diffstat in Changes, with counts and plus and minus marks per file. The findings list in Review.
 
-### Sign-off Line
+### Action Bar
 Where the reader decides.
-- **Style:** White, at least 62px high, between two 2px ink rules. It sticks to the top while the diff scrolls.
-- **Label:** `Signed-off-by:` in Changes. `Reviewed-by:` in Review for a finished GitHub PR review.
-- **Blank:** A 1px ink line waits for the signature. It can hold a short gray message such as why there is nothing to sign.
-- **Actions:** In Changes, the target branch, Ask agent and the blue merge button. In Review, Approve and Comment. Comment is blue when changes were requested, otherwise Approve is.
-- **Signed:** A green check and "Merged into local main" replace the blank. After a merge in the current view it wipes in from the left over 0.5s. With reduced motion it appears at once.
+- **Style:** White, at least 62px high, between two 1px gray rules. It sticks to the top while the diff scrolls.
+- **Left:** The target branch in Changes. After a decision, a green check with "Merged into local main" or "Approved on GitHub". Without changes to merge, a short message that says why.
+- **Right:** In Changes, Ask agent and the blue merge button. In Review of a finished GitHub PR, Approve and Comment. Comment is blue when changes were requested, otherwise Approve is.
+- **Nothing to decide:** Review leaves the bar out.
 
 ### Status
 - **Style:** A 14px icon, a 6px gap and a word. Green, red and ochre go on the icon only. Running, waiting, stopped and completed icons take the text color.
@@ -412,7 +399,7 @@ Used on All tasks and the project page.
 - **Empty:** One gray sentence.
 
 ### Diffs and Threads
-- **File:** A 36px header that sticks below the sign-off line, then a unified diff in 12px monospace on 20px lines.
+- **File:** A 36px header that sticks below the action bar, then a unified diff in 12px monospace on 20px lines.
 - **Thread:** White, between two gray rules, directly under the line it explains. It shows the reviewer, runtime, line and severity, then a bold title and the text.
 - **Comment button:** A 20px blue square with a white comment icon in the gutter. It appears on line hover or focus when the patch can still go back to an agent.
 
@@ -443,7 +430,7 @@ Used for starting a task and for confirming anything that changes a branch, dele
 - **Do** pair every status with a word or an icon, and give an icon on its own an accessible name.
 - **Do** keep status words in ink or gray and put the color on the icon or the tint behind it.
 - **Do** invert selected rows in lists, and use an ink outline in Graph and Timeline so the status color stays visible.
-- **Do** keep the sign-off line in view above the diff.
+- **Do** keep the action bar in view above the diff.
 - **Do** use white, regular-weight text on the blue and red buttons.
 - **Do** show runtime logos in their official colors.
 - **Do** keep diffs in the Primer light colors, with line numbers and plus and minus signs.

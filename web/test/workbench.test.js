@@ -9,7 +9,7 @@ import { syncReviewFindings } from '../src/ui.js'
 import { commentList, feedbackRequest } from '../src/feedback.js'
 import { align } from '../src/patch.js'
 import { searchTasks, taskFilters } from '../src/tasks.js'
-import { signatures } from '../src/signoff.js'
+import { taskResults } from '../src/results.js'
 
 globalThis.IntersectionObserver = class {}
 const { diagnostic, failureOutput, roundFailures } = await import('../src/evidence.js')
@@ -159,7 +159,7 @@ test('a task opens where its next decision is made', () => {
   assert.equal(firstView({ workflow: review, state: 'RUNNING' }), 'graph')
 })
 
-test('sign-off trailers use the latest round of every shard', () => {
+test('task results use the latest round of every shard', () => {
   const role = (name) => ({ name, runtime: 'claude' })
   const activity = (stage, role, shard, round, passed) =>
     ({ stage, role, shard, round, startMs: round * 1000, endMs: round * 1000 + 500, passed })
@@ -182,7 +182,7 @@ test('sign-off trailers use the latest round of every shard', () => {
       reviews: [verdict('a', 1, [{ severity: 'P1' }]), verdict('a', 2, []), verdict('b', 1, [{ severity: 'P3' }])],
     },
   }
-  const reviewer = (scope) => signatures(task, makeLanes(task), scope).find((s) => s.by === 'Reviewed-by')
+  const reviewer = (scope) => taskResults(task, makeLanes(task), scope).find((s) => s.kind === 'review')
   assert.equal(reviewer().result[0], 'Approved')
   assert.equal(reviewer().note, '1 suggestion')
   assert.equal(reviewer({ shard: 'a', round: 1 }).result[0], 'Changes requested')

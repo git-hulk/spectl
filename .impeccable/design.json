@@ -24,7 +24,7 @@
         "role": "neutral",
         "displayName": "Ink",
         "canonical": "#15181c",
-        "description": "Text, the sign-off rules, the dialog border, the active tab underline and the fill of a selected row.",
+        "description": "Text, the dialog border, the active tab underline and the fill of a selected row.",
         "tonalRamp": [
           "oklch(15% 0.004 256)",
           "oklch(27% 0.007 256)",
@@ -40,7 +40,7 @@
         "role": "neutral",
         "displayName": "Muted Gray",
         "canonical": "#59636e",
-        "description": "Metadata, timestamps, trailer names, inactive tabs and placeholders.",
+        "description": "Metadata, timestamps, inactive tabs and placeholders.",
         "tonalRamp": [
           "oklch(15% 0.01 251)",
           "oklch(27% 0.016 251)",
@@ -586,14 +586,6 @@
         "displayName": "Label",
         "purpose": "Metadata, model names, table facts, graph details and hints."
       },
-      "sign-off": {
-        "displayName": "Sign-off",
-        "purpose": "The label on the sign-off line."
-      },
-      "trailer": {
-        "displayName": "Trailer",
-        "purpose": "Trailer names, people and results."
-      },
       "code": {
         "displayName": "Code",
         "purpose": "Paths, hashes, code, command output, the diffstat and severity badges."
@@ -601,11 +593,6 @@
     },
     "shadows": [],
     "motion": [
-      {
-        "name": "sign",
-        "value": "0.5s cubic-bezier(0.16, 1, 0.3, 1)",
-        "purpose": "The signature wipes in from the left after a merge. Off with reduced motion."
-      },
       {
         "name": "spin",
         "value": "1s linear infinite",
@@ -677,20 +664,20 @@
       "css": ".ds-inbox{width:330px;max-width:100%}.ds-mail{display:block;width:100%;padding:8px 18px 9px;border:0;border-radius:0;background:var(--paper);color:var(--ink);font:14px/1.5 var(--sans);text-align:left;cursor:pointer}.ds-mail b{display:block;font-weight:400;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ds-unsigned b{font-weight:700}.ds-mail small{display:flex;align-items:center;gap:12px;margin-top:2px;font-size:12px;color:var(--muted);white-space:nowrap}.ds-mail time{margin-left:auto}.ds-mail:hover:not([aria-current=true]){background:var(--soft)}.ds-mail[aria-current=true]{--paper:#15181c;--ink:#fff;--muted:#c6cdd5;--good:#7ee29a;--bad:#ffa39d;--changes:#f4c75c;--focus:#9cc2ff}.ds-mail:focus-visible{outline:2px solid var(--focus);outline-offset:-3px}.ds-mail .ds-status{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.ds-mail .ds-status svg{width:14px;height:14px;flex:none}.ds-mail .ds-good svg{color:var(--good)}.ds-mail .ds-bad svg{color:var(--bad)}.ds-mail .ds-changes svg{color:var(--changes)}"
     },
     {
-      "name": "Trailers",
+      "name": "Results",
       "kind": "custom",
-      "refersTo": "trailer",
-      "description": "Who implemented, tested and reviewed the patch. Each result opens its evidence.",
-      "html": "<dl class=\"ds-trailers\"><div><dt>Implemented-by:</dt><dd>backend <span class=\"ds-runtime\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z\" fill=\"#D97757\" fill-rule=\"nonzero\"></path></svg><span>opus-5.6</span></span></dd><dd><button type=\"button\"><span class=\"ds-status \"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 12l5 5L20 6\"/></svg>Completed</span></button></dd></div><div><dt>Tested-by:</dt><dd>unit_test </dd><dd><button type=\"button\"><span class=\"ds-status ds-good\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M7.5 12l3 3 6-6\"/></svg>Passed</span></button></dd></div><div><dt>Reviewed-by:</dt><dd>design <span class=\"ds-runtime\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z\" fill=\"#D97757\" fill-rule=\"nonzero\"></path></svg><span>Default model</span></span></dd><dd><button type=\"button\"><span class=\"ds-status ds-changes\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z\"/></svg>Changes requested</span></button><small>1 blocking</small></dd></div></dl>",
-      "css": ".ds-trailers{display:grid;grid-template-columns:max-content max-content minmax(0,1fr);column-gap:18px;margin:0;font:14px/28px var(--mono);color:var(--ink)}.ds-trailers>div{display:grid;grid-column:1/-1;grid-template-columns:subgrid}.ds-trailers dt{color:var(--muted)}.ds-trailers dd{display:flex;gap:12px;margin:0;white-space:nowrap}.ds-trailers button{padding:0;border:0;background:none;font:inherit;color:inherit;cursor:pointer}.ds-trailers button .ds-status{text-decoration:underline 1px;text-underline-offset:4px}.ds-trailers button:hover .ds-status{text-decoration-thickness:2px}.ds-trailers button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}.ds-trailers small{font:12px/28px var(--sans);color:var(--muted)}.ds-trailers .ds-status{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.ds-trailers .ds-status svg{width:14px;height:14px;flex:none}.ds-trailers .ds-good svg{color:var(--good)}.ds-trailers .ds-bad svg{color:var(--bad)}.ds-trailers .ds-changes svg{color:var(--changes)}.ds-trailers .ds-runtime{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)}.ds-trailers .ds-runtime svg{width:14px;height:14px;flex:none}"
+      "refersTo": "result",
+      "description": "The latest result of every implementer, check and reviewer. Each one opens its evidence.",
+      "html": "<dl class=\"ds-results\"><div><dt>backend <span class=\"ds-runtime\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z\" fill=\"#D97757\" fill-rule=\"nonzero\"></path></svg><span>opus-5.6</span></span></dt><dd><button type=\"button\"><span class=\"ds-status \"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 12l5 5L20 6\"/></svg>Completed</span></button></dd></div><div><dt>unit_test </dt><dd><button type=\"button\"><span class=\"ds-status ds-good\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M7.5 12l3 3 6-6\"/></svg>Passed</span></button></dd></div><div><dt>design <span class=\"ds-runtime\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z\" fill=\"#D97757\" fill-rule=\"nonzero\"></path></svg><span>Default model</span></span></dt><dd><button type=\"button\"><span class=\"ds-status ds-changes\"><svg aria-hidden=\"true\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z\"/></svg>Changes requested</span></button><small>1 blocking</small></dd></div></dl>",
+      "css": ".ds-results{display:grid;grid-template-columns:max-content minmax(0,1fr);column-gap:24px;margin:0;font:14px/28px var(--sans);color:var(--ink)}.ds-results>div{display:grid;grid-column:1/-1;grid-template-columns:subgrid}.ds-results :is(dt,dd){display:flex;gap:12px;margin:0;white-space:nowrap}.ds-results button{padding:0;border:0;background:none;font:inherit;color:inherit;cursor:pointer}.ds-results button .ds-status{text-decoration:underline 1px;text-underline-offset:4px}.ds-results button:hover .ds-status{text-decoration-thickness:2px}.ds-results button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}.ds-results small{font:12px/28px var(--sans);color:var(--muted)}.ds-results .ds-status{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.ds-results .ds-status svg{width:14px;height:14px;flex:none}.ds-results .ds-good svg{color:var(--good)}.ds-results .ds-bad svg{color:var(--bad)}.ds-results .ds-changes svg{color:var(--changes)}.ds-results .ds-runtime{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)}.ds-results .ds-runtime svg{width:14px;height:14px;flex:none}"
     },
     {
-      "name": "Sign-off Line",
+      "name": "Action Bar",
       "kind": "custom",
-      "refersTo": "sign-off-line",
-      "description": "The blank waits for the developer and stays in view above the diff.",
-      "html": "<div class=\"ds-signoff\" role=\"group\" aria-label=\"Sign off\"><strong>Signed-off-by:</strong><span class=\"ds-blank\"></span><button type=\"button\" class=\"ds-so-btn\">Ask agent</button><button type=\"button\" class=\"ds-so-btn ds-so-primary\">Merge into main</button></div>",
-      "css": ".ds-signoff{display:flex;align-items:center;gap:10px;min-height:62px;padding:9px 0;background:var(--paper);color:var(--ink);border-block:2px solid var(--ink)}.ds-signoff strong{margin-right:6px;font:700 14px/1.5 var(--mono)}.ds-blank{flex:1;min-width:40px;min-height:21px;margin-right:6px;border-bottom:1px solid var(--ink)}.ds-so-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;padding:0 16px;border:1px solid var(--wire);border-radius:0;background:var(--paper);color:var(--ink);font:14px/1.5 var(--sans);white-space:nowrap;cursor:pointer}.ds-so-btn:focus-visible{outline:2px solid var(--focus);outline-offset:2px}.ds-so-btn:disabled{opacity:.5;cursor:default}.ds-so-btn:hover{background:var(--soft)}.ds-so-primary{background:var(--action);border-color:var(--action);color:#fff}.ds-so-primary:hover{background:var(--action-hover);border-color:var(--action-hover)}"
+      "refersTo": "action-bar",
+      "description": "The target branch and the decision. It stays in view above the diff.",
+      "html": "<div class=\"ds-bar\" role=\"group\" aria-label=\"Merge\"><label>Target branch <select><option>main (current)</option></select></label><button type=\"button\" class=\"ds-bar-btn\">Ask agent</button><button type=\"button\" class=\"ds-bar-btn ds-bar-primary\">Merge into main</button></div>",
+      "css": ".ds-bar{display:flex;align-items:center;gap:10px;min-height:62px;padding:9px 0;background:var(--paper);color:var(--ink);border-block:1px solid var(--line)}.ds-bar label{display:flex;align-items:center;gap:8px;margin-right:auto;font:12px/1.5 var(--sans);color:var(--muted);white-space:nowrap}.ds-bar select{height:36px;padding:0 8px;border:1px solid var(--wire);border-radius:0;background:var(--paper);color:var(--ink);font:12px var(--mono)}.ds-bar-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;padding:0 16px;border:1px solid var(--wire);border-radius:0;background:var(--paper);color:var(--ink);font:14px/1.5 var(--sans);white-space:nowrap;cursor:pointer}.ds-bar-btn:focus-visible{outline:2px solid var(--focus);outline-offset:2px}.ds-bar-btn:disabled{opacity:.5;cursor:default}.ds-bar-btn:hover{background:var(--soft)}.ds-bar-primary{background:var(--action);border-color:var(--action);color:#fff}.ds-bar-primary:hover{background:var(--action-hover);border-color:var(--action-hover)}"
     },
     {
       "name": "Status and Severity",
@@ -735,13 +722,13 @@
   ],
   "narrative": {
     "northStar": "The Unsigned Patch",
-    "overview": "Each task is a patch waiting for a signature. The page borrows from patch email: a subject line, trailers that say who built, tested and reviewed the change, a diffstat, a sign-off line, then the diff. The task list is an inbox, with unsigned patches first.\n\nThe surface is plain on purpose. It is white, flat and light only, with near-black text, square corners and thin gray rules. Four type sizes and two weights cover every page. Color appears where a status, an action or a diff needs it, so the reader's eye goes to the decision that is waiting.\n\nIt is a dense desktop tool for one developer, with English copy. Windows from 700px wide are supported. Phones are out of scope.",
+    "overview": "Each task is a patch waiting for a decision. The page borrows from patch email: a subject line, the result of every implementer, check and reviewer, a diffstat, an action bar, then the diff. The task list is an inbox, with unsigned patches first.\n\nThe surface is plain on purpose. It is white, flat and light only, with near-black text, square corners and thin gray rules. Four type sizes and two weights cover every page. Color appears where a status, an action or a diff needs it, so the reader's eye goes to the decision that is waiting.\n\nIt is a dense desktop tool for one developer, with English copy. Windows from 700px wide are supported. Phones are out of scope.",
     "keyCharacteristics": [
       "White ground, ink text, square corners, no elevation",
       "Four sizes and two weights, with bold kept for headings and unsigned work",
       "Status color on icons and tints, while the text beside it stays ink or gray",
-      "Monospace trailers, paths, hashes and code against a sans-serif interface",
-      "A sign-off line between two ink rules that stays in view while the diff scrolls",
+      "Monospace paths, hashes and code against a sans-serif interface",
+      "An action bar that stays in view while the diff scrolls",
       "Selected list rows inverted to white on ink"
     ],
     "rules": [
@@ -762,12 +749,12 @@
       },
       {
         "name": "The Unsigned Is Bold Rule",
-        "body": "Bold is for headings, tasks awaiting sign-off and the sign-off label. A task title loses its bold once the task no longer waits for a signature. Agent-written Markdown keeps its own bold.",
+        "body": "Bold is for headings and tasks awaiting sign-off. A task title loses its bold once the task no longer waits for a decision. Agent-written Markdown keeps its own bold.",
         "section": "typography"
       },
       {
         "name": "The Git Is Mono Rule",
-        "body": "Monospace is for trailers, paths, hashes, code and command output. Times are sans-serif, and so are model names outside the trailers.",
+        "body": "Monospace is for paths, hashes, code and command output. Times and model names are sans-serif.",
         "section": "typography"
       },
       {
@@ -780,7 +767,7 @@
       "Do pair every status with a word or an icon, and give an icon on its own an accessible name.",
       "Do keep status words in ink or gray and put the color on the icon or the tint behind it.",
       "Do invert selected rows in lists, and use an ink outline in Graph and Timeline so the status color stays visible.",
-      "Do keep the sign-off line in view above the diff.",
+      "Do keep the action bar in view above the diff.",
       "Do use white, regular-weight text on the blue and red buttons.",
       "Do show runtime logos in their official colors.",
       "Do keep diffs in the Primer light colors, with line numbers and plus and minus signs."

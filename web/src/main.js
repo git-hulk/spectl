@@ -13,7 +13,7 @@ import { diagnostic, failureOutput, finalAnswer, findingDetails, liveOutput, rep
 import { changedFiles, patchHtml, reviewFile } from './diff.js'
 import { commentList, editLine, feedbackRequest } from './feedback.js'
 import { addProjectForm, initialSelection, linkedTask, projectLabel, recentTasks, taskLink } from './projects.js'
-import { diffStat, plural, shortPath, signatures, trailers } from './signoff.js'
+import { diffStat, plural, resultList, shortPath, taskResults } from './results.js'
 import { inboxRow, searchTasks, taskFilters, taskTable, taskTitle } from './tasks.js'
 
 // The GitHub panel covers part of the task in a narrower window.
@@ -31,7 +31,6 @@ let projects = [],
   draft,
   diffError = '',
   updated,
-  signing,
   github = { open: besideTask.matches && !localStorage.getItem('spectl-github-closed') },
   epoch = 0
 const projectApi = (id, path, ...args) => requestApi('projects/' + id + '/' + path, ...args)
@@ -102,7 +101,7 @@ function render() {
   // The graph and timeline measure the space beside the panel.
   renderGithub()
   const active = document.activeElement
-  const fromSignoff = active.closest('.signoff')
+  const fromActionBar = active.closest('.action-bar')
   const details = [...document.querySelectorAll('#inspector details[open][id]')].map((d) => d.id)
   const previous = $('.live-output')
   const offset = previous && previous.scrollTop + previous.clientHeight < previous.scrollHeight - 1
@@ -163,7 +162,7 @@ function render() {
   if (active.dataset.action && !active.isConnected && !dialog.open) {
     const target = `[data-action="${CSS.escape(active.dataset.action)}"]`
     const region = active.closest('#inspector') ? '#inspector ' : ''
-    const landing = $(region + target) || $(target) || (fromSignoff && $('.signoff')) || $('.tab[aria-current]')
+    const landing = $(region + target) || $(target) || (fromActionBar && $('.action-bar')) || $('.tab[aria-current]')
     landing?.focus({ preventScroll: true })
   }
 }
@@ -330,7 +329,12 @@ function reviewedPR() {
   return task.hostState === 'finished' && ['PASSED', 'FAST_FAIL'].includes(task.state) && task.trace.pullRequest
 }
 
-function githubSignoff() {
+function actionBar(label, status, actions = '') {
+  return status || actions ? `<div class="action-bar" role="group" aria-label="${label}" tabindex="-1">
+    <div class="bar-status">${status}</div>${actions ? `<div class="bar-actions">${actions}</div>` : ''}</div>` : ''
+}
+
+function githubActions() {
   const pr = reviewedPR()
   if (!pr) return ''
   const approved = pr.reviews.some((r) => r.event === 'APPROVE')
@@ -338,12 +342,9 @@ function githubSignoff() {
   const objections = changesRequested(task)
   const comment = button('github-comment', 'Comment', '', 'btn' + (objections ? ' primary' : ''))
   const approve = approved ? '' : button('github-approve', 'Approve', '', 'btn' + (objections ? '' : ' primary'))
-  return `<div class="signoff" role="group" aria-label="Review on GitHub" tabindex="-1">
-    <strong>Reviewed-by:</strong>
-    ${approved ? `<span class="signature">${badge('Approved on GitHub', 'good', 'ok')}</span>` : '<span class="signature blank"></span>'}
-    <div class="sign-actions">
-      ${latest ? `<a href="${esc(pr.url)}#pullrequestreview-${latest.id}" target="_blank" rel="noreferrer">View posted review</a>` : ''}
-      ${objections ? approve + comment : comment + approve}</div></div>`
+  const posted = latest ? `<a href="${esc(pr.url)}#pullrequestreview-${latest.id}" target="_blank" rel="noreferrer">View posted review</a>` : ''
+  return actionBar('Review on GitHub', (approved ? badge('Approved on GitHub', 'good', 'ok') : '') + posted,
+    objections ? approve + comment : comment + approve)
 }
 
 function updateReviewSelection(changed) {
@@ -486,7 +487,7 @@ function review() {
       ${failures.map((s) => failureOutput(s, check, integration)).join('')}</div></div>`)
   }
   const other = items.length ? feedback.filter((f) => !items.some((v) => f.includes('][' + v.role + ']'))) : []
-  const signed = signatures(task, lanes, { shard: l.shard.id, round: p.round })
+  const results = taskResults(task, lanes, { shard: l.shard.id, round: p.round })
   const index = issues.length ? `<section class="index" aria-label="Findings"><p>${plural(issues.length, 'finding')}</p><ul>${issues.map((f) =>
     `<li>${button('thread-' + f.index, `<span class="severity${f.severity === 'P3' ? ' advisory' : ''}">${esc(f.severity)}</span>
       <span class="finding-title">${output(f.title, true)}</span><code>${esc(shortPath(f.file, 1))}${f.line ? ':' + esc(f.line) : ''}</code>`,
@@ -497,8 +498,8 @@ function review() {
     <div id="inspector" data-key="${esc(task.runId + ' ' + l.shard.id + ' ' + p.round)}" aria-live="polite">
       ${l.shard.rounds.length > 1 || shards.length > 1 || p.round > 1 ? `<div class="between proof-header"><div class="group"><h2>${l.name}</h2>${roundStatus(l, p)}
         ${p.round !== l.last.round ? '<small>Past round</small>' : ''}</div>${roundButtons(l, p)}</div>` : ''}
-      <div class="letter">${trailers(signed, (s) => s.by === 'Reviewed-by' ? authors.has(s.name) && 'note-' + esc(s.name) : s.part?.key && 'show-graph-' + s.part.key)}${index}</div>
-      ${githubSignoff()}
+      <div class="letter">${resultList(results, (s) => s.kind === 'review' ? authors.has(s.name) && 'note-' + esc(s.name) : s.part?.key && 'show-graph-' + s.part.key)}${index}</div>
+      ${githubActions()}
       ${progress}
       ${turns.some((a) => a.kind === 'review') || items.length ? reviewCode(l.shard.id, p.round, files, items.length) : ''}
       <section class="notes" aria-label="Notes"><h2>Notes</h2>
@@ -514,13 +515,11 @@ function nextUnsigned() {
 }
 
 function changes() {
-  const signed = trailers(signatures(task, lanes), (s) =>
-    s.part?.key && (s.by === 'Reviewed-by' ? 'show-review-' : 'show-graph-') + s.part.key)
+  const results = resultList(taskResults(task, lanes), (s) =>
+    s.part?.key && (s.kind === 'review' ? 'show-review-' : 'show-graph-') + s.part.key)
   const range = task.candidateSha && diff ? `<code title="${diff.baseSha} → ${diff.candidateSha}">${diff.baseSha.slice(0, 10)}..${diff.candidateSha.slice(0, 10)}</code>` : ''
-  const letter = `<div class="letter">${signed}${diff ? diffStat(diff.files, range) : ''}</div>`
-  const line = (signature, actions = '') => `<div class="signoff" role="group" aria-label="Sign off" tabindex="-1">
-    <strong>Signed-off-by:</strong>${signature}${actions ? `<div class="sign-actions">${actions}</div>` : ''}</div>`
-  const blank = (text = '') => `<span class="signature blank">${text}</span>`
+  const letter = `<div class="letter">${results}${diff ? diffStat(diff.files, range) : ''}</div>`
+  const bar = (status, actions) => actionBar('Merge', status, actions)
 
   if (!task.candidateSha) {
     const message = {
@@ -530,20 +529,20 @@ function changes() {
     }[task.delivery] || (running(task)
       ? 'Changes will appear after the configured checks pass.'
       : 'This task has no retained commits.')
-    return letter + line(blank(message))
+    return letter + bar(message)
   }
   const editable = pending(task) && !diff?.rebasing && task.stages.some((s) => s.kind === 'implement')
   const count = draft && [...draft.comments.values()].filter((c) => c.body.trim()).length
   const ask = editable ? button('ask-agent', `Ask agent<span id="comment-count">${count ? ' (' + count + ')' : ''}</span>`) : ''
-  if (diffError) return letter + line(blank(), ask) + `<div class="note bad"><p>${esc(diffError)}</p>${button('tab-changes', 'Retry', 'redo')}</div>`
-  if (!diff) return letter + line(blank('Comparing the base and candidate commits…'))
+  if (diffError) return letter + bar('', ask) + `<div class="note bad"><p>${esc(diffError)}</p>${button('tab-changes', 'Retry', 'redo')}</div>`
+  if (!diff) return letter + bar('Comparing the base and candidate commits…')
   const branch = diff.destination
-  let signature = blank(), picker = '', action = '', note = ''
+  let status = '', action = '', note = ''
   if (task.delivery === 'rebasing' || diff.rebasing) {
-    signature = blank('Rebasing and verifying…')
+    status = 'Rebasing and verifying…'
     note = '<div class="note" role="status">Replaying the reviewed commits and running integration checks in an isolated worktree…</div>'
   } else if (pending(task)) {
-    picker = `<label class="merge-target" for="merge-branch"><span>Target branch</span>
+    status = `<label class="merge-target" for="merge-branch"><span>Target branch</span>
       <select id="merge-branch" aria-label="Target branch">
         ${branch ? '' : '<option selected disabled>Choose a local branch</option>'}
         ${diff.branches.map((b) =>
@@ -567,12 +566,12 @@ function changes() {
   } else {
     const [label, color, glyph] = state(task)
     const text = task.delivery === 'landed' ? 'Merged into local ' + esc(diff.branch) : label
-    signature = `<span class="signature${signing === task.runId ? ' signing' : ''}">${badge(text, color, glyph)}</span>`
+    status = badge(text, color, glyph)
     if (task.delivery === 'landed') action = nextUnsigned()
   }
   const compare = task.trace.followUp && !task.trace.rebase
     ? button('compare-task', 'Compare with previous task', '', 'link') : ''
-  return `${letter}${line(signature, picker + ask + action)}${note}
+  return `${letter}${bar(status, ask + action)}${note}
     ${ask || compare ? `<div class="between patch-hint">${ask ? '<span>Hover over a line and choose the comment icon to leave a note for the agent.</span>' : ''}${compare}</div>` : ''}
     <div class="patch ${editable ? 'editable-patch' : ''}" data-key="${editable}">${diff.html}</div>`
 }
@@ -1092,7 +1091,7 @@ async function selectTask(runId, id = project.id, message = '', missing = false)
   ++epoch // Ignore any poll that started while the new project was loading.
   dialog.close()
   tab = 'graph'
-  selected = signing = ''
+  selected = ''
   reviewDiff = diff = draft = task = null
   github = { open: github.open }
   project = next
@@ -1244,13 +1243,11 @@ async function act(action, control) {
     const name = action.slice(4)
     if (!task.workflow.tabs.includes(name)) return
     tab = name
-    signing = ''
     if (tab === 'changes') await loadDiff()
     else render()
   } else if (action.startsWith('show-')) {
     const [, name, key] = /^show-(\w+?)-(.+)$/.exec(action)
     tab = name
-    signing = ''
     selected = key
     render()
     scrollTo(0, 0)
@@ -1340,7 +1337,6 @@ async function act(action, control) {
     )
   } else if (action === 'land') {
     await api('runs/' + task.runId + '/landings', target)
-    signing = task.runId
     dialog.close()
     await refresh()
     $('#notice').textContent = 'Merged into local ' + target.targetBranch + '.'

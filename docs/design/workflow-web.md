@@ -26,14 +26,14 @@ The registry at `~/.spectl/projects.yaml` stores checkout paths. The workbench r
 
 ## Interface
 
-The workbench presents each task as a patch waiting for a signature. Use English labels on white (#fff), near-black ink, square corners and 1px rules, with no shadows, gradients or tinted cards. A selected row inverts to white on ink. Pair every status with a word or icon.
+The workbench presents each task as a patch waiting for a decision. Use English labels on white (#fff), near-black ink, square corners and 1px rules, with no shadows, gradients or tinted cards. A selected row inverts to white on ink. Pair every status with a word or icon.
 
 Keep color, type and weight to a few fixed choices:
 
 - **Color** sits on status icons, finished steps in Graph and Timeline, and what needs a response. Green and red mark verdicts, ochre marks requested changes, and blue marks links and the primary action. Other text is ink `#15181c` or gray `#59636e`. Runtime logos keep their official colors.
 - **Size** is 24px for the page title, 16px for section headings, 14px for body text and controls, and 12px for details and code.
-- **Bold** is for headings, tasks awaiting sign-off and the sign-off line.
-- **Monospace** is for paths, hashes, code and sign-off trailers. Everything else, including times, uses the sans-serif face. Design for desktop windows from 700px wide. Phones are not supported.
+- **Bold** is for headings and tasks awaiting sign-off.
+- **Monospace** is for paths, hashes and code. Everything else, including times, uses the sans-serif face. Design for desktop windows from 700px wide. Phones are not supported.
 
 The sidebar holds **New task**, **All tasks** and the task list. **Awaiting sign-off** comes first and lists every candidate that can be merged. The remaining runs are grouped by project, newest first, with an active count and `aria-current="true"` on the open task. A task appears once. **All tasks** searches the combined history by title, project, workflow, status or run ID, filters it by outcome and lists the projects. **New task** defaults to the selected project. Switching the project reloads its workflows, branch and baseline.
 
@@ -61,12 +61,12 @@ Display timestamps in the browser's local time zone using a 24-hour clock. In Gr
 
 A task opens where its next decision is made: **Changes** when a candidate awaits sign-off, **Review** when a read-only review has finished or changes were requested, and **Graph** otherwise.
 
-Changes and Review start with Git-style trailers: `Implemented-by`, `Tested-by` and one `Reviewed-by` per reviewer, each with the latest result. Select a result to open its evidence. The trailers describe the recorded run. Merging does not add them to the commits.
+Changes and Review start with the latest result of each implementer, the checks and each reviewer. Select a result to open its evidence.
 
 - **Graph** draws the configured research and design steps, planned shard dependencies by wave and the final verification. Label nodes by stage and show the selected shard title in the inspector. Identify the active role, round and rework. Keep one inspector for the selected node or time segment.
 - **Timeline** aligns real activity intervals on a shared clock axis. Label each row with its stage name and show the selected shard title in the inspector. Keep parallel agents on separate rows and distinguish attempts. Keep the selected shard and round when switching views. Do not synthesize times for imported tasks.
-- **Review** shows the Git diff reviewed for the selected shard and round, including branch and GitHub PR reviews. Group comments directly below the matching old or new line. Put file comments below the file header. Each comment identifies the reviewer, severity and explanation. P0 through P2 block progress. P3 is advisory. For unmatched lines and older tasks, merge overlapping source excerpts or show the reported location when the source is unavailable. List the findings beside the trailers and jump to one in the diff on selection. Show each reviewer's decision and verification note once per round, below the diff. Prior findings remain accessible after rework.
-- **Changes** shows the trailers, a diffstat that links to each file, the `Signed-off-by` line and a file-by-file Git diff. The line holds the target branch, **Ask agent** and the merge action, and stays in view while the diff scrolls. It fills in after a successful merge. The merge dialog shows the full base and candidate identities. Both views use [Diff2Html](https://github.com/rtfpessoa/diff2html) for parsing, file headers, line numbers, matching and rendering. Sanitize its output with DOMPurify. Bundle both libraries locally. Scope the [GitHub Primer](https://github.com/primer/primitives) light diff palette to the diff in each view. Keep unchanged code white. Never infer a patch from agent summaries.
+- **Review** shows the Git diff reviewed for the selected shard and round, including branch and GitHub PR reviews. Group comments directly below the matching old or new line. Put file comments below the file header. Each comment identifies the reviewer, severity and explanation. P0 through P2 block progress. P3 is advisory. For unmatched lines and older tasks, merge overlapping source excerpts or show the reported location when the source is unavailable. List the findings beside the results and jump to one in the diff on selection. Show each reviewer's decision and verification note once per round, below the diff. Prior findings remain accessible after rework.
+- **Changes** shows the results, a diffstat that links to each file, an action bar and a file-by-file Git diff. The bar holds the target branch, **Ask agent** and the merge action, and stays in view while the diff scrolls. After a successful merge it names the branch. The merge dialog shows the full base and candidate identities. Both views use [Diff2Html](https://github.com/rtfpessoa/diff2html) for parsing, file headers, line numbers, matching and rendering. Sanitize its output with DOMPurify. Bundle both libraries locally. Scope the [GitHub Primer](https://github.com/primer/primitives) light diff palette to the diff in each view. Keep unchanged code white. Never infer a patch from agent summaries.
 
 In **New task**, describe a goal or paste one GitHub Issue or PR URL. The workbench uses the signed-in GitHub CLI (`gh`) to preview the link. Links to PR files, commits and comment anchors refer to the whole PR or issue. Any surrounding text stays in **Instructions (optional)**. The preview shows the start of the description. Expand **Full description** to read the rest. If the lookup fails, choose **Retry** or remove the link to continue with just the text.
 

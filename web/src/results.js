@@ -18,15 +18,15 @@ function latest(items) {
   return [...byShard.values()]
 }
 
-// Lists who built, tested and reviewed a task. A shard and round narrow it to one review.
-export function signatures(task, lanes, { shard, round } = {}) {
+// Lists the latest result of every implementer, check and reviewer. A shard and round narrow it to one review.
+export function taskResults(task, lanes, { shard, round } = {}) {
   const inScope = (a) => (!shard || a.shard === shard) && (!round || a.round === round)
   const pieces = [...new Map(lanes.flatMap((l) => l.pieces).filter((p) => p.historical ? !shard : inScope(p))
     .map((p) => [p.key, p])).values()]
   const shards = task.shards.filter((s) => !shard || s.id === shard)
   const plans = task.trace.shards.filter((s) => !shard || s.id === shard)
   const absent = running(task) ? ['Waiting', 'muted', 'clock'] : ['Not run', 'muted', 'clock']
-  const signed = []
+  const list = []
 
   function implementation(stage, role) {
     const own = pieces.filter((p) => p.kind === 'implement' && p.stage === stage.name && p.role === role.name)
@@ -39,10 +39,10 @@ export function signatures(task, lanes, { shard, round } = {}) {
     else if (last?.type === 'block') result = results.failed
     else if (n) result = ['Completed', 'muted', 'check']
     const note = [assigned.length > 1 && plural(assigned.length, 'shard'), n > 1 && plural(n, 'round')]
-    return { by: 'Implemented-by', name: role.name, agent: agent(task, stage, role.name, true), result, note: note.filter(Boolean).join(', '), part: last }
+    return { kind: 'implement', name: role.name, agent: agent(task, stage, role.name, true), result, note: note.filter(Boolean).join(', '), part: last }
   }
 
-  function verification() {
+  function verification(stage) {
     const own = pieces.filter((p) => p.kind === 'verify')
     const integrated = shard ? [] : own.filter((p) => !p.shard)
     const parts = integrated.length ? [integrated.at(-1)] : latest(own)
@@ -58,7 +58,7 @@ export function signatures(task, lanes, { shard, round } = {}) {
     else if (summary) result = summary.startsWith('FAILED') ? results.failed : results.passed
     const rebase = !shard && task.trace.rebase
     if (rebase) result = results.passed
-    return { by: 'Tested-by', name: names.join(', ') || 'spectl', result, note: rebase ? 'after rebase' : '', detail: rebase?.summary, part }
+    return { kind: 'verify', name: names.join(', ') || stage.name, result, note: rebase ? 'after rebase' : '', detail: rebase?.summary, part }
   }
 
   function review(stage, role) {
@@ -75,24 +75,24 @@ export function signatures(task, lanes, { shard, round } = {}) {
       ? ['Changes requested', 'changes', 'comment'] : ['Approved', 'good', 'ok']
     else if (last) result = { ok: ['Approved', 'good', 'ok'], changes: ['Changes requested', 'changes', 'comment'], block: results.failed }[last.type] || results.stopped
     const note = [blocking && blocking + ' blocking', advisory && plural(advisory, 'suggestion')]
-    return { by: 'Reviewed-by', name: role.name, agent: agent(task, stage, role.name, true), result, note: note.filter(Boolean).join(', '), part: last }
+    return { kind: 'review', name: role.name, agent: agent(task, stage, role.name, true), result, note: note.filter(Boolean).join(', '), part: last }
   }
 
   for (const stage of task.stages) {
-    if (stage.kind === 'implement') signed.push(...stage.roles.map((r) => implementation(stage, r)))
-    if (stage.kind === 'verify') signed.push(verification())
-    if (stage.kind === 'review') signed.push(...stage.roles.map((r) => review(stage, r)))
+    if (stage.kind === 'implement') list.push(...stage.roles.map((r) => implementation(stage, r)))
+    if (stage.kind === 'verify') list.push(verification(stage))
+    if (stage.kind === 'review') list.push(...stage.roles.map((r) => review(stage, r)))
   }
-  return signed.filter(Boolean)
+  return list.filter(Boolean)
 }
 
-export function trailers(signed, target) {
-  return `<dl class="trailers">${signed.map((s, i) => {
-    const action = target(s, i)
+export function resultList(list, target) {
+  return `<dl class="results">${list.map((s) => {
+    const action = target(s)
     const result = badge(...s.result) + (s.note ? `<span class="note-text" title="${esc(s.note)}">${esc(s.note)}</span>` : '')
-    const label = `${s.by.replace('-', ' ')} ${s.name}: ${s.result[0]}${s.note ? ', ' + s.note : ''}`
-    return `<div><dt>${s.by}:</dt><dd class="by" title="${esc(s.name)}"><span>${esc(s.name)}</span>${s.agent || ''}</dd>
-      <dd>${action ? button(action, result, '', 'trailer-link', `aria-label="${esc(label)}"`) : result}</dd>
+    const label = `${s.name}: ${s.result[0]}${s.note ? ', ' + s.note : ''}`
+    return `<div><dt title="${esc(s.name)}"><span>${esc(s.name)}</span>${s.agent || ''}</dt>
+      <dd>${action ? button(action, result, '', 'result-link', `aria-label="${esc(label)}"`) : result}</dd>
       ${s.detail ? `<dd class="detail">${esc(s.detail)}</dd>` : ''}</div>`
   }).join('')}</dl>`
 }
