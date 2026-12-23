@@ -2728,8 +2728,8 @@ fn uncommitted_workflows_run_as_local_input() {
         let path = root.join("workflows.yaml");
         let config = fs::read_to_string(&path).unwrap();
         let limited = config.replace(
-            "    runtime: codex\n",
-            "    runtime: codex\n    writablePaths: [\"storage/**\"]\n",
+            "  backend:\n",
+            "  backend:\n    writablePaths: [\"storage/**\"]\n",
         );
         assert_ne!(config, limited);
         fs::write(path, limited).unwrap();
@@ -2764,16 +2764,17 @@ if [ "${0##*/}" = go ]; then grep -q updated storage/kafka/manager.go; exit; fi
 request="$(cat)"
 case "$request" in
   *"name: spectl-orchestrator"*)
-    printf '%s' "$request" > "$0.prompt"
+    printf '%s' "$request" > "$0.orchestrator.prompt"
     echo '{"type":"result","structured_output":{"apiVersion":"spectl/v1alpha1","kind":"FlowPlan","goal":"Update data","design":{"summary":"Plan","contracts":[]},"shards":[{"id":"data","role":"backend","title":"Data","ownedPaths":["storage/kafka/**"],"designNotes":"Update data","acceptanceCriteria":["Updated"]}]}}' ;;
   *"name: spectl-backend"*)
-    printf '%s' "$request" > "$0.prompt"
+    printf '%s' "$request" > "$0.backend.prompt"
     echo '// updated' >> storage/kafka/manager.go
-    printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"{\"summary\":\"Updated\",\"assumptions\":[],\"selfVerified\":true}"}}' ;;
+    echo '{"type":"result","structured_output":{"summary":"Updated","assumptions":[],"selfVerified":true}}' ;;
   *"name: spectl-codebase"*|*"name: spectl-contracts"*)
     echo '{"type":"result","structured_output":{"summary":"Checked data"}}' ;;
   *)
-    echo '{"type":"result","structured_output":{"approved":true,"findings":[],"verificationNote":"Checked"}}' ;;
+    test "${0##*/}" = codex || exit 1
+    printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"{\"approved\":true,\"findings\":[],\"verificationNote\":\"Checked\"}"}}' ;;
 esac
 "#,
         )
@@ -2792,10 +2793,10 @@ esac
         serde_json::from_str(json.split("\n\n").next().unwrap()).unwrap()
     };
     assert_eq!(
-        context("claude")["writablePathsByRole"]["backend"],
+        context("claude.orchestrator")["writablePathsByRole"]["backend"],
         writable
     );
-    let coder = context("codex");
+    let coder = context("claude.backend");
     assert_eq!(coder["role"]["writablePaths"], writable);
     assert_eq!(coder["shard"]["ownedPaths"], json!(["storage/kafka/**"]));
     assert_eq!(coder["protectedPaths"], json!(["workflows.yaml"]));

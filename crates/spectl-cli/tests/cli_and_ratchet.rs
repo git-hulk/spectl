@@ -6,6 +6,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use spectl_core::schema::{SchemaKind, validate_serde_against_schema};
+use spectl_workflow::RuntimeKind;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -130,6 +131,12 @@ fn workflow_init_binds_each_role_to_its_own_project_skill() {
         String::from_utf8_lossy(&update.stderr)
     );
     let updated = spectl_workflow::compile_workflows(&path).unwrap();
+    for name in ["backend", "frontend"] {
+        assert_eq!(updated.roles[name].runtime, RuntimeKind::Claude);
+    }
+    for name in ["design", "correctness", "security"] {
+        assert_eq!(updated.roles[name].runtime, RuntimeKind::Codex);
+    }
     let frontend = &updated.roles["frontend"];
     assert_eq!(frontend.skills, [".agents/skills/spectl-frontend/SKILL.md"]);
     let text = fs::read_to_string(root.join(&frontend.skills[0])).unwrap();

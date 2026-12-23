@@ -22,14 +22,16 @@ roles:
     skills: ["crates/spectl-workflow/skills/spectl-orchestrator/SKILL.md"]
   backend:
     skills: ["crates/spectl-workflow/skills/spectl-backend/SKILL.md"]
-    runtime: codex
     writablePaths: ["crates/**"]
   design:
     skills: ["crates/spectl-workflow/skills/spectl-design/SKILL.md"]
+    runtime: codex
   correctness:
     skills: ["crates/spectl-workflow/skills/spectl-correctness/SKILL.md"]
+    runtime: codex
   security:
     skills: ["crates/spectl-workflow/skills/spectl-security/SKILL.md"]
+    runtime: codex
 
 workflows:
   feature:

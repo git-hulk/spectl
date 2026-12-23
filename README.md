@@ -71,6 +71,8 @@ Commit the code the agents need and review the roles, checks and per-role instru
 
 When creating `workflows.yaml`, the CLI and workbench ask a read-only agent to choose verification commands for Feature and Bug Fixer. The agent looks for documented test targets that handle setup and teardown, such as `make test` for a Go project that needs emulators. spectl tries Claude Code first and can use Codex if the call fails. If neither provides usable commands, spectl falls back to the existing stack defaults. Initialization checks Bash syntax without running the commands. Review them before starting a task.
 
+By default, Claude Code implements changes in Feature and Bug Fixer. Codex reviews design, correctness and security in both Feature and standalone Code Review.
+
 Generated roles can edit any files within their assigned shard except protected paths. Set `writablePaths` on an implementation role to restrict it further. Existing configurations keep their limits. To update an older, unmodified local template, review it first and run `spectl workflow init --force` only if you want to replace it.
 
 When the base commit has no workflow file, the runner uses your local `workflows.yaml` and role skills as they are. These files stay out of the task's changes. Commit them to share them with your team. If the base commit has a workflow file, the local copy must match it. CLI `--commit` and merging into the checked-out branch still require a clean checkout.

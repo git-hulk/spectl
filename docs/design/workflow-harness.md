@@ -34,7 +34,7 @@ Building this deterministic control plane into `spectl` lets projects in any lan
 
 | Decision | Choice | Falsifiable rationale (when another choice wins) |
 | --- | --- | --- |
-| Crate boundary & zero LLM SDK dependency | Place all orchestration logic in a new `crates/spectl-workflow` crate; keep `crates/spectl-core` completely unaware of agent concepts; invoke local `claude`, `codex`, or `custom` commands via OS subprocesses (`stdin` prompt/payload -> JSON Schema-validated `stdout`) | Keeps `spectl-core` small and pure, avoids handling LLM API keys inside `spectl`, and lets teams cross-check work across heterogeneous models per role (e.g., `claude` for `@orchestrator` / `@reviewer` and `codex` for `@implementer`). Built-in HTTP SDKs would only win in environments where no local agent CLI can be installed (and even there, a 20-line wrapper script with `runtime: custom` covers it). |
+| Crate boundary & zero LLM SDK dependency | Place all orchestration logic in a new `crates/spectl-workflow` crate; keep `crates/spectl-core` completely unaware of agent concepts; invoke local `claude`, `codex`, or `custom` commands via OS subprocesses (`stdin` prompt/payload -> JSON Schema-validated `stdout`) | Keeps `spectl-core` small and pure, avoids handling LLM API keys inside `spectl`, and lets teams cross-check work across heterogeneous models per role (by default, `claude` for `@orchestrator` and `@implementer`, and `codex` for `@reviewer`). Built-in HTTP SDKs would only win in environments where no local agent CLI can be installed (and even there, a 20-line wrapper script with `runtime: custom` covers it). |
 | Standalone `workflows.yaml` (decoupled from `spectl.config.yaml`) | Store workflow definitions in a standalone **`workflows.yaml`** (`apiVersion: spectl/v1alpha1`, `kind: Workflows`), initialized with `feature`, `fixes`, and `code-review` workflows; make zero schema changes to `spectl.config.yaml`, loading it on demand only when a `verify` stage declares `profile` | Preserves separation of concerns (API contract environment config vs. engineering team agent orchestration), allows pure library/frontend/CLI repositories without HTTP APIs to run `spectl workflow` without creating `spectl.config.yaml`, and supports feature development, bug fixes, and standalone code review in the same repository. |
 | Top-level shared `roles` pool + stage composition (`roles` / `mode` / `requires`) | Declare a reusable top-level **`roles`** pool in `workflows.yaml`; reference roles inside workflow stages (`research`, `design`, `implement`, `verify`, `review`) via an ordered **`roles: [roleA, roleB]`** list (also accepting `- {"roleA": {...}}` for stage-local overrides or inline roles), control concurrency with **`mode: parallel \| sequential`**, and form a stage DAG with **`requires: [...]`** | Shares role configurations across `feature`, `fixes`, `code-review`, and custom workflows with zero copy-paste while keeping each workflow definition to roughly a dozen lines whose stage flow is obvious at a glance; each stage applies its own worktree checks. |
 | CLI and local workbench | Expose `init`, `list`, `run`, `status`, `web` and `runtime list`. Persist task progress in one SQLite database per checkout. | CLI and browser share the same engine, run IDs and review history. |
@@ -154,17 +154,19 @@ roles:
     skills: [".agents/skills/spectl-orchestrator/SKILL.md"]
   backend:
     skills: [".agents/skills/spectl-backend/SKILL.md"]
-    runtime: codex
     writablePaths: ["crates/**", "internal/**"]
   frontend:
     skills: [".agents/skills/spectl-frontend/SKILL.md"]
     writablePaths: ["web/**"]
   design:
     skills: [".agents/skills/spectl-design/SKILL.md"]
+    runtime: codex
   correctness:
     skills: [".agents/skills/spectl-correctness/SKILL.md"]
+    runtime: codex
   security:
     skills: [".agents/skills/spectl-security/SKILL.md"]
+    runtime: codex
 
 # 2. Multi-workflow orchestration: compose shared roles above, controlling concurrency and order via mode and requires
 workflows:

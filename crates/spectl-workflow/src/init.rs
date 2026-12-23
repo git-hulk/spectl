@@ -258,7 +258,7 @@ fn render_workflows(stack: &DetectedStack) -> WorkflowScaffold {
         let path = format!(".agents/skills/spectl-{role}/SKILL.md");
         let _ = writeln!(out, "  {role}:");
         let _ = writeln!(out, "    skills: [\"{path}\"]");
-        if role == "backend" {
+        if matches!(role, "design" | "correctness" | "security") {
             let _ = writeln!(out, "    runtime: codex");
         }
         skills.push((path, content));
