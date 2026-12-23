@@ -266,13 +266,16 @@ nav{padding:20px 0 10px}
 .patch .d2h-code-linenumber.d2h-info{background:#b6e3ff}
 .patch .d2h-info{color:#59636e}
 .patch :is(ins,del){border-radius:0}
-.patch :is(.hljs-doctag,.hljs-keyword,.hljs-template-tag,.hljs-template-variable,.hljs-type,.hljs-variable.language_),:is(.output pre,[data-syntax=json],[data-syntax=diff]) :is(.token.keyword,.token.atrule,.token.deleted){color:#cf222e}
-.patch .hljs-title,:is(.output pre,[data-syntax=json],[data-syntax=diff]) :is(.token.function,.token.class-name){color:#6639ba}
-.patch :is(.hljs-attr,.hljs-attribute,.hljs-literal,.hljs-meta,.hljs-number,.hljs-operator,.hljs-variable,.hljs-selector-attr,.hljs-selector-class,.hljs-selector-id,.hljs-section,.hljs-name,.hljs-quote,.hljs-selector-tag,.hljs-selector-pseudo),:is(.output pre,[data-syntax=json],[data-syntax=diff]) :is(.token.number,.token.boolean,.token.constant,.token.property,.token.attr-name,.token.tag,.token.selector){color:#0550ae}
-.patch :is(.hljs-regexp,.hljs-string),:is(.output pre,[data-syntax=json],[data-syntax=diff]) :is(.token.string,.token.char,.token.attr-value,.token.regex){color:#0a3069}
-.patch :is(.hljs-built_in,.hljs-symbol),:is(.output pre,[data-syntax=json],[data-syntax=diff]) :is(.token.builtin,.token.variable,.token.symbol){color:#953800}
-.patch :is(.hljs-comment,.hljs-code,.hljs-formula),:is(.output pre,[data-syntax=json],[data-syntax=diff]) .token.comment{color:#59636e}
-[data-syntax=diff] .token.inserted{color:var(--good)}
+.patch :is(.hljs-doctag,.hljs-keyword,.hljs-template-tag,.hljs-template-variable,.hljs-type,.hljs-variable.language_),:is(.token-keyword,.token-atrule,.token-deleted){color:#cf222e}
+.patch .hljs-title,:is(.token-function,.token-class-name){color:#6639ba}
+.patch :is(.hljs-attr,.hljs-attribute,.hljs-literal,.hljs-meta,.hljs-number,.hljs-operator,.hljs-variable,.hljs-selector-attr,.hljs-selector-class,.hljs-selector-id,.hljs-section,.hljs-name,.hljs-quote,.hljs-selector-tag,.hljs-selector-pseudo),:is(.token-number,.token-boolean,.token-constant,.token-property,.token-attr-name,.token-tag,.token-selector){color:#0550ae}
+.patch :is(.hljs-regexp,.hljs-string),:is(.token-string,.token-char,.token-attr-value,.token-regex){color:#0a3069}
+.patch :is(.hljs-built_in,.hljs-symbol),:is(.token-builtin,.token-variable,.token-symbol){color:#953800}
+.patch :is(.hljs-comment,.hljs-code,.hljs-formula),.token-comment{color:#59636e}
+.token-inserted{color:var(--good)}
+.token-level.token-error{color:#cf222e}
+.token-level.token-warning{color:#953800}
+.token-level:is(.token-info,.token-debug){color:#0550ae}
 /* Primer's red and gray fall below 4.5:1 on a changed word. */
 .patch :is(ins,del) :is(.hljs-doctag,.hljs-keyword,.hljs-template-tag,.hljs-template-variable,.hljs-type,.hljs-variable.language_),
 .patch :is(.hljs-doctag,.hljs-keyword,.hljs-template-tag,.hljs-template-variable,.hljs-type,.hljs-variable.language_) :is(ins,del){color:#a40e26}

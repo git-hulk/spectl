@@ -258,7 +258,7 @@ GitHub Primer light colors from `@primer/primitives` 11.10.1, used inside diffs 
 - **Diff Hunk Number** (#b6e3ff): Line number cell of a hunk header.
 
 ### Syntax
-One palette for diffs, JSON, Git diffs and code blocks in agent text. Commands and logs stay in ink.
+One palette for diffs, code blocks, commands and their output. In logs, passed results are green, errors red and warnings use the builtin color. Inline code in agent text stays in ink.
 - **Syntax Keyword** (#cf222e): Keywords and types. `#a40e26` on a changed word, for contrast.
 - **Syntax Title** (#6639ba): Function and class names.
 - **Syntax Constant** (#0550ae): Numbers, literals, attributes and properties.

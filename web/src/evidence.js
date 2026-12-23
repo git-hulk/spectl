@@ -1,5 +1,5 @@
 import { badge, esc, icon, title } from './ui.js'
-import { output, syntax } from './output.js'
+import { output, printedLanguage, syntax } from './output.js'
 
 function runtimeCommand(args) {
   const quote = (arg) => /^[\w@%+=:,./-]+$/.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'"
@@ -26,7 +26,7 @@ export function liveOutput(runId, ...parts) {
     const id = `live-${esc(runId)}-${p.key}-${index}`
     const unordered = cmd?.orderUnavailable || (cmd && cmd.output == null && cmd.stdout && cmd.stderr)
     const truncated = cmd?.outputTruncated || cmd?.stdoutTruncated || cmd?.stderrTruncated
-    const language = !cmd && text?.includes('```') ? 'markdown' : undefined
+    const language = cmd ? printedLanguage(command) : text?.includes('```') ? 'markdown' : undefined
     return `<div class="command-output">
       <div class="group"><strong>${label}</strong>${badge('Running', 'active', 'spinner')}</div>
       ${command ? `<pre><code>${syntax(command, 'bash')}</code></pre>` : ''}

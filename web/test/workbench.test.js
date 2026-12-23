@@ -13,6 +13,7 @@ import { signatures } from '../src/signoff.js'
 
 globalThis.IntersectionObserver = class {}
 const { diagnostic, failureOutput, roundFailures } = await import('../src/evidence.js')
+const { printedLanguage } = await import('../src/output.js')
 
 test('a follow-up keeps both sides of a line and sends only nonempty drafts', () => {
   const task = { runId: 'first', workflowType: 'build', branch: 'topic', baseGitSha: 'base', trace: {} }
@@ -237,7 +238,23 @@ test('Prism loads the workbench grammars and highlights only on request', () => 
   for (const name of ['bash', 'console', 'log', 'json', 'diff', 'markdown', 'rs', 'tsx']) {
     assert.ok(Prism.languages[name], name)
   }
-  assert.match(Prism.highlight('fn main() {}', Prism.languages.rs, 'rs'), /class="token keyword">fn</)
+  assert.match(Prism.highlight('fn main() {}', Prism.languages.rs, 'rs'), /class="token-keyword">fn</)
+})
+
+test('commands and their results are highlighted, including commands wrapped in a shell', () => {
+  const highlight = (text, language) => Prism.highlight(text, Prism.languages[language], language)
+  const command = highlight(`/bin/zsh -lc "rg -n 'a b' src && cargo test"`, 'bash')
+  for (const part of ['token-function">rg<', `token-string">'a b'<`, 'token-function">cargo<']) assert.ok(command.includes(part), part)
+
+  const log = highlight('test a ... ok\ntest b ... FAILED\nerror[E0308]: mismatched types\nTypeError: x is undefined\nok  \tpkg\t0.1s', 'log')
+  assert.equal(log.match(/token-inserted">ok</g).length, 2)
+  assert.match(log, /token-error">FAILED</)
+  assert.match(log, /token-error">error</)
+  assert.match(log, /token-error">TypeError</)
+
+  assert.equal(printedLanguage(`/bin/zsh -lc "sed -n '1,40p' src/lib.rs"`), 'rs')
+  assert.equal(printedLanguage("nl -ba web/a.js | sed -n '1,80p'"), 'js')
+  for (const other of ['cargo test', 'cat a.rs | grep fn', 'cat > a.rs <<EOF', 'cat notes.unknown']) assert.equal(printedLanguage(other), undefined)
 })
 
 test('GitHub links keep surrounding instructions and normalize copied tabs and anchors', () => {

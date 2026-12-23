@@ -15,6 +15,12 @@ function outputLanguage(text) {
   }
   return 'log'
 }
+// Returns the extension of the file that a command such as cat or sed prints.
+export function printedLanguage(command) {
+  const file = /\b(?:cat|head|tail|nl|sed -n)\s[^|;&<>\n]*?\.(\w+)\b["']?(?:\s*\|\s*(?:head|tail|sed -n)\s[^|;&<>\n]*)?["'\s]*$/.exec(command)
+  const language = file?.[1].toLowerCase()
+  if (Object.hasOwn(Prism.languages, language)) return language
+}
 export function syntax(text, language = outputLanguage(text)) {
   // A stream can contain 1 MiB. Highlight only the chunks that scroll into view.
   let html = ''
@@ -54,7 +60,7 @@ export function highlight(root) {
   }
 }
 const renderer = {
-  codespan: ({ text }) => `<code>${syntax(text, 'bash')}</code>`,
+  codespan: ({ text }) => `<code>${esc(text)}</code>`,
   code({ text, lang }) {
     const language = lang?.trim().split(/\s+/, 1)[0].toLowerCase()
     return `<pre><code>${syntax(text, language || undefined)}</code></pre>\n`

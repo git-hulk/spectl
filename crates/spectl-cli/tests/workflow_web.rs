@@ -1615,7 +1615,7 @@ async fn web_bundles_runtime_icons_markdown_and_syntax_highlighting() {
         ("/app.js", "/api/v1/"),
         ("/app.js", ".languages.bash"),
         ("/app.js", ".languages.log"),
-        ("/app.css", ".token.keyword"),
+        ("/app.css", ".token-keyword"),
         ("/app.css", ".hljs-keyword"),
         ("/app.css", ".d2h-file-wrapper"),
         ("/licenses.txt", "highlight.js"),
