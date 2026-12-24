@@ -1095,7 +1095,8 @@ async fn inspect_codex_runtime(env: &BTreeMap<String, String>) -> RuntimeInspect
             } else if lower.contains("chatgpt") {
                 ("subscription (ChatGPT)".to_string(), msg)
             } else if lower.contains("api key") {
-                ("api_key".to_string(), msg)
+                // Codex appends part of the key to this message.
+                ("api_key".to_string(), "API key configured".to_string())
             } else {
                 (
                     "authenticated".to_string(),
