@@ -7,7 +7,7 @@ related_targets: []
 
 # Workflow workbench
 
-Mode: Operate. Scope: every page served by `spectl workflow web`: task views (Changes, Review, Graph, Timeline), All tasks, project home, Add project, New task and the confirmation dialogs.
+Mode: Operate. Scope: every page served by `spectl workflow web`: task views (Changes, Review, Graph, Timeline), All tasks, Runtimes, project home, Add project, New task and the confirmation dialogs.
 
 Audience and job: a developer returns to a task an agent finished and decides whether to merge it, open a pull request, send it back, or post the review to GitHub. Following a running task and sorting several tasks come second.
 

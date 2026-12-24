@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use spectl_core::evidence::mask_secrets_and_controls;
 use spectl_workflow::{
-    WorkflowStatus, delivery, github, load_workflows,
+    WorkflowStatus, delivery, github, inspect_runtimes, load_workflows,
     orchestrator::{Launch, project_secrets, start_web_run},
     pull_request, push,
     tasks::TaskDb,
@@ -117,6 +117,10 @@ pub async fn serve(root: PathBuf, workflows: PathBuf, config: PathBuf, port: u16
         .route(
             "/app.js",
             get(async || js(include_str!("../../../../web/dist/app.js"))),
+        )
+        .route(
+            "/api/v1/runtimes",
+            get(async || Json(inspect_runtimes().await)),
         )
         .route("/api/v1/projects", get(projects::list).post(projects::add))
         .route("/api/v1/projects/pick-folder", post(projects::pick_folder))

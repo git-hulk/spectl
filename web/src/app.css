@@ -102,6 +102,8 @@ nav{padding:20px 0 10px}
 .rail :focus-visible{outline-offset:-3px}
 #tools .btn:focus-visible{outline-offset:2px}
 #tasks{flex:1;min-height:0;overflow:auto;padding-bottom:16px}
+#rail-foot{border-top:1px solid var(--line)}
+#rail-foot .rail-link{min-height:46px}
 .mailbox{border-top:1px solid var(--line);padding-bottom:10px}
 .mailbox h2{display:flex;justify-content:space-between;padding:11px 18px 9px;font-size:14px}
 .mailbox summary{display:flex;align-items:center;padding-right:14px}
@@ -534,6 +536,10 @@ input::placeholder,textarea::placeholder{color:var(--muted);opacity:1}
 .workflow-row:focus-visible{outline-offset:-2px}
 .workflow-row .stages,.workflow-row code{color:var(--muted);font-size:12px}
 .workflow-row .start{color:var(--action)}
+#runtime-results{margin-top:20px}
+.runtime-row{display:grid;grid-template-columns:110px 120px minmax(0,1fr);align-items:center;gap:2px 20px;padding:12px 6px}
+.runtime-row .runtime{font-size:14px;line-height:1.5;color:var(--ink)}
+.runtime-facts{display:flex;flex-wrap:wrap;grid-column:2/-1;gap:2px 20px;font-size:12px;color:var(--muted)}
 
 /* Forms */
 label{display:block;margin-bottom:7px}

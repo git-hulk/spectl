@@ -85,7 +85,7 @@ export function runtimeLabel(runtime, model, compact = false) {
       : runtime === 'spectl'
         ? '<img src="/logo.png" alt="">'
         : icon('terminal')
-  const detail = runtime === 'spectl' ? '' : model || 'Default model'
+  const detail = runtime === 'spectl' ? '' : model ?? 'Default model'
   const full = esc(detail ? name + ' · ' + detail : name)
   return `<span class="runtime" title="${full}" aria-label="${full}">${logo}<span>${compact && detail ? esc(detail) : full}</span></span>`
 }

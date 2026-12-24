@@ -15,6 +15,7 @@ import { commentList, composer, editLine, feedbackRequest, written } from './fee
 import { addProjectForm, initialSelection, linkedTask, projectLabel, recentTasks, taskLink } from './projects.js'
 import { diffStat, plural, resultList, shortPath, taskResults } from './results.js'
 import { inboxRow, searchTasks, taskFilters, taskTable, taskTitle } from './tasks.js'
+import { runtimeList } from './runtimes.js'
 import { pullRequestDraft, taskSummary, versionRow, versionToOpen } from './versions.js'
 
 // The GitHub panel covers part of the task in a narrower window.
@@ -42,6 +43,8 @@ const projectApi = (id, path, ...args) => requestApi('projects/' + id + '/' + pa
 const api = (...args) => projectApi(project.id, ...args)
 const addPanel = $('#add-project')
 const listPanel = $('#all-tasks')
+const runtimePanel = $('#runtimes')
+const panels = [addPanel, listPanel, runtimePanel]
 const search = { query: '', filter: 'all' }
 const drafts = new Map()
 const launches = new Map()
@@ -1093,7 +1096,7 @@ const projectName = (t) => {
   const owner = projects.find((p) => p.id === t.projectId)
   return owner ? projectLabel(projects, owner) : ''
 }
-const panelOpen = () => !addPanel.hidden || !listPanel.hidden
+const panelOpen = () => panels.some((panel) => !panel.hidden)
 
 function renderSidebar() {
   const row = (t, pid, label) => inboxRow(t, pid, !panelOpen() && project?.id === pid && task?.taskId === t.runId, label)
@@ -1113,6 +1116,7 @@ function renderSidebar() {
   }).join('')
   $('#activeCount').textContent = projects.reduce((n, p) => n + p.runs.filter(running).length, 0) + ' active'
   $('#tools [data-action=history]').setAttribute('aria-current', !listPanel.hidden)
+  $('#rail-foot [data-action=runtimes]').setAttribute('aria-current', !runtimePanel.hidden)
   patch($('#tasks'), `
     ${unsigned.length ? `<section class="mailbox" data-key="unsigned"><h2>Awaiting sign-off <span>${unsigned.length}</span></h2>
       ${unsigned.map((t) => row(t, t.projectId, projectName(t))).join('')}</section>` : ''}
@@ -1142,8 +1146,7 @@ function overview(message = '', missing = false) {
 function openPanel(panel) {
   ++epoch
   dialog.close()
-  addPanel.hidden = panel !== addPanel
-  listPanel.hidden = panel !== listPanel
+  for (const p of panels) p.hidden = p !== panel
   $('#main').hidden = true
   renderGithub()
   renderSidebar()
@@ -1151,8 +1154,8 @@ function openPanel(panel) {
 }
 function closePanels() {
   const measured = !$('#main').hidden
-  const focused = [addPanel, listPanel].some((panel) => panel.contains(document.activeElement))
-  addPanel.hidden = listPanel.hidden = true
+  const focused = panels.some((panel) => panel.contains(document.activeElement))
+  for (const panel of panels) panel.hidden = true
   addPanel.replaceChildren()
   $('#main').hidden = false
   renderSidebar()
@@ -1199,6 +1202,22 @@ function showTasks() {
     renderTasks()
   }
   renderTasks()
+}
+async function checkRuntimes() {
+  const results = $('#runtime-results')
+  try {
+    patch(results, runtimeList(await requestApi('runtimes')))
+  } catch (e) {
+    patch(results, `<p class="note bad">${esc(e.message)}</p>`)
+  }
+}
+function showRuntimes() {
+  openPanel(runtimePanel)
+  document.title = 'Runtimes · spectl'
+  runtimePanel.innerHTML = `<header class="subject"><h1 id="runtimes-title">Runtimes</h1>
+      <div class="actions">${button('check-runtimes', 'Check again', 'redo')}</div></header>
+    <div id="runtime-results" aria-live="polite"><p class="no-tasks">Checking runtimes…</p></div>`
+  checkRuntimes()
 }
 function setTask(data) {
   const start = new Date(data.status.startedAt)
@@ -1288,7 +1307,8 @@ async function refresh(preferred, message, runId) {
         project = task = workspace = null
         $('#main').replaceChildren()
       }
-      if (addPanel.hidden) showAdd(suggestedPath)
+      // Runtimes can be checked before the first project is added.
+      if (addPanel.hidden && runtimePanel.hidden) showAdd(suggestedPath)
       return
     }
     const link = project ? {} : linkedTask(location.search)
@@ -1360,6 +1380,8 @@ async function act(action, control) {
     place?.scrollIntoView({ block: 'start' })
     place?.focus({ preventScroll: true })
   } else if (action === 'history') showTasks()
+  else if (action === 'runtimes') showRuntimes()
+  else if (action === 'check-runtimes') await checkRuntimes()
   else if (action.startsWith('filter-')) {
     search.filter = action.slice(7)
     renderTasks()
@@ -1564,4 +1586,5 @@ window.addEventListener('resize', () => {
 })
 $('#alerts button').innerHTML = icon('x')
 $('#tools').innerHTML = button('new', 'New task') + button('history', 'All tasks', '', 'rail-link')
+$('#rail-foot').innerHTML = button('runtimes', 'Runtimes', 'terminal', 'rail-link')
 poll()

@@ -335,7 +335,7 @@ Square, bordered and quiet until one is the decision.
 
 ### Inbox Rail
 The task list reads like a mailbox.
-- **Order:** Brand and active count, New task, All tasks, Awaiting sign-off, then a collapsible group per project. Add project comes last.
+- **Order:** Brand and active count, New task, All tasks, Awaiting sign-off, then a collapsible group per project. Add project comes last. Runtimes stays at the bottom of the rail, below a gray rule, while the list scrolls.
 - **Row:** A one-line title at 14px, then the status, workflow and time at 12px. Awaiting sign-off rows show the project instead of the workflow.
 - **Unsigned:** The title is bold.
 - **Hover:** Soft gray, with GitHub and delete tools at the top right. They also appear on keyboard focus.
@@ -391,6 +391,11 @@ Where the reader decides.
 - **State:** Green, ochre or red tint for a result. White with an ink border while running. Soft gray when stopped.
 - **Sliver:** Below 20px the bar drops its icon and uses the solid status color. The tooltip and the accessible name still give the result.
 - **Selected:** A 2px ink outline.
+
+### Runtime List
+Used on Runtimes.
+- **Row:** The runtime logo and name at 14px, a status and the login, between gray rules. A 12px gray line below adds the reason, the version and the path of the CLI.
+- **Status:** A green circled check for Ready, a red circled cross for Not logged in and an ink crossed circle for Not installed.
 
 ### Task Table
 Used on All tasks and the project page.
