@@ -1,4 +1,4 @@
-import { badge, esc, runtimeLabel } from './ui.js'
+import { badge, esc, runtimeLabel, title } from './ui.js'
 
 const states = {
   READY: ['Ready', 'good', 'ok'],
@@ -13,8 +13,12 @@ const logins = {
   command: 'No login needed',
 }
 
-// The mode can name its source, as in "subscription (claude.ai/team)".
-const login = (mode = '') => mode.replace(/^\w+/, (kind) => logins[kind] ?? kind)
+// The mode can name its source, as in "subscription (ChatGPT/plus)" or "api_key (CODEX_API_KEY)".
+function login(mode = '') {
+  const [, service, plan] = /^subscription \((.+)\/(.+)\)$/.exec(mode) || []
+  if (plan) return `Subscription · ${service === 'claude.ai' ? 'Claude' : service} ${title(plan.replaceAll('_', ' '))}`
+  return mode.replace(/^\w+/, (kind) => logins[kind] ?? kind)
+}
 
 export function runtimeList(runtimes) {
   return `<ul class="workflows">${runtimes.map(({ runtime, status, authMode, version, detail, binary }) =>

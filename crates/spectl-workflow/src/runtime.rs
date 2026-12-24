@@ -19,7 +19,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 mod output;
@@ -1057,6 +1057,65 @@ async fn inspect_claude_runtime(env: &BTreeMap<String, String>) -> RuntimeInspec
     }
 }
 
+/// `codex login status` omits the ChatGPT plan, so ask the Codex app server for it.
+async fn read_codex_plan(bin: &Path, child_env: &BTreeMap<String, String>) -> Option<String> {
+    let requests = [
+        serde_json::json!({"id": 0, "method": "initialize", "params": {
+            "clientInfo": {"name": "spectl", "version": env!("CARGO_PKG_VERSION")}
+        }}),
+        serde_json::json!({"method": "initialized"}),
+        serde_json::json!({"id": 1, "method": "account/read", "params": {"refreshToken": false}}),
+    ]
+    .map(|request| format!("{request}\n"))
+    .concat();
+    let timeout = Duration::from_millis(RUNTIME_PROBE_TIMEOUT_MS);
+
+    let mut cmd = Command::new(bin);
+    cmd.arg("app-server")
+        .env_clear()
+        .envs(child_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let mut stdin = child.stdin.take()?;
+    let mut lines = BufReader::new(child.stdout.take()?).lines();
+    let plan = tokio::time::timeout(timeout, async {
+        stdin.write_all(requests.as_bytes()).await.ok()?;
+        while let Some(line) = lines.next_line().await.ok()? {
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+            if message["id"] == 1 {
+                let plan = message["result"]["account"]["planType"].as_str()?;
+                return Some(plan.to_string());
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+
+    // Let Codex exit by itself. Killing it during a token refresh could log the user out.
+    drop(stdin);
+    let exit = async {
+        while let Ok(Some(_)) = lines.next_line().await {}
+        child.wait().await
+    };
+    if tokio::time::timeout(timeout, exit).await.is_err() {
+        kill_pg(pid);
+        let _ = child.wait().await;
+    }
+
+    plan.filter(|plan| {
+        plan != "unknown" && plan.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
 async fn inspect_codex_runtime(env: &BTreeMap<String, String>) -> RuntimeInspection {
     let Some(bin_path) = find_executable_in_path("codex", env.get("PATH").map(String::as_str))
     else {
@@ -1093,7 +1152,11 @@ async fn inspect_codex_runtime(env: &BTreeMap<String, String>) -> RuntimeInspect
                     "CODEX_API_KEY overrides local login".to_string(),
                 )
             } else if lower.contains("chatgpt") {
-                ("subscription (ChatGPT)".to_string(), msg)
+                let mode = match read_codex_plan(&bin_path, env).await {
+                    Some(plan) => format!("subscription (ChatGPT/{plan})"),
+                    None => "subscription (ChatGPT)".to_string(),
+                };
+                (mode, msg)
             } else if lower.contains("api key") {
                 // Codex appends part of the key to this message.
                 ("api_key".to_string(), "API key configured".to_string())
